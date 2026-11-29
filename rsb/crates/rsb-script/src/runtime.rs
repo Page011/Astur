@@ -65,6 +65,8 @@ pub(crate) struct Core {
     sweep: bool,
     /// When each instance last ran and sent a tree, for `rsb inspect`.
     activity: crate::inspect::Activity,
+    /// `Status` questions, answered when the turn that took them in is over.
+    status_replies: Vec<std::sync::mpsc::Sender<Vec<WidgetStatus>>>,
 }
 
 fn split_pos(msg: &str) -> (Option<SourcePos>, String) {
@@ -118,6 +120,7 @@ impl Core {
             rr_last: None,
             sweep: false,
             activity: crate::inspect::Activity::default(),
+            status_replies: Vec::new(),
         }
     }
 
@@ -157,9 +160,7 @@ impl Core {
             }
             ScriptIn::Theme { dark } => self.set_theme(dark),
             ScriptIn::ClockChanged => self.clock_changed(),
-            ScriptIn::Status { reply } => {
-                let _ = reply.send(self.status());
-            }
+            ScriptIn::Status { reply } => self.status_replies.push(reply),
             ScriptIn::Inspect { reply } => {
                 let _ = reply.send(self.inspect());
             }
@@ -1264,6 +1265,10 @@ impl Core {
         }
         self.settle();
         self.flush_out();
+        // After the flush: whoever asked sees what this turn did, and its trees went out first.
+        for reply in std::mem::take(&mut self.status_replies) {
+            let _ = reply.send(self.status());
+        }
         self.activity.end_turn(&self.sh.st.borrow().instances);
         if std::mem::take(&mut self.sweep) {
             // The incremental collector would hold a closed popup's tree for a long time on an idle bar.
