@@ -343,6 +343,7 @@ fn window_matches_the_foreground_windows_program() {
 
 #[test]
 fn every_real_service_starts_stops_and_leaves_the_hub_clean() {
+    let _power = power_turn();
     let (hub, col) = real_hub();
     let ids = [
         ServiceId::System,
@@ -638,8 +639,16 @@ fn direct_effective() -> Option<i32> {
     came.then(|| EFFECTIVE.load(Ordering::SeqCst))
 }
 
+/// The real power services in one process share one notification slot and wake event, so a second one
+/// can take the wake that tells the first to publish again. Tests that start one take turns.
+fn power_turn() -> std::sync::MutexGuard<'static, ()> {
+    static POWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    POWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn power_matches_the_overlay_scheme_and_the_power_capabilities() {
+    let _power = power_turn();
     let (hub, col) = real_hub();
     subscribe(&hub, ServiceId::Power, 1, None);
     let e = first_value(&col, ServiceId::Power);
@@ -743,6 +752,7 @@ fn the_real_power_service_with_a_recorder_never_reaches_windows() {
     use rsb_core::services::{PowerCommand, ServiceCommand};
     use std::sync::Arc;
 
+    let _power = power_turn();
     let recorder = Arc::new(Recorder::default());
     let options = HubOptions { power_actions: Some(recorder.clone()), ..HubOptions::default() };
     let hub = Hub::start_with(options, Hub::real_factory(), Box::new(|_| {}), HubTiming::default());
@@ -785,6 +795,7 @@ fn device_strings(col: &Collector) -> Vec<String> {
 #[test]
 fn no_device_name_or_id_reaches_the_log() {
     use rsb_core::services::{AudioDeviceCommand, ServiceCommand};
+    let _power = power_turn();
     logs::install();
     let (hub, col) = real_hub();
     for (n, id) in [ServiceId::Audio, ServiceId::Microphone, ServiceId::Media, ServiceId::Power].into_iter().enumerate()
