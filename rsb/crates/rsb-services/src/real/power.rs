@@ -102,7 +102,6 @@ fn run(out: Publisher, stop: Arc<Owned>) {
         PowerRegisterForEffectivePowerModeNotifications(EFFECTIVE_POWER_MODE_V2, Some(on_mode), None, &mut handle)
     }
     .is_ok();
-    let mode_available = power_mode::available();
     let can_sleep = can_sleep();
     if registered {
         // SAFETY: both handles are live events.
@@ -117,7 +116,8 @@ fn run(out: Publisher, stop: Arc<Owned>) {
         } else {
             power_mode::current().map_or("unknown", PowerMode::name)
         };
-        out.publish(value(mode, mode_available, can_sleep));
+        // Read each time: switching plans turns power modes on or off.
+        out.publish(value(mode, power_mode::available(), can_sleep));
         crate::count_source_wake();
         // SAFETY: both handles are live events.
         let waited = unsafe { WaitForMultipleObjects(&[stop.get(), n.wake.get()], false, REREAD.as_millis() as u32) };
