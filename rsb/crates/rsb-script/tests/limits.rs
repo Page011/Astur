@@ -98,17 +98,31 @@ fn a_huge_json_walk_is_stopped_by_the_deadline_check_inside_the_callback() {
 
 #[test]
 fn a_big_json_decode_is_stopped_once_it_has_run_over_the_budget() {
-    let mut h = Harness::new();
+    use std::time::Duration;
+    // The parse is one call the interrupt cannot enter, so decode looks at the clock after it.
+    // Every read of this thread clock moves it a whole callback budget, so that look is over;
+    // the other limits are out of reach, so a slow PC cannot make a different one fire first.
+    let limits = Limits {
+        setup_budget: Duration::from_secs(60),
+        cpu_window_budget: Duration::from_secs(60),
+        hard_wall_budget: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let tick = StepTime { now: Default::default(), step: limits.callback_budget };
+    let mut h = Harness::with(limits, Some(std::sync::Arc::new(tick)));
     h.user(
         "widgets/jd.luau",
         &widget(
-            "return rsb.row { rsb.text 'x', on_click = function() local s = '[' .. string.rep('1,', 990000) .. '1]' rsb.json.decode(s) end }",
+            "return rsb.row { rsb.text 'x', on_click = function() local s = '[' .. string.rep('1,', 990000) .. '1]' rsb.log.info('before decode') rsb.json.decode(s) rsb.log.info('after decode') end }",
         ),
     );
     h.start(&[(1, "jd")]);
     h.click(1, first_click(h.root(1).unwrap()).unwrap());
     let plate = h.plate(1).expect("stopped");
     assert_eq!(plate, "STOPPED - jd ran over 10 ms; fix it and save");
+    // Stopped inside the decode: it was reached, and the line after it never ran.
+    assert_eq!(log_lines("jd: before decode").len(), 1);
+    assert!(log_lines("jd: after decode").is_empty());
 }
 
 #[test]
