@@ -30,10 +30,6 @@ use crate::plan::{BarPlan, InstanceTable, build_instances};
 use crate::stats::Stats;
 use crate::{assets, cfgload, engine, images, logger, paths};
 
-/// How long a drawing stays open for further updates once every widget has
-/// drawn, when no wait was asked for.
-const SETTLE: Duration = Duration::from_millis(80);
-
 struct ChannelSink(Sender<ScriptOut>);
 
 /// Real monotonic time with the wall clock held at one moment (`--now`), so
@@ -196,23 +192,32 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
     let specs = insts.all().map(|p| p.spec.clone()).collect();
     let _ = engine.script_tx.send(ScriptIn::SetInstances(specs));
 
-    let wait = Duration::from_millis(o.wait_ms.unwrap_or(if o.live { 3000 } else { 400 }));
-    let mut deadline = Instant::now() + wait;
-    // With sample values and no explicit wait, stop once every widget has
-    // drawn and nothing more has arrived for a moment, instead of sitting
-    // out the whole wait.
-    let settle = (o.wait_ms.is_none() && !o.live).then_some(SETTLE);
-    let expected: HashSet<InstanceId> = insts.all().map(|p| p.spec.instance).collect();
+    // With sample values, round trips (not time) say when every widget has
+    // drawn, so a slow PC draws the same picture; a wait asked for runs on
+    // from there. Live services get the wait alone.
+    let synced = !o.live && engine.sync();
+    let wait = match o.wait_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None if synced => Duration::ZERO,
+        None => Duration::from_millis(if o.live { 3000 } else { 400 }),
+    };
+    let deadline = Instant::now() + wait;
     let mut got = Collected { trees: HashMap::new(), plates: HashMap::new(), reported: HashSet::new() };
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match rx.recv_timeout(left) {
-            Ok(ScriptOut::Trees(batch)) => {
+    loop {
+        // Once the wait is over, only what has already arrived.
+        let next = match deadline.checked_duration_since(Instant::now()) {
+            Some(left) if !left.is_zero() => rx.recv_timeout(left).ok(),
+            _ => rx.try_recv().ok(),
+        };
+        let Some(out) = next else { break };
+        match out {
+            ScriptOut::Trees(batch) => {
                 for t in batch {
                     got.reported.insert(t.instance);
                     got.trees.insert(t.instance, t);
                 }
             }
-            Ok(ScriptOut::Plate { instance, plate }) => {
+            ScriptOut::Plate { instance, plate } => {
                 got.reported.insert(instance);
                 match plate {
                     Some(p) => {
@@ -223,21 +228,15 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
                     }
                 }
             }
-            Ok(ScriptOut::Diagnostics(d)) => diags.extend(d),
-            Ok(ScriptOut::ErrorNote { .. }) => {}
-            Err(_) => break,
-        }
-        if let Some(settle) = settle
-            && expected.is_subset(&got.reported)
-        {
-            deadline = deadline.min(Instant::now() + settle);
+            ScriptOut::Diagnostics(d) => diags.extend(d),
+            ScriptOut::ErrorNote { .. } => {}
         }
     }
     let names: HashMap<InstanceId, String> =
         insts.all().map(|p| (p.spec.instance, p.spec.widget.to_string())).collect();
     let silent = names.keys().filter(|i| !got.reported.contains(i)).count();
     if silent > 0 {
-        log::warn!("{silent} widget(s) had not drawn anything after {} ms", wait.as_millis());
+        log::warn!("{silent} widget(s) had not drawn anything");
     }
 
     let env = SceneEnv { media: MediaEnv { dark: o.dark }, icon_font: renderer.icon_font(), fullscreen: false };
