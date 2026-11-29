@@ -51,7 +51,7 @@ pub use real::RealFactory;
 /// The child process that reads the Start menu (`rsb --apps-reader`).
 pub use real::apps::reader as apps_reader;
 pub use real::power::WindowsPowerActions;
-pub use win::trim_heap_soon;
+pub use win::{canonical_dacl, trim_heap_soon};
 pub use workspaces::{KomorebiControl, workspaces_service};
 
 /// Largest WebSocket message and frame accepted from a window manager.

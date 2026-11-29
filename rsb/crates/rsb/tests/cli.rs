@@ -479,8 +479,8 @@ fn a_running_bar_answers_every_command_and_stops_cleanly() {
     // The pipe's DACL, read back from the live pipe: this user only.
     let name = rsb_app::pipe::pipe_name_tagged(Some(&tag)).unwrap();
     let sddl = rsb_app::pipe::read_back_sddl(&name).unwrap();
-    assert!(sddl.starts_with("D:P") && sddl.matches("(A;").count() == 1, "{sddl}");
-    assert!(sddl.contains(&rsb_app::pipe::current_sid().unwrap()), "{sddl}");
+    let sid = rsb_app::pipe::current_sid().unwrap();
+    assert_eq!(sddl, rsb_services::canonical_dacl(&format!("D:P(A;;FA;;;{sid})")).unwrap());
 
     let (code, out, _) = ask(&["quit"]);
     assert_eq!((code, out.trim()), (0, "stopping"));

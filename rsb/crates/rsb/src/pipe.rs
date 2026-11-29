@@ -824,11 +824,9 @@ mod tests {
         let name = test_name();
         let _server = PipeServer::start_named(&name, echo()).unwrap();
         let sddl = read_back_sddl(&name).unwrap();
-        let sid = current_sid().unwrap();
-        assert!(sddl.starts_with("D:P"), "protected, no inherited entries: {sddl}");
-        assert_eq!(sddl.matches("(A;").count(), 1, "exactly one entry: {sddl}");
-        assert!(sddl.contains(&sid) && !sddl.contains("(D;"), "{sddl}");
-        assert!(!sddl.contains(";WD)") && !sddl.contains(";BU)") && !sddl.contains(";AU)"), "nobody else: {sddl}");
+        let want = rsb_services::canonical_dacl(&format!("D:P(A;;FA;;;{})", current_sid().unwrap())).unwrap();
+        // Protected (no inherited entries), one allow entry, this user only, nobody else.
+        assert_eq!(sddl, want);
     }
 
     #[test]
