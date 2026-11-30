@@ -2120,12 +2120,13 @@ impl App {
         if go_yasb {
             self.page = Page::Integrations;
         }
-        // The rest is Astur's own bar: greyed while another is chosen. Not
-        // while searching (a hit's page heading must stay clickable).
+        if choice == StatusBar::Rsb {
+            rsb_section(ui, &mut self.find);
+        }
+        // The rest is Astur's own bar: only while it is picked, and to a
+        // search (its settings stay findable).
         if choice == StatusBar::Legacy || self.find.on() {
             self.bar_body(ui);
-        } else {
-            ui.add_enabled_ui(false, |ui| self.bar_body(ui));
         }
     }
 
@@ -6679,6 +6680,249 @@ fn slider<N: egui::emath::Numeric>(
     egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits)
 }
 
+// ---- RSB -----------------------------------------------------------------------
+
+/// What the RSB section and its worker share: the last `rsb settings get`
+/// reply (or why there is none), whether to read again, changes not sent yet
+/// (`None`: back to the preset's), whether a call runs, what the last change
+/// said, and the pass the section was last drawn in.
+struct Rsb {
+    get: Option<Result<serde_json::Value, String>>,
+    reread: bool,
+    edits: Vec<(String, Option<String>)>,
+    running: bool,
+    said: Option<String>,
+    drawn: u64,
+}
+
+static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
+    get: None,
+    reread: false,
+    edits: Vec::new(),
+    running: false,
+    said: None,
+    drawn: 0,
+});
+
+/// RSB's own settings, read and changed through `rsb settings` (RSB's
+/// docs/settings.md). ponytail: the first bar only, as every preset has one;
+/// a file with more bars changes the others by hand.
+fn rsb_section(ui: &mut Ui, f: &mut Find) {
+    section(ui, f, "RSB");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut guard = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    let s = &mut *guard;
+    // Back on the page: read again, the files may have changed meanwhile.
+    s.reread |= s.drawn.wrapping_add(1) != pass;
+    s.drawn = pass;
+    let pending = |key: &str| {
+        (s.edits.iter().rev())
+            .find(|e| e.0 == key)
+            .and_then(|e| e.1.clone())
+    };
+    let mut changes = Vec::new();
+    match &s.get {
+        None if !f.on() => note(ui, "Reading RSB's settings\u{2026}"),
+        Some(Err(e)) if !f.on() => warn_note(ui, e),
+        Some(Ok(v)) => {
+            let bar = &v["bars"][0];
+            let name = bar["name"].as_str().unwrap_or("main");
+            let user = |k: &str| bar[k]["source"] == "user";
+            let key = format!("bar.{name}.position");
+            let rsb = bar["position"]["value"].as_str().unwrap_or("top");
+            let mut pos = pending(&key).unwrap_or_else(|| rsb.to_string());
+            let was = pos.clone();
+            let meta = ("Position", "The edge of the screen RSB sits on.", "");
+            let opts = [("top", "Top"), ("bottom", "Bottom")];
+            if row_core(ui, f, meta, user("position"), false, |ui| {
+                seg(ui, &mut pos, &opts)
+            }) {
+                changes.push((key, None));
+            } else if pos != was {
+                changes.push((key, Some(pos)));
+            }
+            let key = format!("bar.{name}.height");
+            let rsb = bar["height"]["value"].as_i64().unwrap_or(36);
+            let mut h = pending(&key).and_then(|v| v.parse().ok()).unwrap_or(rsb);
+            let was = h;
+            let meta = ("Height", "In pixels at 100% scaling.", "");
+            if row_core(ui, f, meta, user("height"), false, |ui| {
+                ui.add(slider(&mut h, 16..=128).suffix(" px"));
+            }) {
+                changes.push((key, None));
+            } else if h != was {
+                changes.push((key, Some(h.to_string())));
+            }
+            // One accent for dark and light: RSB derives each scheme's shades.
+            let accent = &v["colors"]["accent"]["dark"];
+            if let Some(rsb) = accent["value"].as_str() {
+                let key = "color.accent".to_string();
+                let mut c = hex_colorref(pending(&key).as_deref().unwrap_or(rsb)).unwrap_or(0);
+                let was = c;
+                let meta = (
+                    "Accent colour",
+                    "RSB works out readable shades of it for dark and light.",
+                    "",
+                );
+                if row_core(ui, f, meta, accent["source"] == "user", false, |ui| {
+                    color_button(ui, &mut c)
+                }) {
+                    changes.push((key, None));
+                } else if c != was {
+                    changes.push((key, Some(color_to_hex(c))));
+                }
+            }
+            if !f.on() {
+                if let Some(said) = &s.said {
+                    warn_note(ui, said);
+                }
+                if let Some(dir) = v["config_dir"].as_str() {
+                    ui.add_space(4.0);
+                    if ui.button("Open RSB folder").clicked() {
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for (key, value) in changes {
+        s.edits.retain(|e| e.0 != key);
+        s.edits.push((key, value));
+    }
+    drop(guard);
+    rsb_next(ui.ctx());
+}
+
+/// Starts the next `rsb settings` call on a worker, one at a time and never
+/// mid-gesture (a drag, a held key, the colour picker open): the oldest
+/// change not sent yet, else a `get` when the section needs one.
+fn rsb_next(ctx: &egui::Context) {
+    let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.running || busy(ctx) {
+        if !s.edits.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        return;
+    }
+    let edit = s.edits.first().cloned();
+    let mut args: Vec<String> = match &edit {
+        Some((key, Some(value))) => vec!["set".into(), key.clone(), value.clone()],
+        Some((key, None)) => vec!["unset".into(), key.clone()],
+        None if s.get.is_none() || s.reread => vec!["get".into()],
+        None => return,
+    };
+    if edit.is_some() {
+        // The versions the page shows: a hand edit since is refused, not lost.
+        if let Some(Ok(get)) = &s.get {
+            for file in ["bar.toml", "style.css"] {
+                if let Some(hash) = get["files"][file]["hash"].as_str() {
+                    args.extend(["--expect".into(), format!("{file}={hash}")]);
+                }
+            }
+        }
+    }
+    s.running = true;
+    s.reread = false;
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let reply = rsb_settings(&args);
+        // After a change, read again: the page shows what RSB has now.
+        let get = match edit {
+            Some(_) => rsb_settings(&["get".into()]),
+            None => reply.clone(),
+        };
+        let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+        if edit.is_some() {
+            if s.edits.first() == edit.as_ref() {
+                s.edits.remove(0);
+            }
+            s.said = rsb_said(&reply);
+        }
+        s.get = Some(get);
+        s.running = false;
+        ctx.request_repaint();
+    });
+}
+
+/// `rsb.exe settings <args>`: the reply, or what to tell the person. The
+/// rsb.exe beside this exe, with no console window and 5 s to answer (RSB's
+/// docs/settings.md, "Calling from a settings page"). Worker threads only.
+fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("rsb.exe");
+    if !exe.exists() {
+        return Err("rsb.exe is not in Astur's folder, so RSB's settings cannot be shown.".into());
+    }
+    let mut child = Command::new(&exe)
+        .arg("settings")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("RSB could not be started: {e}"))?;
+    // Read while it runs: a full pipe would stall it.
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        text
+    });
+    let start = Instant::now();
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("RSB did not answer within 5 seconds.".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = reader.join().unwrap_or_default();
+    let reply: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|_| format!("RSB's answer was not understood: {}", text.trim()))?;
+    if reply["ok"] == true {
+        Ok(reply)
+    } else {
+        let message = reply["error"]["message"].as_str();
+        Err(message.unwrap_or("RSB refused the change.").to_string())
+    }
+}
+
+/// What a change said that a person should see: a refusal, or the notices
+/// RSB's docs/settings.md lists for a page (others belong in a log).
+fn rsb_said(reply: &Result<serde_json::Value, String>) -> Option<String> {
+    const SHOWN: [&str; 11] = [
+        "hand_edit_kept",
+        "now_yours",
+        "unpinned",
+        "popup_unreachable",
+        "shadowed",
+        "replaces_yours",
+        "block_edit_replaced",
+        "already_placed",
+        "not_confirmed",
+        "bar_uses_other_folder",
+        "bar_unreachable",
+    ];
+    match reply {
+        Err(e) => Some(e.clone()),
+        Ok(v) => {
+            let said: Vec<&str> = (v["notices"].as_array().into_iter().flatten())
+                .filter(|n| SHOWN.contains(&n["code"].as_str().unwrap_or("")))
+                .filter_map(|n| n["message"].as_str())
+                .collect();
+            (!said.is_empty()).then(|| said.join(" "))
+        }
+    }
+}
+
 // ---- status bar ----------------------------------------------------------------
 
 /// Every bar widget (`BAR_WIDGETS`), in the order the list of widgets not on
@@ -9948,6 +10192,21 @@ mod tests {
         assert!(read().contains("layout = grid"));
         // The navbar file was never touched.
         assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "height = 30\n");
+    }
+
+    #[test]
+    fn rsb_tells_refusals_and_page_notices_only() {
+        let notices = serde_json::json!({"ok": true, "notices": [
+            {"code": "file_created", "message": "For the log."},
+            {"code": "not_confirmed", "message": "Saved; the bar has not shown it yet."},
+            {"code": "shadowed", "message": "A rule of yours wins."},
+        ]});
+        assert_eq!(
+            rsb_said(&Ok(notices)).as_deref(),
+            Some("Saved; the bar has not shown it yet. A rule of yours wins.")
+        );
+        assert_eq!(rsb_said(&Ok(serde_json::json!({"ok": true}))), None);
+        assert_eq!(rsb_said(&Err("No.".into())).as_deref(), Some("No."));
     }
 
     #[test]
