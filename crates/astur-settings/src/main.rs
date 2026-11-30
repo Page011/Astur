@@ -924,14 +924,18 @@ impl App {
             // Closing before Keep is not keeping: nothing would revert later.
             self.revert_key();
             self.flush();
+            rsb_flush();
             // A write that failed (a file held by a virus scan, say) gets one
             // more try rather than being dropped with the window.
             let (wm, nav) = diff(&self.cfg, &self.disk);
             if self.read_error.is_none() && !(wm.is_empty() && nav.is_empty()) {
                 self.write();
             }
-        } else if let Some(wait) = self.settle(Instant::now(), busy) {
-            ctx.request_repaint_after(wait);
+        } else {
+            if let Some(wait) = self.settle(Instant::now(), busy) {
+                ctx.request_repaint_after(wait);
+            }
+            rsb_next(ctx, busy);
         }
     }
 
@@ -993,6 +997,9 @@ impl App {
                     self.query.clear();
                     // A key chip left listening would wake up on return.
                     ui.ctx().data_mut(|d| d.remove::<egui::Id>(capture_id()));
+                    // Nor may a popup of the page left (egui closes one only
+                    // when its widget runs), or busy() holds every write.
+                    ui.memory_mut(|m| m.close_popup());
                 }
             }
             ui.add_space(12.0);
@@ -6720,44 +6727,59 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
             .find(|e| e.0 == key)
             .and_then(|e| e.1.clone())
     };
-    let mut changes = Vec::new();
+    let (hits, mut changes) = (f.hits, Vec::new());
     match &s.get {
         None if !f.on() => note(ui, "Reading RSB's settings\u{2026}"),
         Some(Err(e)) if !f.on() => warn_note(ui, e),
         Some(Ok(v)) => {
             let bar = &v["bars"][0];
-            let name = bar["name"].as_str().unwrap_or("main");
-            let user = |k: &str| bar[k]["source"] == "user";
-            let key = format!("bar.{name}.position");
-            let rsb = bar["position"]["value"].as_str().unwrap_or("top");
-            let mut pos = pending(&key).unwrap_or_else(|| rsb.to_string());
-            let was = pos.clone();
-            let meta = ("Position", "The edge of the screen RSB sits on.", "");
-            let opts = [("top", "Top"), ("bottom", "Bottom")];
-            if row_core(ui, f, meta, user("position"), false, |ui| {
-                seg(ui, &mut pos, &opts)
-            }) {
-                changes.push((key, None));
-            } else if pos != was {
-                changes.push((key, Some(pos)));
+            // A file that does not parse gives no values: say so, never guess.
+            match bar["name"].as_str() {
+                None if !f.on() => warn_note(ui, &rsb_broken(v, "bar.toml")),
+                None => {}
+                Some(name) => {
+                    let user = |k: &str| bar[k]["source"] == "user";
+                    let key = format!("bar.{name}.position");
+                    let rsb = bar["position"]["value"].as_str().unwrap_or("top");
+                    let mut pos = pending(&key).unwrap_or_else(|| rsb.to_string());
+                    let was = pos.clone();
+                    let meta = ("Position", "The edge of the screen RSB sits on.", "");
+                    let opts = [("top", "Top"), ("bottom", "Bottom")];
+                    if row_core(ui, f, meta, user("position"), false, |ui| {
+                        seg(ui, &mut pos, &opts)
+                    }) {
+                        changes.push((key, None));
+                    } else if pos != was {
+                        changes.push((key, Some(pos)));
+                    }
+                    let key = format!("bar.{name}.height");
+                    let rsb = bar["height"]["value"].as_i64().unwrap_or(36);
+                    let mut h = pending(&key).and_then(|v| v.parse().ok()).unwrap_or(rsb);
+                    let was = h;
+                    let meta = ("Height", "In pixels at 100% scaling.", "");
+                    if row_core(ui, f, meta, user("height"), false, |ui| {
+                        ui.add(slider(&mut h, 16..=128).suffix(" px"));
+                    }) {
+                        changes.push((key, None));
+                    } else if h != was {
+                        changes.push((key, Some(h.to_string())));
+                    }
+                }
             }
-            let key = format!("bar.{name}.height");
-            let rsb = bar["height"]["value"].as_i64().unwrap_or(36);
-            let mut h = pending(&key).and_then(|v| v.parse().ok()).unwrap_or(rsb);
-            let was = h;
-            let meta = ("Height", "In pixels at 100% scaling.", "");
-            if row_core(ui, f, meta, user("height"), false, |ui| {
-                ui.add(slider(&mut h, 16..=128).suffix(" px"));
-            }) {
-                changes.push((key, None));
-            } else if h != was {
-                changes.push((key, Some(h.to_string())));
-            }
-            // One accent for dark and light: RSB derives each scheme's shades.
-            let accent = &v["colors"]["accent"]["dark"];
-            if let Some(rsb) = accent["value"].as_str() {
+            // The scheme the bar shows now (it follows Windows). One accent is
+            // set for both: RSB derives each scheme's shades.
+            let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
+            let accent = &v["colors"]["accent"][if light { "light" } else { "dark" }];
+            if v["colors"].is_null() {
+                if !f.on() {
+                    warn_note(ui, &rsb_broken(v, "style.css"));
+                }
+            } else if let Some(rsb) = accent["value"].as_str() {
                 let key = "color.accent".to_string();
-                let mut c = hex_colorref(pending(&key).as_deref().unwrap_or(rsb)).unwrap_or(0);
+                let shown = pending(&key);
+                let shown = shown.as_deref().unwrap_or(rsb);
+                // A see-through #rrggbbaa shows as its colour.
+                let mut c = hex_colorref(shown.get(..7).unwrap_or(shown)).unwrap_or(0);
                 let was = c;
                 let meta = (
                     "Accent colour",
@@ -6772,10 +6794,11 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
                     changes.push((key, Some(color_to_hex(c))));
                 }
             }
+            // To a search too, when it found one of these rows.
+            if let Some(said) = s.said.as_ref().filter(|_| !f.on() || f.hits > hits) {
+                warn_note(ui, said);
+            }
             if !f.on() {
-                if let Some(said) = &s.said {
-                    warn_note(ui, said);
-                }
                 if let Some(dir) = v["config_dir"].as_str() {
                     ui.add_space(4.0);
                     if ui.button("Open RSB folder").clicked() {
@@ -6790,38 +6813,43 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
         s.edits.retain(|e| e.0 != key);
         s.edits.push((key, value));
     }
-    drop(guard);
-    rsb_next(ui.ctx());
 }
 
-/// Starts the next `rsb settings` call on a worker, one at a time and never
-/// mid-gesture (a drag, a held key, the colour picker open): the oldest
-/// change not sent yet, else a `get` when the section needs one.
-fn rsb_next(ctx: &egui::Context) {
+/// Why RSB gives no values from `file` (it does not parse), for the page.
+fn rsb_broken(get: &serde_json::Value, file: &str) -> String {
+    let e = &get["files"][file]["error"];
+    match (e["at"].as_str(), e["message"].as_str()) {
+        (Some(at), Some(message)) => format!(
+            "{at}: {message}. Fix it there (Open RSB folder) to change these settings here."
+        ),
+        _ => format!("RSB could not read {file}."),
+    }
+}
+
+/// Starts the next `rsb settings` call on a worker, one at a time: the oldest
+/// change not sent yet once no gesture is on (a drag, a held key, the colour
+/// picker open), else a `get` while the section is on screen and needs one.
+/// Every frame, so a change still goes out after the page is left.
+fn rsb_next(ctx: &egui::Context, busy: bool) {
     let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
-    if s.running || busy(ctx) {
+    if s.running {
+        return;
+    }
+    let edit = if busy {
         if !s.edits.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        return;
-    }
-    let edit = s.edits.first().cloned();
-    let mut args: Vec<String> = match &edit {
-        Some((key, Some(value))) => vec!["set".into(), key.clone(), value.clone()],
-        Some((key, None)) => vec!["unset".into(), key.clone()],
-        None if s.get.is_none() || s.reread => vec!["get".into()],
+        None
+    } else {
+        s.edits.first().cloned()
+    };
+    let args = match &edit {
+        Some(edit) => rsb_args(&s, edit),
+        None if (s.get.is_none() || s.reread) && s.drawn == ctx.cumulative_pass_nr() => {
+            vec!["get".into()]
+        }
         None => return,
     };
-    if edit.is_some() {
-        // The versions the page shows: a hand edit since is refused, not lost.
-        if let Some(Ok(get)) = &s.get {
-            for file in ["bar.toml", "style.css"] {
-                if let Some(hash) = get["files"][file]["hash"].as_str() {
-                    args.extend(["--expect".into(), format!("{file}={hash}")]);
-                }
-            }
-        }
-    }
     s.running = true;
     s.reread = false;
     let ctx = ctx.clone();
@@ -6833,16 +6861,74 @@ fn rsb_next(ctx: &egui::Context) {
             None => reply.clone(),
         };
         let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
-        if edit.is_some() {
-            if s.edits.first() == edit.as_ref() {
+        if let Some(edit) = &edit {
+            if s.edits.first() == Some(edit) {
                 s.edits.remove(0);
             }
             s.said = rsb_said(&reply);
+            // `unset color.accent` removes only the colours block: an accent
+            // of the person's own in style.css stays, so say where it is.
+            let kept = (reply.as_ref()).is_ok_and(|r| r["files"]["style.css"]["written"] == false);
+            if edit.0 == "color.accent" && edit.1.is_none() && kept {
+                s.said = Some(
+                    "Your own line in style.css sets the accent: change it there (Open RSB folder)."
+                        .into(),
+                );
+            }
+        }
+        // Refused, or no fresh read: what is still queued was picked against
+        // files RSB no longer has, so it goes, and the page shows RSB's values.
+        if reply.is_err() || get.is_err() {
+            s.edits.clear();
         }
         s.get = Some(get);
         s.running = false;
         ctx.request_repaint();
     });
+}
+
+/// The words for one change, with the file versions the page shows as
+/// `--expect`: a hand edit made since is refused, not overwritten.
+fn rsb_args(s: &Rsb, (key, value): &(String, Option<String>)) -> Vec<String> {
+    let mut args = match value {
+        Some(v) => vec!["set".into(), key.clone(), v.clone()],
+        None => vec!["unset".into(), key.clone()],
+    };
+    if let Some(Ok(get)) = &s.get {
+        for file in ["bar.toml", "style.css"] {
+            if let Some(hash) = get["files"][file]["hash"].as_str() {
+                args.extend(["--expect".into(), format!("{file}={hash}")]);
+            }
+        }
+    }
+    args
+}
+
+/// On close: what is still queued goes out now, after the call running (if
+/// any), without waiting for the bar to show it.
+fn rsb_flush() {
+    let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    if lock().edits.is_empty() {
+        return;
+    }
+    let start = Instant::now();
+    while lock().running && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut s = lock();
+    while let Some(edit) = s.edits.first().cloned() {
+        let mut args = rsb_args(&s, &edit);
+        args.push("--no-wait".into());
+        s.edits.remove(0);
+        if rsb_settings(&args).is_err() {
+            break;
+        }
+        // Fresh versions for the next change's --expect.
+        s.get = Some(rsb_settings(&["get".into()]));
+        if !matches!(s.get, Some(Ok(_))) {
+            break;
+        }
+    }
 }
 
 /// `rsb.exe settings <args>`: the reply, or what to tell the person. The
@@ -6889,6 +6975,10 @@ fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
         .map_err(|_| format!("RSB's answer was not understood: {}", text.trim()))?;
     if reply["ok"] == true {
         Ok(reply)
+    } else if reply["error"]["code"] == "elevated" {
+        // RSB's own words blame the bar, which runs without admin rights:
+        // it is this window, opened by an Astur running as administrator.
+        Err("Astur Settings runs as administrator here (it was opened by Astur running as administrator), and RSB takes no changes from an administrator. Change them in RSB's files (Open RSB folder), or run Astur without administrator rights.".into())
     } else {
         let message = reply["error"]["message"].as_str();
         Err(message.unwrap_or("RSB refused the change.").to_string())
@@ -10207,6 +10297,18 @@ mod tests {
         );
         assert_eq!(rsb_said(&Ok(serde_json::json!({"ok": true}))), None);
         assert_eq!(rsb_said(&Err("No.".into())).as_deref(), Some("No."));
+        // A file that does not parse: RSB's own words (a real reply's), where.
+        let get = serde_json::json!({"files": {"bar.toml": {"error": {
+            "at": "bar.toml:2:10",
+            "message": "string values must be quoted, expected literal string"}}}});
+        assert_eq!(
+            rsb_broken(&get, "bar.toml"),
+            "bar.toml:2:10: string values must be quoted, expected literal string. Fix it there (Open RSB folder) to change these settings here."
+        );
+        assert_eq!(
+            rsb_broken(&get, "style.css"),
+            "RSB could not read style.css."
+        );
     }
 
     #[test]
