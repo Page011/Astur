@@ -6692,8 +6692,8 @@ fn slider<N: egui::emath::Numeric>(
 /// What the RSB section and its worker share: the last `rsb settings get`
 /// reply (or why there is none), whether to read again, changes not sent yet
 /// (`None`: back to the preset's), whether a call runs, what the last change
-/// said, the pass the section was last drawn in, and the preset gallery: its
-/// pictures drawn for a (light scheme, scale in %), and the one wanted now.
+/// said, the pass the section was last drawn in, and the gallery: drawn for
+/// a (light scheme, scale in %), and the one wanted now.
 struct Rsb {
     get: Option<Result<serde_json::Value, String>>,
     reread: bool,
@@ -6701,14 +6701,21 @@ struct Rsb {
     running: bool,
     said: Option<String>,
     drawn: u64,
-    gallery: Option<(GalleryKey, Result<Vec<Preset>, String>)>,
+    gallery: Option<(GalleryKey, Result<Gallery, String>)>,
     want: GalleryKey,
 }
 
 type GalleryKey = (bool, u32);
 
+/// What the section shows that does not change while it is open: the
+/// presets with their pictures, and the built-in widgets (name, title).
+type Gallery = (Vec<Preset>, Vec<(String, String)>);
+
 /// A preset of `rsb settings presets`: name, title, description, picture.
 type Preset = (String, String, String, Option<egui::TextureHandle>);
+
+/// rsb.exe is a console program: started with this, no console flashes.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     get: None,
@@ -6816,6 +6823,26 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
                     changes.push((key, Some(color_to_hex(c))));
                 }
             }
+            if let (Some(dir), Some((_, Ok((_, widgets))))) = (v["config_dir"].as_str(), &s.gallery)
+            {
+                let meta = (
+                    "Customise a widget",
+                    "Copies a built-in widget's file into RSB's folder for you to edit; the bar picks up each save, and deleting the copy goes back to the built-in.",
+                    "",
+                );
+                row_core(ui, f, meta, false, false, |ui| {
+                    egui::ComboBox::from_id_salt("rsb-eject")
+                        .selected_text("Choose a widget")
+                        .width(ui.available_width().min(300.0))
+                        .show_ui(ui, |ui| {
+                            for (name, title) in widgets {
+                                if ui.selectable_label(false, title).clicked() {
+                                    rsb_eject(ui.ctx(), name, dir);
+                                }
+                            }
+                        });
+                });
+            }
             // To a search too, when it found one of these rows.
             if let Some(said) = s.said.as_ref().filter(|_| !f.on() || f.hits > hits) {
                 warn_note(ui, said);
@@ -6852,7 +6879,7 @@ fn rsb_broken(get: &serde_json::Value, file: &str) -> String {
 /// picture of it (`now`: the one in use). Returns the preset to switch to.
 fn rsb_presets_ui(
     ui: &mut Ui,
-    gallery: &Option<(GalleryKey, Result<Vec<Preset>, String>)>,
+    gallery: &Option<(GalleryKey, Result<Gallery, String>)>,
     now: Option<&str>,
 ) -> Option<String> {
     let presets = match gallery {
@@ -6861,7 +6888,7 @@ fn rsb_presets_ui(
             warn_note(ui, e);
             return None;
         }
-        Some((_, Ok(presets))) => presets,
+        Some((_, Ok((presets, _)))) => presets,
     };
     let mut apply = None;
     for (name, title, description, picture) in presets {
@@ -6897,9 +6924,10 @@ fn rsb_presets_ui(
     apply
 }
 
-/// `rsb settings presets`, and a picture of each as a texture: `preview`
-/// draws them (RSB keeps them in its cache). Worker threads only.
-fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Vec<Preset>, String> {
+/// `rsb settings presets`, a picture of each as a texture (`preview` draws
+/// them; RSB keeps them in its cache), and the built-in widgets of `rsb
+/// settings widgets`. Worker threads only.
+fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Gallery, String> {
     let presets = rsb_settings(&["presets".into()])?;
     let theme = if light { "light" } else { "dark" };
     // `--width` is in pixels and `--scale` enlarges the bar inside it, so a
@@ -6921,13 +6949,60 @@ fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Vec<Pr
     };
     let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
     let all = presets["presets"].as_array().into_iter().flatten();
-    Ok(all
+    let presets = all
         .map(|p| {
             let name = text(p, "name");
             let picture = picture(&name);
             (name, text(p, "title"), text(p, "description"), picture)
         })
-        .collect())
+        .collect();
+    // No list (an old rsb.exe, say) only leaves "Customise a widget" empty.
+    let widgets = rsb_settings(&["widgets".into()]).unwrap_or_default();
+    let builtin = (widgets["widgets"].as_array().into_iter().flatten())
+        .filter(|w| w["source"] == "builtin")
+        .map(|w| (text(w, "name"), text(w, "title")))
+        .collect();
+    Ok((presets, builtin))
+}
+
+/// "Customise a widget": `rsb eject <widget>` copies a built-in widget, and
+/// the helpers it uses, into the widgets folder, never over a file there.
+/// Then Explorer shows the copy (this one, or one made before), and RSB's
+/// own words go under the rows. On a worker.
+fn rsb_eject(ctx: &egui::Context, widget: &str, dir: &str) {
+    use std::os::windows::process::CommandExt;
+    let (ctx, widget) = (ctx.clone(), widget.to_string());
+    let file = Path::new(dir)
+        .join("widgets")
+        .join(format!("{widget}.luau"));
+    std::thread::spawn(move || {
+        let out = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe.with_file_name("rsb.exe"))
+                .args(["eject", &widget])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        });
+        let said = match out {
+            Ok(o) => {
+                let text = if o.status.success() {
+                    o.stdout
+                } else {
+                    o.stderr
+                };
+                let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
+                text.trim().trim_start_matches("rsb: ").to_string()
+            }
+            Err(e) => format!("RSB could not be started: {e}"),
+        };
+        if file.exists() {
+            let select = format!("/select,\"{}\"", file.display());
+            let _ = std::process::Command::new("explorer")
+                .raw_arg(select)
+                .spawn();
+        }
+        RSB.lock().unwrap_or_else(PoisonError::into_inner).said = Some(said);
+        ctx.request_repaint();
+    });
 }
 
 /// Starts the next `rsb settings` call on a worker, one at a time: the oldest
@@ -7056,7 +7131,6 @@ fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("rsb.exe");
