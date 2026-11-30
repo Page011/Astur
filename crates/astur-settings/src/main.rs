@@ -6692,7 +6692,8 @@ fn slider<N: egui::emath::Numeric>(
 /// What the RSB section and its worker share: the last `rsb settings get`
 /// reply (or why there is none), whether to read again, changes not sent yet
 /// (`None`: back to the preset's), whether a call runs, what the last change
-/// said, and the pass the section was last drawn in.
+/// said, the pass the section was last drawn in, and the preset gallery: its
+/// pictures drawn for a (light scheme, scale in %), and the one wanted now.
 struct Rsb {
     get: Option<Result<serde_json::Value, String>>,
     reread: bool,
@@ -6700,7 +6701,14 @@ struct Rsb {
     running: bool,
     said: Option<String>,
     drawn: u64,
+    gallery: Option<(GalleryKey, Result<Vec<Preset>, String>)>,
+    want: GalleryKey,
 }
+
+type GalleryKey = (bool, u32);
+
+/// A preset of `rsb settings presets`: name, title, description, picture.
+type Preset = (String, String, String, Option<egui::TextureHandle>);
 
 static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     get: None,
@@ -6709,6 +6717,8 @@ static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     running: false,
     said: None,
     drawn: 0,
+    gallery: None,
+    want: (false, 100),
 });
 
 /// RSB's own settings, read and changed through `rsb settings` (RSB's
@@ -6722,6 +6732,12 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
     // Back on the page: read again, the files may have changed meanwhile.
     s.reread |= s.drawn.wrapping_add(1) != pass;
     s.drawn = pass;
+    // The scheme the bar shows now (it follows Windows), and the scale that
+    // draws a 1280 px bar at the width of a card here: sharp pictures.
+    let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
+    let fit = ((ui.available_width() - 24.0) / 1280.0).min(1.0);
+    let scale = (ui.ctx().pixels_per_point() * fit).clamp(0.5, 4.0);
+    s.want = (light, (scale * 20.0).round() as u32 * 5);
     let pending = |key: &str| {
         (s.edits.iter().rev())
             .find(|e| e.0 == key)
@@ -6732,6 +6748,13 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
         None if !f.on() => note(ui, "Reading RSB's settings\u{2026}"),
         Some(Err(e)) if !f.on() => warn_note(ui, e),
         Some(Ok(v)) => {
+            if !f.on() {
+                let now =
+                    pending("preset").or_else(|| v["preset"]["value"].as_str().map(Into::into));
+                if let Some(name) = rsb_presets_ui(ui, &s.gallery, now.as_deref()) {
+                    changes.push(("preset".to_string(), Some(name)));
+                }
+            }
             let bar = &v["bars"][0];
             // A file that does not parse gives no values: say so, never guess.
             match bar["name"].as_str() {
@@ -6766,9 +6789,8 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
                     }
                 }
             }
-            // The scheme the bar shows now (it follows Windows). One accent is
-            // set for both: RSB derives each scheme's shades.
-            let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
+            // The scheme the bar shows now. One accent is set for both: RSB
+            // derives each scheme's shades.
             let accent = &v["colors"]["accent"][if light { "light" } else { "dark" }];
             if v["colors"].is_null() {
                 if !f.on() {
@@ -6826,6 +6848,88 @@ fn rsb_broken(get: &serde_json::Value, file: &str) -> String {
     }
 }
 
+/// RSB's presets, a card a row as the Legacy ones, each with RSB's own
+/// picture of it (`now`: the one in use). Returns the preset to switch to.
+fn rsb_presets_ui(
+    ui: &mut Ui,
+    gallery: &Option<(GalleryKey, Result<Vec<Preset>, String>)>,
+    now: Option<&str>,
+) -> Option<String> {
+    let presets = match gallery {
+        None => return None,
+        Some((_, Err(e))) => {
+            warn_note(ui, e);
+            return None;
+        }
+        Some((_, Ok(presets))) => presets,
+    };
+    let mut apply = None;
+    for (name, title, description, picture) in presets {
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            if let Some(t) = picture {
+                let size = t.size_vec2() / ui.ctx().pixels_per_point();
+                ui.add(egui::Image::new((t.id(), size)).max_width(ui.available_width()));
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 100.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(w);
+                        ui.label(RichText::new(title).family(semibold()));
+                        ui.label(RichText::new(description).small().color(sub(ui)));
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if now == Some(name.as_str()) {
+                        ui.label(RichText::new("In use").color(sub(ui)));
+                    } else if ui.button("Apply").clicked() {
+                        apply = Some(name.clone());
+                    }
+                });
+            });
+        });
+    }
+    ui.add_space(6.0);
+    apply
+}
+
+/// `rsb settings presets`, and a picture of each as a texture: `preview`
+/// draws them (RSB keeps them in its cache). Worker threads only.
+fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Vec<Preset>, String> {
+    let presets = rsb_settings(&["presets".into()])?;
+    let theme = if light { "light" } else { "dark" };
+    // `--width` is in pixels and `--scale` enlarges the bar inside it, so a
+    // bar 1280 px wide drawn at `scale` takes 1280 * scale pixels.
+    let scale = scale as f32 / 100.0;
+    let width = (1280.0 * scale).round().to_string();
+    let words = ["preview", "--all", "--theme", theme, "--width", &width];
+    let mut args: Vec<String> = words.map(String::from).to_vec();
+    args.extend(["--scale".into(), scale.to_string()]);
+    let previews = rsb_settings(&args)?;
+    let picture = |name: &str| {
+        let all = previews["previews"].as_array()?;
+        let path = all.iter().find(|p| p["name"] == name)?["path"].as_str()?;
+        let png = eframe::icon_data::from_png_bytes(&std::fs::read(path).ok()?).ok()?;
+        let size = [png.width as usize, png.height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &png.rgba);
+        let options = egui::TextureOptions::LINEAR;
+        Some(ctx.load_texture(format!("rsb preset {name}"), image, options))
+    };
+    let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
+    let all = presets["presets"].as_array().into_iter().flatten();
+    Ok(all
+        .map(|p| {
+            let name = text(p, "name");
+            let picture = picture(&name);
+            (name, text(p, "title"), text(p, "description"), picture)
+        })
+        .collect())
+}
+
 /// Starts the next `rsb settings` call on a worker, one at a time: the oldest
 /// change not sent yet once no gesture is on (a drag, a held key, the colour
 /// picker open), else a `get` while the section is on screen and needs one.
@@ -6843,17 +6947,21 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
     } else {
         s.edits.first().cloned()
     };
+    // Pictures missing, for another scheme or size, or failed last visit.
+    let stale = (s.gallery.as_ref()).is_none_or(|g| g.0 != s.want || (s.reread && g.1.is_err()));
     let args = match &edit {
         Some(edit) => rsb_args(&s, edit),
-        None if (s.get.is_none() || s.reread) && s.drawn == ctx.cumulative_pass_nr() => {
+        None if (s.get.is_none() || s.reread || stale) && s.drawn == ctx.cumulative_pass_nr() => {
             vec!["get".into()]
         }
         None => return,
     };
+    let gallery = (edit.is_none() && stale).then_some(s.want);
     s.running = true;
     s.reread = false;
     let ctx = ctx.clone();
     std::thread::spawn(move || {
+        let gallery = gallery.map(|key| (key, rsb_gallery(&ctx, key)));
         let reply = rsb_settings(&args);
         // After a change, read again: the page shows what RSB has now.
         let get = match edit {
@@ -6875,6 +6983,16 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
                         .into(),
                 );
             }
+            if let Some(kept) = reply.as_ref().ok().and_then(rsb_kept) {
+                s.said = Some(
+                    s.said
+                        .take()
+                        .map_or(kept.clone(), |said| format!("{kept}\n{said}")),
+                );
+            }
+        }
+        if let Some(gallery) = gallery {
+            s.gallery = Some(gallery);
         }
         // Refused, or no fresh read: what is still queued was picked against
         // files RSB no longer has, so it goes, and the page shows RSB's values.
@@ -7008,9 +7126,39 @@ fn rsb_said(reply: &Result<serde_json::Value, String>) -> Option<String> {
                 .filter(|n| SHOWN.contains(&n["code"].as_str().unwrap_or("")))
                 .filter_map(|n| n["message"].as_str())
                 .collect();
-            (!said.is_empty()).then(|| said.join(" "))
+            // A line each: RSB's messages end without a full stop.
+            (!said.is_empty()).then(|| said.join("\n"))
         }
     }
+}
+
+/// After a preset switch: the person's own values that stay over the new
+/// preset's (where they differ), for the page.
+fn rsb_kept(reply: &serde_json::Value) -> Option<String> {
+    let switch = &reply["preset_switch"];
+    let mut kept: Vec<&str> = Vec::new();
+    for k in switch["kept"].as_array().into_iter().flatten() {
+        let what = match k["key"].as_str() {
+            Some("left" | "center" | "right") => "widget layout",
+            Some(key) => key,
+            None => continue,
+        };
+        if k["same"] == false && !kept.contains(&what) {
+            kept.push(what);
+        }
+    }
+    if !switch["accent_kept"].is_null() {
+        kept.push("accent colour");
+    }
+    let last = kept.pop()?;
+    let list = if kept.is_empty() {
+        last.to_string()
+    } else {
+        format!("{} and {last}", kept.join(", "))
+    };
+    Some(format!(
+        "Your own {list} stayed; a row's reset arrow puts back the preset's."
+    ))
 }
 
 // ---- status bar ----------------------------------------------------------------
@@ -10293,8 +10441,23 @@ mod tests {
         ]});
         assert_eq!(
             rsb_said(&Ok(notices)).as_deref(),
-            Some("Saved; the bar has not shown it yet. A rule of yours wins.")
+            Some("Saved; the bar has not shown it yet.\nA rule of yours wins.")
         );
+        // A preset switch: only what differs from the new preset is named.
+        let switch = serde_json::json!({"preset_switch": {"accent_kept": "#e5a50a", "kept": [
+            {"key": "position", "same": true},
+            {"key": "height", "same": false},
+            {"key": "left", "same": false},
+            {"key": "right", "same": false},
+        ]}});
+        assert_eq!(
+            rsb_kept(&switch).as_deref(),
+            Some("Your own height, widget layout and accent colour stayed; a row's reset arrow puts back the preset's.")
+        );
+        let same = serde_json::json!({"preset_switch": {"accent_kept": null, "kept": [
+            {"key": "position", "same": true}]}});
+        assert_eq!(rsb_kept(&same), None);
+        assert_eq!(rsb_kept(&serde_json::json!({"preset_switch": null})), None);
         assert_eq!(rsb_said(&Ok(serde_json::json!({"ok": true}))), None);
         assert_eq!(rsb_said(&Err("No.".into())).as_deref(), Some("No."));
         // A file that does not parse: RSB's own words (a real reply's), where.
