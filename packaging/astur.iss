@@ -49,7 +49,8 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-; If Astur is already running, close it before replacing the exe (reinstall loop).
+; Anything still running after [Code] has closed Astur and RSB: close it before
+; replacing the exe (reinstall loop).
 CloseApplications=yes
 RestartApplications=no
 
@@ -61,9 +62,8 @@ Name: "startup"; Description: "Start Astur automatically when I sign in"; GroupD
 Source: "..\target\release\astur.exe"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 ; The settings GUI — the tray "Settings" item and the power menu launch this sibling.
 Source: "..\target\release\astur-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
-; The status bar. Never in Startup: only Astur goes there (Astur 3.0 will start
-; RSB when RSB is the chosen bar).
-; A running rsb.exe is closed by CloseApplications above, like Astur.
+; The status bar. Never in Startup: only Astur goes there (Astur starts RSB
+; when RSB is the chosen bar). A running rsb.exe is closed by [Code] below.
 Source: "..\rsb\target\release\rsb.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -77,3 +77,47 @@ Name: "{userstartup}\Astur"; Filename: "{app}\{#AppExe}"; Tasks: startup
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Astur now"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// Before files are replaced or removed: close Astur, then RSB (Astur first, or
+// it starts RSB again). Each gets WM_CLOSE on its hidden window, which it takes
+// as its Quit: Astur's marker, RSB's RsbHiddenWindow. taskkill without /F
+// reaches visible windows only, and with RSB as the bar Astur has none. Not
+// running: nothing to do. Up to 5 s each; CloseApplications is still there.
+const
+  WM_CLOSE = $0010;
+
+procedure CloseAndWait(const WindowClass: String);
+var
+  Wnd: HWND;
+  Waited: Integer;
+begin
+  Wnd := FindWindowByClassName(WindowClass);
+  if Wnd = 0 then
+    Exit;
+  PostMessage(Wnd, WM_CLOSE, 0, 0);
+  Waited := 0;
+  while (FindWindowByClassName(WindowClass) <> 0) and (Waited < 5000) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+end;
+
+procedure StopAsturAndRsb;
+begin
+  CloseAndWait('astur_marker');
+  CloseAndWait('RsbHiddenWindow');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopAsturAndRsb;
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopAsturAndRsb;
+end;
