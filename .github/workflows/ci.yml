@@ -93,7 +93,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rsb/target
-          key: ${{ runner.os }}-rsb-cargo-${{ hashFiles('rsb/Cargo.lock') }}
+          # Cargo.toml too: its profiles change what is built (mlua-sys at opt-level 2).
+          key: ${{ runner.os }}-rsb-cargo-${{ hashFiles('rsb/Cargo.lock', 'rsb/Cargo.toml') }}
           restore-keys: ${{ runner.os }}-rsb-cargo-
 
       - name: Format

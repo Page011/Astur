@@ -73,6 +73,11 @@ undocumented_unsafe_blocks = "warn"
 [profile.dev]
 panic = "unwind"
 
+# Luau's C++ optimised in debug builds too: unoptimised, widgets load about
+# 2.7 times slower in tests and `cargo run`. Release builds are unchanged.
+[profile.dev.package.mlua-sys]
+opt-level = 2
+
 [profile.release]
 panic = "unwind"
 lto = "thin"
