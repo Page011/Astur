@@ -508,6 +508,7 @@ pub fn run(config_dir: Option<&Path>, log_dir: Option<&Path>, o: &TimelineOpts) 
             gate: Some(Gate::new(gate::select_render(false), Arc::new(Stats::off()))),
             images: Some(ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),
             observe: Some(observer),
+            offline: true,
         },
         Box::new(Sink { tx: ui_tx.clone(), activity: Arc::clone(&activity) }),
     );

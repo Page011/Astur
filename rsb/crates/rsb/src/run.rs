@@ -275,6 +275,7 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             gate: selection.map(|s| Gate::new(s, Arc::clone(&stats))),
             images: Some(engine::ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),
             observe: None,
+            offline: false,
         },
         Box::new(UiSink { tx: ui_tx.clone(), waker: waker.clone() }),
     );

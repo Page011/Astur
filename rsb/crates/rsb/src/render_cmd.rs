@@ -186,6 +186,7 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
             gate: Some(Gate::new(gate::select_render(o.live), Arc::new(Stats::off()))),
             images: None,
             observe: None,
+            offline: true,
         },
         Box::new(ChannelSink(tx)),
     );

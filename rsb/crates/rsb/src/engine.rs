@@ -52,6 +52,9 @@ pub struct EngineOptions {
     pub images: Option<ImageRoute>,
     /// Sees every service event on its way to the script thread (a timeline run keeps the last values).
     pub observe: Option<Observer>,
+    /// No bar on screen (a render, a timeline, a preview): a call may take 5 s of wall time instead of
+    /// 250 ms, so a busy PC does not stop a widget that only waited for the CPU. The CPU limits are the same.
+    pub offline: bool,
 }
 
 /// Called on the hub's thread for each service event.
@@ -148,7 +151,11 @@ pub fn start_with(options: EngineOptions, factory: Box<dyn ServiceFactory>, out:
             clock: options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock)),
             config_dir: options.config_dir,
             path_env: crate::paths::path_env(),
-            limits: Limits::default(),
+            limits: if options.offline {
+                Limits { hard_wall_budget: Duration::from_secs(5), ..Limits::default() }
+            } else {
+                Limits::default()
+            },
             dark: options.dark,
             thread_time: Some(Arc::new(LazyCycleTime(OnceLock::new()))),
             heartbeat: Arc::clone(&heartbeat),
@@ -233,6 +240,7 @@ mod tests {
             gate,
             images,
             observe: None,
+            offline: false,
         }
     }
 
