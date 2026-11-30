@@ -406,13 +406,9 @@ impl Core {
                 let entry = &vm.entry;
                 let load = entry.load.clone();
                 let chunk_name = format!("={chunk}");
+                let shared = sh.clone();
                 let body = lua.create_function(move |lua, ()| {
-                    // Text only: Luau does not check bytecode.
-                    let f = lua
-                        .load(src.as_str())
-                        .set_name(chunk_name.clone())
-                        .set_mode(mlua::chunk::ChunkMode::Text)
-                        .into_function()?;
+                    let f = shared.load_chunk(lua, &src, chunk_name.clone(), builtin)?;
                     load.call::<Lv>(f)
                 })?;
                 let thread = lua.create_thread(body)?;

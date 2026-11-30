@@ -105,6 +105,22 @@ fn chunk_names_never_hold_a_host_path() {
 }
 
 #[test]
+fn a_built_in_loaded_again_keeps_its_lines_and_errors() {
+    // The second instance loads the bytecode the first one compiled.
+    let mut h = Harness::new();
+    h.builtin("widgets/bi.luau", &widget("error('nope')"));
+    h.builtin("widgets/syn.luau", "local x = (\n");
+    h.start(&[(1, "bi"), (2, "bi"), (3, "syn")]);
+    for id in [1, 2] {
+        assert_eq!(plate_of(&h, id), "RSB ERROR - builtin/bi.luau:5 nope; restarting - check its settings in bar.toml");
+    }
+    assert_eq!(
+        plate_of(&h, 3),
+        "RSB ERROR - builtin/syn.luau:2 Expected identifier when parsing expression, got <eof>; restarting - check its settings in bar.toml"
+    );
+}
+
+#[test]
 fn require_inside_the_folder_works_and_outside_is_refused() {
     let mut h = Harness::new();
     h.user("widgets/my/lib/x.luau", "return { v = 41 }");
