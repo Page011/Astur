@@ -5947,7 +5947,7 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
         // bar reserves its height plus the margin on both sides so tiles clear
         // the detached pill. A screen `monitors` leaves out has no bar: the
         // same bar_on as ensure_bars_inner, or its tiles would sit offset.
-        if cfg.bar_enabled
+        if legacy_bar(cfg)
             && cfg.bar_height > 0
             && !cfg.bar_autohide
             && config::bar_on(mask, index, index == primary)
@@ -19284,11 +19284,16 @@ fn focus_follow_worker() {
     }
 }
 
+/// Is Astur's own bar the one in use (`status_bar`)?
+fn legacy_bar(cfg: &Config) -> bool {
+    cfg.bar_choice() == config::StatusBar::Legacy
+}
+
 /// Is widget `w` in a zone of a bar that is drawn? With the bar off (YASB,
 /// No bar) nothing is: the custom command used to keep running hidden every
 /// interval, its side effects included, with nothing showing its output.
 fn bar_shows(cfg: &Config, w: &str) -> bool {
-    cfg.bar_enabled
+    legacy_bar(cfg)
         && cfg.bar_height > 0
         && [&cfg.bar_left, &cfg.bar_center, &cfg.bar_right]
             .iter()
@@ -19299,7 +19304,7 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
     BAR_HEIGHT.store(
-        if cfg.bar_enabled {
+        if legacy_bar(cfg) {
             cfg.bar_height as isize
         } else {
             0
@@ -26114,18 +26119,18 @@ fn main() {
         seed_fullscreen_windows();
 
         // Status bar on every monitor (waybar-style). Register the class once,
-        // build the font, then create a bar window per monitor.
-        if cfg.bar_enabled && cfg.bar_height > 0 {
-            // Class brush is a first-frame fallback only (paint is buffered).
-            let bar_brush = CreateSolidBrush(COLORREF(themed_bar_colors(&cfg).0));
-            let bwc = WNDCLASSW {
-                lpfnWndProc: Some(bar_wndproc),
-                hInstance: hinst,
-                hbrBackground: bar_brush,
-                lpszClassName: w!("astur_bar"),
-                ..Default::default()
-            };
-            RegisterClassW(&bwc);
+        // with the bar off too (a reload can turn it on), then create a bar
+        // window per monitor. Class brush is a first-frame fallback only.
+        let bar_brush = CreateSolidBrush(COLORREF(themed_bar_colors(&cfg).0));
+        let bwc = WNDCLASSW {
+            lpfnWndProc: Some(bar_wndproc),
+            hInstance: hinst,
+            hbrBackground: bar_brush,
+            lpszClassName: w!("astur_bar"),
+            ..Default::default()
+        };
+        RegisterClassW(&bwc);
+        if legacy_bar(&cfg) && cfg.bar_height > 0 {
             // Fonts are built lazily per monitor DPI on first paint.
             ensure_bars();
         }

@@ -177,11 +177,11 @@ static STATE: LazyLock<(Mutex<Published>, Condvar)> =
 
 pub(super) fn publish(mgr: &Manager) {
     // No lock, model copy or wakeup on the default (disabled) path.
-    if !mgr.cfg.yasb_enabled && !ENABLED.load(Ordering::Relaxed) {
+    if !mgr.cfg.workspace_server() && !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let mut state = STATE.0.lock().unwrap();
-    let port = if mgr.cfg.yasb_enabled {
+    let port = if mgr.cfg.workspace_server() {
         mgr.cfg.yasb_port
     } else {
         0
@@ -199,7 +199,7 @@ pub(super) fn publish(mgr: &Manager) {
 /// Runs only on the manager. Relative commands resolve here so rapid scroll
 /// commands accumulate, instead of all targeting the same stale snapshot.
 pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
-    if !mgr.cfg.yasb_enabled || mgr.monitors.is_empty() {
+    if !mgr.cfg.workspace_server() || mgr.monitors.is_empty() {
         return;
     }
     let target = match focus {
