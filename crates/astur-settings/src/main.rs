@@ -20,9 +20,10 @@ use astur_config::{
     key_to_vk, layout_step, parse_chord, parse_gaps, parse_hotkeys, parse_into,
     parse_launcher_entries, parse_pair, parse_system_actions, parse_window_rules, pin_theme_color,
     set_conf_key, text_on, vk_to_key, workspace_label, Action, BarPreset, BarRoles, BindIssue,
-    Config, HotkeyDef, LauncherEntry, Level, MainKey, SystemAction, WindowRule, BAR_ACTIONS,
-    BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS, BAR_WIDGETS, LAYOUTS,
-    MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
+    Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar, SystemAction, WindowRule,
+    BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS,
+    BAR_WIDGETS, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN,
+    PALETTES, SWATCH_NAMES,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
@@ -755,7 +756,8 @@ impl App {
     }
 
     /// Stamp a bar preset's keys into the config as one undoable change, and
-    /// show Astur's bar (Home's Quick setup offers a style with the bar off).
+    /// pick Astur's own bar (Home's Quick setup offers a style while another
+    /// bar, or none, is picked).
     /// The first time each session navbar.conf is copied to navbar.conf.bak
     /// first, so the bar as it was before stays one file copy away.
     fn apply_preset(&mut self, p: &BarPreset) {
@@ -780,7 +782,7 @@ impl App {
             self.backed_up = true;
         }
         self.cfg = stamp(&self.cfg, p);
-        self.cfg.bar_enabled = true;
+        self.cfg.status_bar = Some(StatusBar::Legacy);
         self.commit();
     }
 
@@ -1238,13 +1240,13 @@ impl App {
         if review {
             self.page = Page::Troubleshooting;
         }
-        // The bar preset in use, if the bar is one exactly ("" = its own).
-        let bar_now = if self.cfg.bar_enabled {
-            (BAR_PRESETS.iter())
+        // With Astur's own bar, its preset if it is one exactly ("" = its
+        // own style); else the status_bar value.
+        let bar_now = match self.cfg.bar_choice() {
+            StatusBar::Legacy => (BAR_PRESETS.iter())
                 .find(|p| preset_diff(&self.cfg, &stamp(&self.cfg, p)).is_empty())
-                .map_or("", |p| p.name)
-        } else {
-            "off"
+                .map_or("", |p| p.name),
+            other => other.name(),
         };
         let (mut preset, mut all_keys) = (None, false);
         let launcher = format!("App launcher ({}Space)", mk(&self.cfg));
@@ -1257,7 +1259,7 @@ impl App {
             note(ui, "The basics, one click each. Every change applies at once, and Undo (Ctrl+Z) takes it back.");
             theme_row(ui, f, &mut c.theme, &d.theme);
             layout_row(ui, f, &mut c.layout, &d.layout);
-            preset = bar_style_row(ui, f, bar_now, &mut c.bar_enabled);
+            preset = bar_style_row(ui, f, bar_now, &mut c.status_bar);
             toggle(
                 ui,
                 f,
@@ -1290,7 +1292,6 @@ impl App {
             section(ui, f, "Quick switches");
             for (meta, v, dv) in [
                 ((TILE_LABEL, tile.as_str(), "start_tiled"), &mut c.start_tiled, d.start_tiled),
-                (("Status bar", "Workspaces, the window title and system stats on your screens (which ones: Status bar page).", "enabled"), &mut c.bar_enabled, d.bar_enabled),
                 ((launcher.as_str(), "Search apps, files, sums and the web.", "launcher_enabled"), &mut c.launcher_enabled, d.launcher_enabled),
                 (("Focus follows mouse", "Pointing at a window makes it the active one, no click needed.", "focus_follows_mouse"), &mut c.focus_follows_mouse, d.focus_follows_mouse),
             ] {
@@ -2083,35 +2084,30 @@ impl App {
     fn bar(&mut self, ui: &mut Ui) {
         let (c, f) = (&mut self.cfg, &mut self.find);
         section(ui, f, "Bar");
-        let now = match (c.bar_enabled, c.yasb_enabled) {
-            (true, _) => "astur",
-            (false, true) => "yasb",
-            _ => "none",
-        };
+        // Writes status_bar only: 2.5 still finds its bar in the old keys.
+        let now = c.bar_choice().name();
         let mut which = now.to_string();
         seg_row(
             ui,
             f,
             (
                 "Status bar",
-                "Astur's own bar, YASB showing Astur's workspaces, or no bar.",
-                "enabled, yasb_enabled",
+                "RSB, Astur's own bar from 2.5 (Legacy), YASB showing Astur's workspaces, or no bar.",
+                "status_bar",
             ),
             &mut which,
-            "astur",
-            &[("astur", "Astur bar"), ("yasb", "YASB"), ("none", "No bar")],
+            StatusBar::Rsb.name(), // a new install's
+            &[("legacy", "Legacy"), ("rsb", "RSB"), ("yasb", "YASB"), ("none", "No bar")],
         );
         if which != now {
-            c.bar_enabled = which == "astur";
-            if which != "astur" {
-                c.yasb_enabled = which == "yasb";
-            }
+            c.status_bar = StatusBar::from_name(&which);
         }
+        let choice = c.bar_choice();
         let mut go_yasb = false;
         if !f.on() {
-            if c.bar_enabled {
+            if choice == StatusBar::Legacy {
                 card(ui, |ui| bar_preview(ui, c, 40.0));
-            } else if c.yasb_enabled {
+            } else if choice == StatusBar::Yasb {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("YASB shows Astur's workspaces once it is set up under")
@@ -2126,7 +2122,7 @@ impl App {
         }
         // The rest is Astur's own bar: greyed while another is chosen. Not
         // while searching (a hit's page heading must stay clickable).
-        if self.cfg.bar_enabled || self.find.on() {
+        if choice == StatusBar::Legacy || self.find.on() {
             self.bar_body(ui);
         } else {
             ui.add_enabled_ui(false, |ui| self.bar_body(ui));
@@ -3035,7 +3031,7 @@ impl App {
                     });
                 ui.label("3. Add astur_workspaces to your bar's widgets.left list. In that bar's window_flags, set windows_app_bar: true to reserve space for YASB.");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("4. Reload YASB, then turn off Astur's own bar on the");
+                    ui.label("4. Reload YASB, then pick YASB on the");
                     go_bar = ui.link("Status bar").clicked();
                     ui.label("page.");
                 });
@@ -3790,17 +3786,19 @@ fn scratch_window_row(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config) {
     }
 }
 
-/// Home's bar style: a preset by name (`now`: the one the bar is, "" for its
-/// own, "off" for no bar), or no bar. Returns the preset to apply, which
-/// also turns the bar on.
+/// Home's bar: RSB, a preset of Astur's own bar, or no bar. `now` is the
+/// preset Astur's own bar is ("" for its own style), else the status_bar
+/// value. Returns the preset to apply, which also picks Astur's own bar.
 fn bar_style_row(
     ui: &mut Ui,
     f: &mut Find,
     now: &str,
-    bar_on: &mut bool,
+    bar: &mut Option<StatusBar>,
 ) -> Option<&'static BarPreset> {
     let shown = match now {
-        "off" => "No bar",
+        "rsb" => "RSB",
+        "yasb" => "YASB",
+        "none" => "No bar",
         "" => "Your own style",
         n => BAR_PRESETS
             .iter()
@@ -3810,14 +3808,19 @@ fn bar_style_row(
     let mut apply = None;
     let meta = (
         "Status bar style",
-        "The bar with your workspaces, the clock and more. The Status bar page has previews, which screens show it and every detail.",
-        "enabled, palette, shape",
+        "The bar with your workspaces, the clock and more: RSB, a style of Astur's own bar from 2.5 (Legacy), or none. The Status bar page has every detail.",
+        "status_bar, palette, shape",
     );
-    if row_core(ui, f, meta, now != BAR_PRESETS[0].name, false, |ui| {
+    if row_core(ui, f, meta, now != "rsb", false, |ui| {
         egui::ComboBox::from_id_salt("home-bar-style")
             .selected_text(shown)
             .width(ui.available_width().min(300.0))
             .show_ui(ui, |ui| {
+                if ui.selectable_label(now == "rsb", "RSB").clicked() {
+                    *bar = Some(StatusBar::Rsb);
+                }
+                ui.separator();
+                ui.label(RichText::new("Legacy").color(sub(ui)));
                 for p in BAR_PRESETS {
                     if ui
                         .selectable_label(now == p.name, p.label)
@@ -3828,12 +3831,12 @@ fn bar_style_row(
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(now == "off", "No bar").clicked() {
-                    *bar_on = false;
+                if ui.selectable_label(now == "none", "No bar").clicked() {
+                    *bar = Some(StatusBar::Off);
                 }
             });
     }) {
-        apply = BAR_PRESETS.first();
+        *bar = Some(StatusBar::Rsb);
     }
     apply
 }
@@ -6349,6 +6352,12 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("ipc_allow_launch", b(c.ipc_allow_launch)),
         ("yasb_enabled", b(c.yasb_enabled)),
         ("yasb_port", c.yasb_port.to_string()),
+        // Empty (Undo back to a file without one) reads as no line: the old
+        // keys decide, as in a file from before 3.0.
+        (
+            "status_bar",
+            c.status_bar.map_or("", StatusBar::name).to_string(),
+        ),
         ("foreground_lock_disable", b(c.foreground_lock_disable)),
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
@@ -6371,7 +6380,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("key_consume_right", vk_to_key(c.key_consume_right)),
     ];
     let mut nav_updates: Vec<(&str, String)> = vec![
-        ("enabled", b(c.bar_enabled)),
+        // Not `enabled`: status_bar picks the bar, and 2.5's switch stays as
+        // it was so going back to 2.5 finds its bar.
         ("height", c.bar_height.to_string()),
         ("bottom", b(c.bar_bottom)),
         ("padding", c.bar_padding.to_string()),
@@ -9938,6 +9948,28 @@ mod tests {
         assert!(read().contains("layout = grid"));
         // The navbar file was never touched.
         assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "height = 30\n");
+    }
+
+    #[test]
+    fn picking_a_bar_writes_status_bar_only() {
+        // A 2.5 file running YASB: picking a bar writes status_bar and leaves
+        // 2.5's keys as they were; Undo gives the old keys the say again.
+        let paths = temp_paths("bar", "yasb_enabled = true\n", "enabled = false\n");
+        let mut app = App::load(paths.clone());
+        assert_eq!(app.cfg.bar_choice(), StatusBar::Yasb);
+        for (bar, line) in [
+            (StatusBar::Rsb, "status_bar = rsb"),
+            (StatusBar::Legacy, "status_bar = legacy"),
+        ] {
+            app.cfg.status_bar = Some(bar);
+            app.commit();
+            let wm = std::fs::read_to_string(&paths[0]).unwrap();
+            assert_eq!(wm, format!("yasb_enabled = true\n{line}\n"));
+        }
+        app.undo_all();
+        let read = |i: usize| std::fs::read_to_string(&paths[i]).unwrap();
+        assert_eq!(parse_pair(&read(0), &read(1)).bar_choice(), StatusBar::Yasb);
+        assert_eq!(read(1), "enabled = false\n");
     }
 
     #[test]

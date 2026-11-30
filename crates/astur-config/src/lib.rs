@@ -3356,15 +3356,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.yasb_port = port;
                 }
             }
-            "status_bar" => {
-                c.status_bar = match v.trim().to_ascii_lowercase().as_str() {
-                    "legacy" => Some(StatusBar::Legacy),
-                    "rsb" => Some(StatusBar::Rsb),
-                    "yasb" => Some(StatusBar::Yasb),
-                    "none" => Some(StatusBar::Off),
-                    _ => c.status_bar,
-                }
-            }
+            "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
             "ipc_pipe" => {
                 if !v.is_empty() {
                     c.ipc_pipe = v.to_string()
@@ -4121,6 +4113,27 @@ pub enum StatusBar {
     Yasb,
     /// `none`.
     Off,
+}
+
+impl StatusBar {
+    const ALL: [Self; 4] = [Self::Legacy, Self::Rsb, Self::Yasb, Self::Off];
+
+    /// Its `status_bar` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Rsb => "rsb",
+            Self::Yasb => "yasb",
+            Self::Off => "none",
+        }
+    }
+
+    /// The choice a `status_bar` value names, in any case.
+    pub fn from_name(v: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.name().eq_ignore_ascii_case(v.trim()))
+    }
 }
 
 /// The main key: held for every built-in hotkey, the workspace keys, mouse
@@ -5817,6 +5830,10 @@ outer_gap = 4
         ] {
             let c = parse_pair(&format!("status_bar = {v}"), "");
             assert_eq!((c.bar_choice(), c.workspace_server()), (bar, server), "{v}");
+        }
+        // What Settings writes reads back as the same choice.
+        for s in StatusBar::ALL {
+            assert_eq!(StatusBar::from_name(s.name()), Some(s));
         }
     }
 
