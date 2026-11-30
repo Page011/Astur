@@ -19364,6 +19364,17 @@ unsafe fn rsb_start(exe: &std::path::Path) -> Option<(HWND, HANDLE)> {
     None
 }
 
+/// Tray Quit ends RSB too (D16) when Astur runs it, by the close RSB handles
+/// as its Quit. Not through `rsb_worker`: Astur exits before it would act.
+unsafe fn rsb_close() {
+    if RSB_WANT.swap(false, Ordering::Relaxed) {
+        if let Some((hwnd, process)) = rsb_find() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
 /// Astur's bar for the rest of the session, and why.
 unsafe fn rsb_give_up(why: &str) {
     log_error!("{why}: using Astur's own bar until Astur restarts");
@@ -25519,6 +25530,7 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     TRAY_SETTINGS => tray_open_settings_async(),
                     TRAY_QUIT => {
                         tray_remove(h);
+                        rsb_close();
                         restore_all_windows();
                         PostQuitMessage(0);
                     }
