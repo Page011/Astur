@@ -268,19 +268,10 @@ fn dispatch(
     let parts: Vec<_> = command.split_whitespace().collect();
     let result = match parts.as_slice() {
         ["query", "monitors"] => Ok(monitors.clone()),
+        // Other names (YASB 3 adds window_managed, monitor_added and more) are
+        // fine: those events just never come.
         ["sub", "-e", events @ ..]
-            if (events.contains(&"workspace_updated") || events.contains(&"all"))
-                && events.iter().all(|e| {
-                    matches!(
-                        *e,
-                        "workspace_activated"
-                            | "workspace_deactivated"
-                            | "workspace_updated"
-                            | "focus_changed"
-                            | "focused_container_moved"
-                            | "all"
-                    )
-                }) =>
+            if events.contains(&"workspace_updated") || events.contains(&"all") =>
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
@@ -677,6 +668,14 @@ mod tests {
                 }
             ]
         );
+        // YASB 3's GlazewmWorkspaceList line, word for word.
+        let yasb3 = "sub -e workspace_activated workspace_deactivated workspace_updated focus_changed focused_container_moved window_managed window_unmanaged monitor_added monitor_removed monitor_updated user_config_changed";
+        let reply = dispatch(yasb3, &state, &monitors, &mut subscribed, &mut |f| {
+            commands.push(f)
+        });
+        let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["success"], true);
+        assert!(subscribed);
     }
 
     struct TestServer {
