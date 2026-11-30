@@ -1794,7 +1794,7 @@ a grant names.
 |---|---|---|
 | CPU time per call into a widget (handler, timer, effect, function prop, task resume) | 10 ms | the widget stops: `STOPPED - my/weather ran over 10 ms; fix it and save` |
 | Wall time per call, whatever the CPU | 250 ms | same |
-| Loading a file and `setup` | 50 ms | `ran over 50 ms while loading` |
+| Loading a file and `setup` | 100 ms | `ran over 100 ms while loading` |
 | CPU per widget in any second | 250 ms | `used too much CPU` |
 | Effect and computed re-runs in one turn | 1000 | `is in an update loop (an effect changes what it reads)` |
 | Events a widget emits | 50 a second | dropped and counted |

@@ -129,7 +129,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             callback_budget: Duration::from_millis(10),
-            setup_budget: Duration::from_millis(50),
+            setup_budget: Duration::from_millis(100),
             hard_wall_budget: Duration::from_millis(250),
             cpu_window: Duration::from_secs(1),
             cpu_window_budget: Duration::from_millis(250),

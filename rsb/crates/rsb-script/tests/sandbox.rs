@@ -397,12 +397,12 @@ fn memory_in_a_vm_is_bounded_by_the_total() {
 }
 
 #[test]
-fn setup_has_its_own_fifty_ms_budget() {
+fn setup_has_its_own_hundred_ms_budget() {
     let mut h = Harness::new();
     let took =
         timed(&mut h, 1, "slowsetup", &widget("local t = os.clock() while os.clock() - t < 0.2 do end return nil"));
-    assert_eq!(plate_of(&h, 1), "STOPPED - slowsetup ran over 50 ms while loading; fix it and save");
-    assert!(took < Duration::from_millis(80), "{took:?}");
+    assert_eq!(plate_of(&h, 1), "STOPPED - slowsetup ran over 100 ms while loading; fix it and save");
+    assert!(took < Duration::from_millis(130), "{took:?}");
 }
 
 #[test]
