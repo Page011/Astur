@@ -19284,9 +19284,161 @@ fn focus_follow_worker() {
     }
 }
 
-/// Is Astur's own bar the one in use (`status_bar`)?
+/// Is Astur's own bar the one in use (`status_bar`)? Also for rsb once RSB
+/// has failed (`rsb_give_up`).
 fn legacy_bar(cfg: &Config) -> bool {
-    cfg.bar_choice() == config::StatusBar::Legacy
+    match cfg.bar_choice() {
+        config::StatusBar::Legacy => true,
+        config::StatusBar::Rsb => RSB_FAILED.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+/// `status_bar = rsb`: keep RSB running. Set by every config Astur applies
+/// (`apply_bar_statics`), which also signals `RSB_WAKE` for `rsb_worker`.
+static RSB_WANT: AtomicBool = AtomicBool::new(false);
+/// rsb.exe is missing or crashed 3 times in a minute: Astur's own bar stands
+/// in for it until Astur restarts.
+static RSB_FAILED: AtomicBool = AtomicBool::new(false);
+/// Auto-reset event: `RSB_WANT` was set (0 if it could not be made).
+static RSB_WAKE: LazyLock<isize> = LazyLock::new(|| unsafe {
+    use windows::Win32::System::Threading::CreateEventW;
+    CreateEventW(None, false, false, PCWSTR::null()).map_or(0, |h| h.0 as isize)
+});
+
+fn rsb_want(on: bool) {
+    use windows::Win32::System::Threading::SetEvent;
+    RSB_WANT.store(on && !RSB_FAILED.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = unsafe { SetEvent(HANDLE(*RSB_WAKE as _)) };
+}
+
+/// Block until `RSB_WANT` is `want`, or `until` passes.
+unsafe fn rsb_wait(want: bool, until: Option<Instant>) {
+    while RSB_WANT.load(Ordering::Relaxed) != want {
+        let ms = match until {
+            None => u32::MAX, // INFINITE
+            Some(t) => match t.checked_duration_since(Instant::now()) {
+                Some(d) => d.as_millis().max(1) as u32,
+                None => return,
+            },
+        };
+        let _ = WaitForSingleObject(HANDLE(*RSB_WAKE as _), ms);
+    }
+}
+
+/// The running bar, by the hidden window RSB keeps (rsb-win's
+/// `RsbHiddenWindow`): that window, to close it, and its process, to wait on.
+unsafe fn rsb_find() -> Option<(HWND, HANDLE)> {
+    let hwnd = FindWindowW(w!("RsbHiddenWindow"), PCWSTR::null()).ok()?;
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    Some((hwnd, OpenProcess(access, false, pid).ok()?))
+}
+
+/// Start rsb.exe with no window, as the desktop user even when Astur runs as
+/// admin (its widgets are scripts from user-writable files), and give it 10 s
+/// to show up.
+unsafe fn rsb_start(exe: &std::path::Path) -> Option<(HWND, HANDLE)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if uac_elevated() {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        shell_execute_unelevated(&exe.to_string_lossy(), "", SW_HIDE.0);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    } else if let Err(e) = std::process::Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        log_error!("RSB not started ({}): {e}", exe.display());
+    }
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(found) = rsb_find() {
+            return Some(found);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
+/// Astur's bar for the rest of the session, and why.
+unsafe fn rsb_give_up(why: &str) {
+    log_error!("{why}: using Astur's own bar until Astur restarts");
+    RSB_FAILED.store(true, Ordering::Relaxed);
+    reload_config_now();
+}
+
+/// Runs RSB (rsb.exe beside Astur) while `status_bar = rsb`, adopting one
+/// already running. Another bar picked: it is closed. It crashed: started
+/// again after 1 s, then 2 s; a third crash in a minute, or no rsb.exe, gives
+/// Astur's own bar back. It quit by itself (exit 0, its own Quit): left
+/// alone until rsb is picked again.
+fn rsb_worker() {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForMultipleObjects};
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("rsb.exe")));
+    let mut crashes: Vec<Instant> = Vec::new();
+    unsafe {
+        if *RSB_WAKE == 0 {
+            return rsb_give_up("RSB cannot be watched (no event)");
+        }
+        loop {
+            rsb_wait(true, None);
+            let Some(exe) = exe.as_deref().filter(|e| e.exists()) else {
+                return rsb_give_up("rsb.exe is not in Astur's folder");
+            };
+            let why = match rsb_find().or_else(|| rsb_start(exe)) {
+                None => "no bar 10 s after starting it".to_string(),
+                Some((hwnd, process)) => {
+                    // Until it exits, or a wake finds another bar picked.
+                    let wake = HANDLE(*RSB_WAKE as _);
+                    while RSB_WANT.load(Ordering::Relaxed) {
+                        if WaitForMultipleObjects(&[process, wake], false, u32::MAX)
+                            == WAIT_OBJECT_0
+                        {
+                            break;
+                        }
+                    }
+                    let running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+                    if running {
+                        // Another bar picked: the close RSB handles as its Quit.
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
+                            log_error!("RSB did not close within 5 s");
+                        }
+                    }
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(process, &mut code);
+                    let _ = CloseHandle(process);
+                    if running || !RSB_WANT.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if code == 0 {
+                        log_info!("RSB quit; it starts again when rsb is picked again");
+                        rsb_wait(false, None);
+                        continue;
+                    }
+                    format!("exit code {code:#x}")
+                }
+            };
+            crashes.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+            crashes.push(Instant::now());
+            if crashes.len() >= 3 {
+                return rsb_give_up(&format!("RSB stopped 3 times in a minute ({why})"));
+            }
+            let secs = 1 << (crashes.len() - 1);
+            log_error!("RSB stopped ({why}); starting it again in {secs} s");
+            rsb_wait(
+                false,
+                Some(Instant::now() + std::time::Duration::from_secs(secs)),
+            );
+        }
+    }
 }
 
 /// Is widget `w` in a zone of a bar that is drawn? With the bar off (YASB,
@@ -19311,6 +19463,7 @@ fn apply_bar_statics(cfg: &Config) {
         },
         Ordering::Relaxed,
     );
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb);
     BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
     BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
     BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
@@ -26261,6 +26414,8 @@ fn main() {
         // Optional local-only named-pipe command API; blocks on its own worker.
         spawn_named("ipc", ipc_worker);
         spawn_named("yasb", yasb::worker);
+        // RSB, the bar, while status_bar = rsb.
+        spawn_named("rsb", rsb_worker);
         // Crash rescue: un-hide anything a previous (killed) instance left hidden
         // BEFORE the manager adopts windows. The shows are posted, so a window
         // whose show lands after the startup scan is adopted by its SHOW event.
