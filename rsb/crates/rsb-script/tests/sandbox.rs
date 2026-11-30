@@ -125,6 +125,20 @@ fn require_inside_the_folder_works_and_outside_is_refused() {
 }
 
 #[test]
+fn a_user_file_is_only_ever_loaded_as_source() {
+    // Luau does not check bytecode, so a user file that is bytecode never reaches it, as a widget or a module.
+    let bc = String::from_utf8(mlua::prelude::LuaCompiler::new().compile("return 1").unwrap()).unwrap();
+    let mut h = Harness::new();
+    h.user("widgets/bc.luau", &bc);
+    h.user("widgets/my/bc.luau", &bc);
+    h.user("widgets/my/w.luau", &widget("local x = require('./bc') return nil"));
+    h.start(&[(1, "bc"), (2, "my/w")]);
+    for id in [1, 2] {
+        assert!(plate_of(&h, id).contains("binary chunk"), "{}", plate_of(&h, id));
+    }
+}
+
+#[test]
 fn modules_are_cached_per_instance_and_reload_with_their_user() {
     let mut h = Harness::new();
     h.user("widgets/my/lib.luau", "local n = 0 return { next = function() n += 1 return n end }");

@@ -1387,7 +1387,9 @@ fn require(
     let Some((chunk, src)) = found else {
         return Err(rt(format!("module '{spec}' not found")));
     };
-    let f = lua.load(src.as_str()).set_name(format!("={chunk}")).into_function()?;
+    // Text only: Luau does not check bytecode.
+    let f =
+        lua.load(src.as_str()).set_name(format!("={chunk}")).set_mode(mlua::chunk::ChunkMode::Text).into_function()?;
     let loader = load.borrow().clone().ok_or_else(|| rt("the runtime is not ready"))?;
     if let Some(i) = sh.st.borrow_mut().instances.get_mut(&inst) {
         i.loading.push(resolved.clone());

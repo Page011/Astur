@@ -407,7 +407,12 @@ impl Core {
                 let load = entry.load.clone();
                 let chunk_name = format!("={chunk}");
                 let body = lua.create_function(move |lua, ()| {
-                    let f = lua.load(src.as_str()).set_name(chunk_name.clone()).into_function()?;
+                    // Text only: Luau does not check bytecode.
+                    let f = lua
+                        .load(src.as_str())
+                        .set_name(chunk_name.clone())
+                        .set_mode(mlua::chunk::ChunkMode::Text)
+                        .into_function()?;
                     load.call::<Lv>(f)
                 })?;
                 let thread = lua.create_thread(body)?;
