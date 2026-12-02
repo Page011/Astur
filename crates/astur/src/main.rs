@@ -19388,7 +19388,13 @@ unsafe fn rsb_close() {
 unsafe fn rsb_give_up(why: &str) {
     log_error!("{why}: using Astur's own bar until Astur restarts");
     RSB_FAILED.store(true, Ordering::Relaxed);
-    reload_config_now();
+    // The config Astur runs on, not a new read: a file another program holds
+    // open, or saved unreadable, must not leave the screen with no bar.
+    let cfg = UI_CFG.lock().unwrap().clone();
+    match cfg {
+        Some(cfg) => apply_config_full(cfg),
+        None => reload_config_now(),
+    }
 }
 
 /// Runs RSB (rsb.exe beside Astur) while `status_bar = rsb`, adopting one
@@ -24798,13 +24804,14 @@ unsafe fn enable_shutdown_priv() {
 }
 
 unsafe fn reload_config_now() {
-    let cfg = match load_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            log_error!("config reload skipped, current settings kept: {e}");
-            return;
-        }
-    };
+    match load_config() {
+        Ok(cfg) => apply_config_full(cfg),
+        Err(e) => log_error!("config reload skipped, current settings kept: {e}"),
+    }
+}
+
+/// `cfg` applied to every part of Astur, the bars rebuilt.
+unsafe fn apply_config_full(cfg: Config) {
     apply_hook_config(&cfg);
     apply_theme(&cfg);
     apply_bar_statics(&cfg);
