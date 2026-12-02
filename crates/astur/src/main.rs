@@ -1701,13 +1701,14 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         tab_bars_repaint();
         bar_icons_retire();
         bar_icons_sweep();
-        if BAR_HEIGHT.load(Ordering::Relaxed) > 0 {
-            ensure_bars();
-        } else {
+        if BAR_HEIGHT.load(Ordering::Relaxed) == 0 {
             for b in BARS.lock().unwrap().iter() {
                 let _ = ShowWindow(hwnd_from(b.hwnd), SW_HIDE);
             }
         }
+        // With no bar it drops the hidden bars' wheel areas: else the wheel
+        // over that strip (RSB's, now) still went to Astur's own bar.
+        ensure_bars();
     } else if msg == WM_REARM_HOOKS && !EXITING.load(Ordering::Relaxed) {
         // Watchdog says the OS dropped our hooks. Re-install on this thread —
         // low-level hooks belong to the thread that pumps their messages.
