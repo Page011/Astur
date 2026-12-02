@@ -93,7 +93,9 @@ fn main() -> eframe::Result {
         }),
     );
     // The window is gone: RSB changes still queued go out now, and what the
-    // page would have said about them is told in a box.
+    // page would have said about them is told in a box. Astur's own files are
+    // written, so the lock goes first: a new Settings may open meanwhile.
+    drop(lock);
     if let Some(said) = rsb_flush() {
         sys::tell(&said);
     }
@@ -2993,13 +2995,16 @@ impl App {
             &mut c.yasb_enabled,
             d.yasb_enabled,
         );
-        when(ui, f, c.yasb_enabled, |ui, f| {
+        // Also with RSB or YASB as the status bar, which turn the server on
+        // whatever the switch says (RSB follows the port by itself).
+        let serving = c.workspace_server();
+        when(ui, f, serving, |ui, f| {
             row(
                 ui,
                 f,
                 (
                     "Port",
-                    "Default 6123. Choose a free port and use the same one in YASB.",
+                    "Default 6123. Choose a free port and use the same one in YASB; RSB follows it by itself.",
                     "yasb_port",
                 ),
                 &mut c.yasb_port,
@@ -7036,8 +7041,13 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
     } else {
         s.edits.first().cloned()
     };
-    // Pictures missing, for another scheme or size, or failed last visit.
-    let stale = (s.gallery.as_ref()).is_none_or(|g| g.0 != s.want || (s.reread && g.1.is_err()));
+    // Pictures missing, for another scheme or size, or a visit ago with no
+    // list or any picture missing (a draw that failed or timed out).
+    let partial = |g: &Result<Gallery, String>| {
+        g.as_ref()
+            .map_or(true, |(p, _)| p.iter().any(|p| p.3.is_none()))
+    };
+    let stale = (s.gallery.as_ref()).is_none_or(|g| g.0 != s.want || (s.reread && partial(&g.1)));
     let args = match &edit {
         Some(edit) => rsb_args(&s, edit),
         None if (s.get.is_none() || s.reread || stale) && s.drawn == ctx.cumulative_pass_nr() => {
@@ -7141,12 +7151,12 @@ fn rsb_args(s: &Rsb, (key, value): &(String, Option<String>)) -> Vec<String> {
 /// Returns what the page would have said about these last changes.
 fn rsb_flush() -> Option<String> {
     let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
-    let said = {
+    let (said, read) = {
         let s = lock();
         if s.edits.is_empty() {
             return None;
         }
-        s.said.clone()
+        (s.said.clone(), matches!(s.get, Some(Ok(_))))
     };
     // The running call is bounded by its own 5 s limits; the cap is only for
     // a worker that died. Never ahead of it: it may hold the head change.
@@ -7161,6 +7171,10 @@ fn rsb_flush() -> Option<String> {
         .filter(|now| Some(now) != said.as_ref())
         .into_iter()
         .collect();
+    // A read that failed meanwhile dropped the queue, as in the page.
+    if let (true, Some(Err(e))) = (read, &s.get) {
+        tell.push(format!("RSB's last changes were not saved: {e}"));
+    }
     while let Some(edit) = s.edits.first().cloned() {
         let mut args = rsb_args(&s, &edit);
         args.push("--no-wait".into());
