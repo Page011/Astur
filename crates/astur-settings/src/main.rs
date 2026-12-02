@@ -6703,6 +6703,9 @@ struct Rsb {
     drawn: u64,
     gallery: Option<(GalleryKey, Result<Gallery, String>)>,
     want: GalleryKey,
+    /// The file versions (a reply's `files`) the queued changes were picked
+    /// on, sent as their `--expect` (`rsb_next_expect`).
+    expect: Option<serde_json::Value>,
 }
 
 type GalleryKey = (bool, u32);
@@ -6726,6 +6729,7 @@ static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     drawn: 0,
     gallery: None,
     want: (false, 100),
+    expect: None,
 });
 
 /// RSB's own settings, read and changed through `rsb settings` (RSB's
@@ -7079,22 +7083,47 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
         if reply.is_err() || get.is_err() {
             s.edits.clear();
         }
+        let wrote = edit.as_ref().and(reply.as_ref().ok());
+        s.expect = rsb_next_expect(
+            s.expect.take(),
+            !s.edits.is_empty(),
+            wrote,
+            get.as_ref().ok(),
+        );
         s.get = Some(get);
         s.running = false;
         ctx.request_repaint();
     });
 }
 
-/// The words for one change, with the file versions the page shows as
+/// The versions the next change is checked against, after a call. Nothing
+/// queued: those of the fresh read (none if it failed). After a write: that
+/// write's own. Else, a read that came while changes waited: unchanged, as
+/// they were picked on the page before it, and a hand edit since must be
+/// refused, not overwritten.
+fn rsb_next_expect(
+    was: Option<serde_json::Value>,
+    queued: bool,
+    wrote: Option<&serde_json::Value>,
+    read: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (queued, wrote) {
+        (false, _) => read.map(|r| r["files"].clone()),
+        (true, Some(w)) => Some(w["files"].clone()),
+        (true, None) => was,
+    }
+}
+
+/// The words for one change, with the file versions it was picked on as
 /// `--expect`: a hand edit made since is refused, not overwritten.
 fn rsb_args(s: &Rsb, (key, value): &(String, Option<String>)) -> Vec<String> {
     let mut args = match value {
         Some(v) => vec!["set".into(), key.clone(), v.clone()],
         None => vec!["unset".into(), key.clone()],
     };
-    if let Some(Ok(get)) = &s.get {
+    if let Some(files) = &s.expect {
         for file in ["bar.toml", "style.css"] {
-            if let Some(hash) = get["files"][file]["hash"].as_str() {
+            if let Some(hash) = files[file]["hash"].as_str() {
                 args.extend(["--expect".into(), format!("{file}={hash}")]);
             }
         }
@@ -7118,13 +7147,10 @@ fn rsb_flush() {
         let mut args = rsb_args(&s, &edit);
         args.push("--no-wait".into());
         s.edits.remove(0);
-        if rsb_settings(&args).is_err() {
-            break;
-        }
-        // Fresh versions for the next change's --expect.
-        s.get = Some(rsb_settings(&["get".into()]));
-        if !matches!(s.get, Some(Ok(_))) {
-            break;
+        match rsb_settings(&args) {
+            // The next change is checked against this write's versions.
+            Ok(reply) => s.expect = Some(reply["files"].clone()),
+            Err(_) => break,
         }
     }
 }
@@ -10550,6 +10576,35 @@ mod tests {
         assert_eq!(
             rsb_broken(&get, "style.css"),
             "RSB could not read style.css."
+        );
+    }
+
+    #[test]
+    fn a_queued_rsb_change_is_checked_against_the_files_it_was_picked_on() {
+        let files = |h: &str| serde_json::json!({"files": {"bar.toml": {"hash": h}}});
+        let (seen, hand, wrote) = (files("seen"), files("hand-edited"), files("written"));
+        let hash = |e: Option<serde_json::Value>| e.map(|f| f["bar.toml"]["hash"].clone());
+        // Nothing queued: a fresh read's versions, or none if it failed.
+        assert_eq!(
+            hash(rsb_next_expect(None, false, None, Some(&seen))),
+            Some("seen".into())
+        );
+        assert_eq!(
+            rsb_next_expect(Some(seen["files"].clone()), false, None, None),
+            None
+        );
+        // A read that came while a change waited (a hand edit since, say):
+        // the change keeps the versions it was picked on, so RSB refuses it.
+        let was = Some(seen["files"].clone());
+        assert_eq!(
+            hash(rsb_next_expect(was, true, None, Some(&hand))),
+            Some("seen".into())
+        );
+        // After a write, the next queued change goes on from what it wrote.
+        let was = Some(seen["files"].clone());
+        assert_eq!(
+            hash(rsb_next_expect(was, true, Some(&wrote), Some(&hand))),
+            Some("written".into())
         );
     }
 
