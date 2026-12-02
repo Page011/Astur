@@ -1040,7 +1040,7 @@ impl App {
                 if self.applied != self.session
                     && ui
                         .button("Undo all")
-                        .on_hover_text("Undo all changes from this session")
+                        .on_hover_text("Undo all changes to Astur's settings from this session")
                         .clicked()
                 {
                     self.undo_all();
@@ -6848,6 +6848,10 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
                 warn_note(ui, said);
             }
             if !f.on() {
+                note(
+                    ui,
+                    "Undo covers Astur's own settings, not RSB's: a row's reset arrow puts back the preset's value.",
+                );
                 if let Some(dir) = v["config_dir"].as_str() {
                     ui.add_space(4.0);
                     if ui.button("Open RSB folder").clicked() {
@@ -6937,7 +6941,8 @@ fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Galler
     let words = ["preview", "--all", "--theme", theme, "--width", &width];
     let mut args: Vec<String> = words.map(String::from).to_vec();
     args.extend(["--scale".into(), scale.to_string()]);
-    let previews = rsb_settings(&args)?;
+    // No pictures (a draw failed, a timeout) still leaves the cards to pick.
+    let previews = rsb_settings(&args).unwrap_or_default();
     let picture = |name: &str| {
         let all = previews["previews"].as_array()?;
         let path = all.iter().find(|p| p["name"] == name)?["path"].as_str()?;
