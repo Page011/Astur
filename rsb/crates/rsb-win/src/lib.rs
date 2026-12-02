@@ -530,6 +530,9 @@ pub struct UiOptions {
     /// with one monitor. Their bars and popups are placed offscreen like
     /// every test window; `monitors()` lists them.
     pub extra_monitors: Vec<MonitorInfo>,
+    /// The hidden window's title. `rsb` puts the port of the window manager it
+    /// connects to there, so Astur can tell which port a running bar is on.
+    pub hidden_title: String,
 }
 
 pub struct Ui {
@@ -578,7 +581,7 @@ impl Ui {
         }
         wnd::register_classes()?;
         let shared = Rc::new(Shared::new());
-        let hidden = wnd::create_hidden(Rc::as_ptr(&shared))?;
+        let hidden = wnd::create_hidden(Rc::as_ptr(&shared), &options.hidden_title)?;
         let raw = sys::raw(hidden);
         shared.hidden.set(raw);
         shared.taskbar_created.set(wnd::taskbar_created_message());

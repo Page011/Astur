@@ -19333,19 +19333,27 @@ unsafe fn rsb_wait(want: bool, until: Option<Instant>) {
 }
 
 /// The running bar, by the hidden window RSB keeps (rsb-win's
-/// `RsbHiddenWindow`): that window, to close it, and its process, to wait on.
-unsafe fn rsb_find() -> Option<(HWND, HANDLE)> {
+/// `RsbHiddenWindow`): that window, to close it, its process, to wait on,
+/// and the port it looks for Astur on, which RSB puts in that window's title
+/// (none, from an RSB before `--wm-port`: its only port, 6123).
+unsafe fn rsb_find() -> Option<(HWND, HANDLE, u16)> {
     let hwnd = FindWindowW(w!("RsbHiddenWindow"), PCWSTR::null()).ok()?;
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-    Some((hwnd, OpenProcess(access, false, pid).ok()?))
+    let process = OpenProcess(access, false, pid).ok()?;
+    let mut title = [0u16; 8];
+    let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+    let port = String::from_utf16_lossy(&title[..n])
+        .parse()
+        .unwrap_or(6123);
+    Some((hwnd, process, port))
 }
 
 /// Start rsb.exe with no window, as the desktop user even when Astur runs as
 /// admin (its widgets are scripts from user-writable files), on the port
 /// Astur serves workspaces on, and give it 10 s to show up.
-unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE)> {
+unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE, u16)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let port = port.to_string();
@@ -19377,7 +19385,7 @@ unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE)> 
 /// as its Quit. Not through `rsb_worker`: Astur exits before it would act.
 unsafe fn rsb_close() {
     if RSB_WANT.swap(false, Ordering::Relaxed) {
-        if let Some((hwnd, process)) = rsb_find() {
+        if let Some((hwnd, process, _)) = rsb_find() {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             let _ = CloseHandle(process);
         }
@@ -19419,18 +19427,12 @@ fn rsb_worker() {
             let Some(exe) = exe.as_deref().filter(|e| e.exists()) else {
                 return rsb_give_up("rsb.exe is not in Astur's folder");
             };
-            // A bar already running is taken as on RSB's own default port,
-            // so on another port it is replaced. ponytail: with a custom port
-            // a restarted Astur restarts RSB too; RSB could name its port in
-            // RsbHiddenWindow's title if that ever matters.
+            // A bar already running is kept if it is on Astur's port, else
+            // replaced (the loop below sees another port at once).
             let port = RSB_PORT.load(Ordering::Relaxed);
-            let (found, on) = match rsb_find() {
-                Some(found) => (Some(found), 6123),
-                None => (rsb_start(exe, port), port),
-            };
-            let why = match found {
+            let why = match rsb_find().or_else(|| rsb_start(exe, port)) {
                 None => "no bar 10 s after starting it".to_string(),
-                Some((hwnd, process)) => {
+                Some((hwnd, process, on)) => {
                     // Until it exits, or a wake finds another bar picked or
                     // another port.
                     let wake = HANDLE(*RSB_WAKE as _);
@@ -19851,10 +19853,12 @@ fn config_watcher(unread: bool) {
             continue;
         }
         log_info!("config changed on disk — reloading {groups:?}");
-        // Statics the hooks/workers read directly.
+        // Statics the hooks/workers read directly. The theme first: it keeps
+        // this config (UI_CFG), which the RSB worker that the bar statics
+        // wake may apply at once (rsb_give_up).
         apply_hook_config(&cfg);
-        apply_bar_statics(&cfg);
         apply_theme(&cfg);
+        apply_bar_statics(&cfg);
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {

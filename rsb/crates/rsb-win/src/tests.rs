@@ -205,6 +205,16 @@ fn hidden_window_is_a_top_level_window_never_shown() {
 }
 
 #[test]
+fn the_hidden_window_carries_its_title() {
+    // rsb puts the window manager's port there, for Astur to read.
+    let ui = Ui::new(UiOptions { hidden_title: "7000".into(), ..UiOptions::default() }).unwrap();
+    let mut text = [0u16; 16];
+    // SAFETY: a buffer of the length the call is given.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(ui.hidden, &mut text) };
+    assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "7000");
+}
+
+#[test]
 fn repeated_wakes_collapse_into_one_event() {
     let mut ui = Ui::new(UiOptions::default()).unwrap();
     let waker = ui.waker();

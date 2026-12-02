@@ -241,7 +241,10 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             MonitorInfo { index: 0, handle: 0, device: String::new(), primary: false, rect, work: rect, dpi }
         })
         .collect();
-    let mut ui = match Ui::new(UiOptions { probe: opts.probe_ui, extra_monitors }) {
+    // The port this bar looks for the window manager on (6123 is the
+    // workspaces service's default), where Astur can read it.
+    let hidden_title = opts.wm_port.unwrap_or(6123).to_string();
+    let mut ui = match Ui::new(UiOptions { probe: opts.probe_ui, extra_monitors, hidden_title }) {
         Ok(ui) => ui,
         Err(e) => {
             log::error!("cannot create the UI: {e}");

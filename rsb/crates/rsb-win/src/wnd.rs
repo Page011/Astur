@@ -121,14 +121,15 @@ pub(crate) fn taskbar_created_message() -> u32 {
 
 /// The never-shown top-level window that receives wakes and the broadcasts.
 /// Top-level, not message-only: message-only windows get no broadcasts.
-pub(crate) fn create_hidden(shared: *const Shared) -> Result<HWND, WinError> {
+pub(crate) fn create_hidden(shared: *const Shared, title: &str) -> Result<HWND, WinError> {
+    let title = windows::core::HSTRING::from(title);
     // SAFETY: the class is registered; `shared` outlives the window (Ui
     // destroys every window before it drops the Rc).
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             HIDDEN_CLASS,
-            w!(""),
+            &title,
             WS_POPUP,
             0,
             0,
