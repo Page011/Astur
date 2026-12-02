@@ -19,7 +19,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
+    Ordering,
 };
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -19301,14 +19302,18 @@ static RSB_WANT: AtomicBool = AtomicBool::new(false);
 /// rsb.exe is missing or crashed 3 times in a minute: Astur's own bar stands
 /// in for it until Astur restarts.
 static RSB_FAILED: AtomicBool = AtomicBool::new(false);
-/// Auto-reset event: `RSB_WANT` was set (0 if it could not be made).
+/// `yasb_port`, the port Astur serves workspaces on: rsb.exe is told it with
+/// `--wm-port`, and a change restarts RSB.
+static RSB_PORT: AtomicU16 = AtomicU16::new(6123);
+/// Auto-reset event: `RSB_WANT` or `RSB_PORT` was set (0 if it could not be made).
 static RSB_WAKE: LazyLock<isize> = LazyLock::new(|| unsafe {
     use windows::Win32::System::Threading::CreateEventW;
     CreateEventW(None, false, false, PCWSTR::null()).map_or(0, |h| h.0 as isize)
 });
 
-fn rsb_want(on: bool) {
+fn rsb_want(on: bool, port: u16) {
     use windows::Win32::System::Threading::SetEvent;
+    RSB_PORT.store(port, Ordering::Relaxed);
     RSB_WANT.store(on && !RSB_FAILED.load(Ordering::Relaxed), Ordering::Relaxed);
     let _ = unsafe { SetEvent(HANDLE(*RSB_WAKE as _)) };
 }
@@ -19338,18 +19343,21 @@ unsafe fn rsb_find() -> Option<(HWND, HANDLE)> {
 }
 
 /// Start rsb.exe with no window, as the desktop user even when Astur runs as
-/// admin (its widgets are scripts from user-writable files), and give it 10 s
-/// to show up.
-unsafe fn rsb_start(exe: &std::path::Path) -> Option<(HWND, HANDLE)> {
+/// admin (its widgets are scripts from user-writable files), on the port
+/// Astur serves workspaces on, and give it 10 s to show up.
+unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let port = port.to_string();
     if uac_elevated() {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        shell_execute_unelevated(&exe.to_string_lossy(), "", SW_HIDE.0);
+        let args = format!("--wm-port {port}");
+        shell_execute_unelevated(&exe.to_string_lossy(), &args, SW_HIDE.0);
         if com.is_ok() {
             CoUninitialize();
         }
     } else if let Err(e) = std::process::Command::new(exe)
+        .args(["--wm-port", &port])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
@@ -19384,7 +19392,8 @@ unsafe fn rsb_give_up(why: &str) {
 }
 
 /// Runs RSB (rsb.exe beside Astur) while `status_bar = rsb`, adopting one
-/// already running. Another bar picked: it is closed. It crashed: started
+/// already running. Another bar picked: it is closed. Another port: it is
+/// started again on that one. It crashed: started
 /// again after 1 s, then 2 s; a third crash in a minute, or no rsb.exe, gives
 /// Astur's own bar back. It quit by itself (exit 0, its own Quit): left
 /// alone until rsb is picked again.
@@ -19404,12 +19413,23 @@ fn rsb_worker() {
             let Some(exe) = exe.as_deref().filter(|e| e.exists()) else {
                 return rsb_give_up("rsb.exe is not in Astur's folder");
             };
-            let why = match rsb_find().or_else(|| rsb_start(exe)) {
+            // A bar already running is taken as on RSB's own default port,
+            // so on another port it is replaced. ponytail: with a custom port
+            // a restarted Astur restarts RSB too; RSB could name its port in
+            // RsbHiddenWindow's title if that ever matters.
+            let port = RSB_PORT.load(Ordering::Relaxed);
+            let (found, on) = match rsb_find() {
+                Some(found) => (Some(found), 6123),
+                None => (rsb_start(exe, port), port),
+            };
+            let why = match found {
                 None => "no bar 10 s after starting it".to_string(),
                 Some((hwnd, process)) => {
-                    // Until it exits, or a wake finds another bar picked.
+                    // Until it exits, or a wake finds another bar picked or
+                    // another port.
                     let wake = HANDLE(*RSB_WAKE as _);
-                    while RSB_WANT.load(Ordering::Relaxed) {
+                    while RSB_WANT.load(Ordering::Relaxed) && RSB_PORT.load(Ordering::Relaxed) == on
+                    {
                         if WaitForMultipleObjects(&[process, wake], false, u32::MAX)
                             == WAIT_OBJECT_0
                         {
@@ -19418,7 +19438,8 @@ fn rsb_worker() {
                     }
                     let running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
                     if running {
-                        // Another bar picked: the close RSB handles as its Quit.
+                        // The close RSB handles as its Quit; on another port
+                        // the loop starts it again.
                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                         if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
                             log_error!("RSB did not close within 5 s");
@@ -19475,7 +19496,7 @@ fn apply_bar_statics(cfg: &Config) {
         },
         Ordering::Relaxed,
     );
-    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb);
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
     BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
     BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
     BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
