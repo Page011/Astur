@@ -2098,7 +2098,9 @@ const DEFAULT_NAVBAR: &str = "\
 # 42 px at 150%, correctly on each screen of a mixed-scale setup.
 # ============================================================================
 
-# Show the bars.  bool   (set false to disable entirely)
+# Show the bars.  bool. Read only when astur.conf has no status_bar line (a
+# file from before 3.0); otherwise status_bar picks the bar, and
+# status_bar = none hides it.
 enabled = true
 # Bar thickness in pixels.  int 0 - 200  (0 also disables it)
 height = 28
