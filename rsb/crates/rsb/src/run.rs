@@ -270,7 +270,8 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             config_dir: config_dir.clone(),
             dark,
             world: world.clone(),
-            glaze_url: glaze.as_ref().map(FakeGlazeServer::url),
+            glaze_url: (glaze.as_ref().map(FakeGlazeServer::url))
+                .or_else(|| opts.wm_port.map(|p| format!("ws://127.0.0.1:{p}"))),
             test_stall: opts.test_script_stall.as_ref().map(|(w, _)| w.clone()),
             gate: selection.map(|s| Gate::new(s, Arc::clone(&stats))),
             images: Some(engine::ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),

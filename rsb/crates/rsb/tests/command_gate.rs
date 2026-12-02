@@ -97,6 +97,7 @@ fn a_plain_run_and_the_measurement_flags_alone_have_no_recorder() {
         vec!["--stats-out", "s.jsonl"],
         vec!["--stats-frames"],
         vec!["--probe-ui"],
+        vec!["--wm-port", "7000"],
     ] {
         assert_eq!(selected(&words), None, "{words:?} only measures a normal run");
     }
