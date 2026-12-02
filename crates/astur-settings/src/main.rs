@@ -84,14 +84,20 @@ fn main() -> eframe::Result {
             .with_title("Astur Settings"),
         ..Default::default()
     };
-    eframe::run_native(
+    let run = eframe::run_native(
         "Astur Settings",
         options,
         Box::new(|cc| {
             setup_look(&cc.egui_ctx);
             Ok(Box::new(App::load(paths)))
         }),
-    )
+    );
+    // The window is gone: RSB changes still queued go out now, and what the
+    // page would have said about them is told in a box.
+    if let Some(said) = rsb_flush() {
+        sys::tell(&said);
+    }
+    run
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -924,7 +930,6 @@ impl App {
             // Closing before Keep is not keeping: nothing would revert later.
             self.revert_key();
             self.flush();
-            rsb_flush();
             // A write that failed (a file held by a virus scan, say) gets one
             // more try rather than being dropped with the window.
             let (wm, nav) = diff(&self.cfg, &self.disk);
@@ -7131,28 +7136,45 @@ fn rsb_args(s: &Rsb, (key, value): &(String, Option<String>)) -> Vec<String> {
     args
 }
 
-/// On close: what is still queued goes out now, after the call running (if
-/// any), without waiting for the bar to show it.
-fn rsb_flush() {
+/// After the window has gone: what is still queued goes out now, once the
+/// call running (if any) has ended, without waiting for the bar to show it.
+/// Returns what the page would have said about these last changes.
+fn rsb_flush() -> Option<String> {
     let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
-    if lock().edits.is_empty() {
-        return;
-    }
+    let said = {
+        let s = lock();
+        if s.edits.is_empty() {
+            return None;
+        }
+        s.said.clone()
+    };
+    // The running call is bounded by its own 5 s limits; the cap is only for
+    // a worker that died. Never ahead of it: it may hold the head change.
     let start = Instant::now();
-    while lock().running && start.elapsed() < Duration::from_secs(5) {
+    while lock().running && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut s = lock();
+    let mut tell: Vec<String> = s
+        .said
+        .clone()
+        .filter(|now| Some(now) != said.as_ref())
+        .into_iter()
+        .collect();
     while let Some(edit) = s.edits.first().cloned() {
         let mut args = rsb_args(&s, &edit);
         args.push("--no-wait".into());
         s.edits.remove(0);
-        match rsb_settings(&args) {
+        let reply = rsb_settings(&args);
+        tell.extend(rsb_said(&reply));
+        match reply {
             // The next change is checked against this write's versions.
             Ok(reply) => s.expect = Some(reply["files"].clone()),
+            // The rest was picked on files RSB no longer has, as in the page.
             Err(_) => break,
         }
     }
+    (!tell.is_empty()).then(|| tell.join("\n"))
 }
 
 /// `rsb.exe settings <args>`: the reply, or what to tell the person. The
@@ -9968,6 +9990,20 @@ mod sys {
 
     pub fn astur_running() -> bool {
         astur_marker().is_some()
+    }
+
+    /// A message box of its own, for after the window has gone.
+    pub fn tell(text: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        // SAFETY: two strings and no owner window.
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                &HSTRING::from(text),
+                windows::core::w!("Astur Settings"),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
     }
 
     /// Ask the running Astur to restart, as its power menu's Restart Astur
