@@ -19,10 +19,12 @@ Hold Left Alt and drag to move or resize a window. Windows tile themselves in on
 Download from the [latest release](https://github.com/Page011/Astur/releases/latest):
 
 - **Installer (recommended):** `Astur-Setup-<version>.exe`. Installs for your user
-  only, no admin needed. "Start Astur automatically when I sign in" is ticked by
-  default. Untick it if you don't want that.
+  only, no admin needed, with Settings and RSB, the status bar. "Start Astur
+  automatically when I sign in" is ticked by default. Untick it if you don't want that.
 - **Portable:** `astur-windows-x64.exe`. One file, no install. Same window manager,
-  but no Settings app.
+  but no Settings app. For RSB, also download `rsb.exe` into the same folder;
+  without it Astur shows its own bar. (A config from 2.5 keeps its bar: set
+  `status_bar = rsb` to switch.)
 - **Astur Lite:** the older, minimal edition, text config only. Download it from the
   [v1.0.1 release](https://github.com/Page011/Astur/releases/tag/v1.0.1) (it runs in a console window).
   Its file is also called `astur-windows-x64.exe`, so don't mix the two up.
@@ -36,8 +38,9 @@ every workspace, unless Astur runs as admin too.
 - Windows tile by themselves as you open them.
 - Hold the main key and drag anywhere on a window to move or resize it.
 - Workspaces: 10 by default, up to 20.
-- A status bar on every monitor: workspaces, the focused window, clock and system
-  info. Click a workspace, or scroll the wheel over the bar, to switch.
+- A status bar on every monitor: workspaces, the clock, media and system info.
+  Click a workspace, or scroll the wheel over it, to switch. Pick one of four in
+  [Status bar](#status-bar).
 - App launcher with file search: Alt+Space.
 - System menu: Alt+Shift+Space. **Power** (lock, sleep, restart, shut down) and
   **Setup** (Settings, config folder, reload).
@@ -137,14 +140,48 @@ The Settings app comes with the installer. To open it:
 - press Alt+Shift+Space and pick **Setup > Settings**.
 
 Changes apply at once and can be undone. Press Ctrl+F to find any setting.
-Settings saves to the same config files as below.
+Settings saves to the same config files as below, and RSB's settings to RSB's own
+files (see [Status bar](#status-bar)). Undo covers Astur's settings only; for
+RSB's, a row's reset arrow puts back the preset's value.
+
+## Status bar
+
+Pick the bar in **Settings > Status bar**, or set `status_bar` in `astur.conf`:
+
+| `status_bar` | Bar |
+|---|---|
+| `rsb` (new installs) | RSB: presets, styles and widgets you can change. Astur starts it, and starts it again if it crashes. |
+| `legacy` | Astur's own bar from 2.5, set up in `navbar.conf`. |
+| `yasb` | [YASB](https://github.com/amnweb/yasb), which you run yourself, showing Astur's workspaces. |
+| `none` | No bar. |
+
+- Upgrading from 2.5: your bar stays as it was until you pick another.
+- **RSB in Settings:** pick a preset (each shows a picture), the edge, the height
+  and an accent colour. **Open RSB folder** opens RSB's files.
+- **RSB's files** are in `%APPDATA%\rsb\`: `bar.toml` (bars, zones and widgets),
+  `style.css` (the look) and `widgets\` (Luau widgets). Save a file and the bar
+  changes at once.
+- **Change a built-in widget:** **Settings > Status bar > Customise a widget**
+  copies it into `widgets\`. Edit the copy; delete it to go back.
+- **Make your own widget:** save it as, say, `widgets\my\weather.luau`. To put it
+  on the bar, run `.\rsb.exe settings add my/weather main.right` in a terminal in
+  Astur's folder: it adds it to the right of the bar and keeps the widgets there.
+  (A zone you write in `bar.toml` yourself replaces the preset's whole zone.)
+- [Making RSB yours](https://github.com/Page011/Astur/blob/main/rsb/docs/authoring.md)
+  covers the files, every widget and the Luau API.
+- If RSB crashes or fails to start 3 times in a minute, or `rsb.exe` is missing,
+  Astur shows its own bar until Astur restarts. If you quit RSB from its own menu,
+  it stays off until you pick another bar and then RSB again, or restart Astur.
+- With RSB or YASB, Astur serves its workspaces on `127.0.0.1:6123` (`yasb_port`),
+  reachable from this PC only. RSB follows the port.
 
 ## Config files
 
 Two plain text files in `%APPDATA%\Astur\`:
 
-- `astur.conf`: the window manager (keys, layouts, workspaces, rules, look).
-- `navbar.conf`: the status bar.
+- `astur.conf`: the window manager (keys, layouts, workspaces, rules, look), and
+  which status bar runs.
+- `navbar.conf`: Astur's own bar (Legacy). RSB keeps its files in `%APPDATA%\rsb\`.
 
 Good to know:
 
@@ -162,7 +199,8 @@ Good to know:
 
 ## Quit
 
-- **Astur:** right-click the tray icon > **Quit**. Windows on hidden workspaces are shown again.
+- **Astur:** right-click the tray icon > **Quit**. Windows on hidden workspaces are
+  shown again, and RSB closes too.
 - **Astur Lite v1.0.1:** `Ctrl+C` in its console window.
 
 ## Help
@@ -172,13 +210,13 @@ Good to know:
   `astur-check.txt` in the config folder. Attach that to an issue.
 - For more detail, set `log_level = info` in `astur.conf` and attach `astur.log`
   from the same folder.
+- For RSB, attach `%LOCALAPPDATA%\rsb\logs\rsb.log`.
 - [Report a bug](https://github.com/Page011/Astur/issues).
 
 ## More
 
-- **YASB:** Astur can drive YASB's workspace widget. Turn it on in
-  Settings > Integrations, or set `yasb_enabled = true` in `astur.conf` (and
-  `enabled = false` in `navbar.conf` to hide Astur's own bar). See the
+- **YASB:** Astur can drive YASB's workspace widget. Pick **YASB** in
+  Settings > Status bar, or set `status_bar = yasb` in `astur.conf`. See the
   [YASB setup](https://github.com/Page011/Astur/blob/main/integrations/yasb/README.md).
 - **Scripting:** off by default. `ipc_enabled = true` opens the local named pipe
   `\\.\pipe\astur`. Send `help` for the command list. Leave `ipc_allow_launch` off
@@ -198,8 +236,10 @@ cargo build --release
 - This builds `target/release/astur.exe` (window manager) and
   `target/release/astur-settings.exe` (Settings).
 - `cargo build --release -p astur` builds only the window manager.
+- RSB is its own workspace: `cd rsb` then `cargo build --release` builds
+  `rsb/target/release/rsb.exe`. Copy it next to `astur.exe`.
 - `crates/astur` is the window manager, `crates/astur-config` the config parser,
-  `crates/astur-settings` the Settings app.
+  `crates/astur-settings` the Settings app, `rsb/` the RSB status bar.
 
 ## Author
 

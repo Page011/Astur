@@ -7,39 +7,35 @@ GlazeWM process, helper script, or custom plugin is required.
 ## Setup
 
 In **Astur Settings > Integrations**, turn on **YASB workspaces** and choose the
-port (changes apply as you make them). The same page can copy the server
-address, widget YAML with your selected port, and example CSS. Follow its YASB
-setup steps, then on the **Status bar** page set **Status bar** to **YASB**.
-To restore the Astur bar, set it back to **Astur bar**.
+port (changes apply as you make them): Astur serves its workspaces while you set
+YASB up. The same page can copy the server address, widget YAML with your port,
+and example CSS. Follow its YASB setup steps, then on the **Status bar** page set
+**Status bar** to **YASB**, which keeps the server on by itself and hides the bar
+you had. To go back, pick **Legacy** (Astur's own bar) or **RSB** there; turn off
+**YASB workspaces** too if nothing else uses it.
 
-The settings exe embeds the examples, so these copy buttons work with a portable
-installation too. For manual configuration:
+For manual configuration (the portable Astur has no Settings app):
 
-1. Run an Astur build containing this integration. In
-   `astur.conf` (Settings > Troubleshooting > Files lists the file Astur
-   reads and opens it; normally in `%APPDATA%\Astur`, or `%USERPROFILE%\.astur`
-   with `config_folder = home`), add:
+1. Use Astur 3.0 or later. In `astur.conf` (Settings > Troubleshooting > Files
+   lists the file Astur reads and opens it; normally in `%APPDATA%\Astur`, or
+   `%USERPROFILE%\.astur` with `config_folder = home`), set these (change the
+   lines already there, or add them):
 
    ```ini
-   yasb_enabled = true
+   status_bar = yasb
    yasb_port = 6123
    ```
 
-2. Disable Astur's built-in bar in `navbar.conf` (listed there too):
+   It hot-reloads. `ipc_enabled` is separate and can stay false. (Before 3.0 this
+   was `yasb_enabled = true`, plus `enabled = false` in `navbar.conf`.)
 
-   ```ini
-   enabled = false
-   ```
-
-   Both files hot-reload. `ipc_enabled` is separate and can stay false.
-
-3. Merge the widget definition in [workspaces.yaml](workspaces.yaml) into your
+2. Merge the widget definition in [workspaces.yaml](workspaces.yaml) into your
    YASB configuration. Add `astur_workspaces` to your bar's `widgets.left` list.
    In that bar's `window_flags`, set `windows_app_bar: true`. This reserves space;
    Astur responds to Windows work-area changes and tiles below/above the bar.
    Existing GlazeWM workspace CSS works; the example CSS supplies a basic style.
 
-4. Restart/reload YASB. Use `ws://127.0.0.1:6123` explicitly. If another app owns
+3. Restart/reload YASB. Use `ws://127.0.0.1:6123` explicitly. If another app owns
    port 6123, choose a free port in **both** Astur and the widget configuration.
    Stop GlazeWM if it is running: two window managers must not manage the desktop.
 
@@ -62,7 +58,9 @@ The server binds **127.0.0.1 only**, rejects browser Origin headers, and caps
 clients/messages/buffers. Like GlazeWM's local WebSocket model, native local
 processes can connect without a token, read workspace/window handles, and switch
 workspaces. This is separate from Astur's owner-only named pipe. Do not proxy the
-port to other machines. Binding errors are recorded in Astur's log.
+port to other machines. Binding errors are recorded in Astur's log. The server
+also runs when RSB is the status bar (the default for new installs since 3.0): RSB reads Astur's
+workspaces through it, on the same port.
 
 Protocol checked against [YASB's client](https://github.com/amnweb/yasb/blob/5520b42b769d0136929a33eab5460d19f4f3f405/src/core/widgets/services/glazewm/client.py).
 Loopback protocol tests cover subscriptions, state updates, switching commands,

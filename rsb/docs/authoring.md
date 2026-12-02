@@ -1878,17 +1878,21 @@ session; a second start does nothing.
 
 ## Start, stop, logs, reset
 
-- **Start.** Run `rsb.exe`. To start it with Windows, put a shortcut to it in the
-  Startup folder (`shell:startup`). A second start does nothing.
+- **Start.** With Astur (`status_bar = rsb`), Astur starts it, and starts it
+  again if it crashes. On its own, run `rsb.exe`; to start it with Windows, put
+  a shortcut to it in the Startup folder (`shell:startup`). A second start does
+  nothing.
 - **Stop.** `rsb quit`, or the bar's right-click menu. The screen space comes
-  back even when RSB has to exit on a fault.
+  back even when RSB has to exit on a fault. With Astur, a bar you quit stays
+  off until you pick another bar and then RSB again in Astur's Settings >
+  Status bar, or Astur restarts.
 - **Folders.** The config folder is `%APPDATA%\rsb`, or the folder given with
   `--config-dir` or the `RSB_CONFIG_DIR` environment variable. Logs are in
   `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`): `rsb.log` and two older files of
   up to 5 MiB. Log times are local, with their UTC offset (`+10:00`).
 - **Reset.** Quit RSB, delete `bar.toml` and `style.css` (or the whole config
-  folder) and start it again: the next start writes fresh commented copies.
-  Your `widgets\` folder is never touched.
+  folder) and start it again (with Astur: pick another bar, then RSB): the next
+  start writes fresh commented copies. Your `widgets\` folder is never touched.
 
 ## Editor setup (VS Code and luau-lsp)
 

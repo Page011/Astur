@@ -6,7 +6,8 @@ the relevant file in `plan/`.
 ## What Astur is
 
 A fast, free, portable **tiling window manager for Windows 10/11**, shipped as a
-single Rust `.exe` with no installer and no required config. Core hooks:
+portable Rust `.exe` or an installer (with Settings and the RSB status bar), with
+no required config. Core hooks:
 
 - **Alt + left-drag** — move any window from anywhere on it (no title bar needed).
 - **Alt + right-drag** — resize from the nearest corner (red bracket marker).
@@ -94,7 +95,7 @@ on first run, fully commented, **hot-reloaded on save**.
 |---|---|---|
 | `crates/astur/src/main.rs` | ~28700 | Everything Win32: hooks, worker threads, manager, scrolling strip model, bar, tab bars, compositors, launcher, file search, system menu. One big file by preference (see CLAUDE.md; splitting would not change build time). |
 | `crates/astur/src/layout.rs` | ~1300 | Pure tiling geometry (dwindle, master, columns, grid, monocle, scrolling strip: spans, offset clamp, peek/park `classify`, `park_spot`, the vertical strip by `transpose`) + tests. `RECT` type only, no Win32 calls. |
-| `crates/astur/src/yasb.rs` | ~800 | GlazeWM-compatible workspace WebSocket API for YASB (loopback only, off by default). |
+| `crates/astur/src/yasb.rs` | ~800 | GlazeWM-compatible workspace WebSocket API for RSB and YASB (loopback only; on with `status_bar = rsb` or `yasb`, or `yasb_enabled = true`; a new config picks rsb, so on by default). |
 | `crates/astur-config/src/lib.rs` | ~5800 | `Config` struct, `LAYOUTS` (the one list of layout names), bar `PALETTES`, `BAR_PRESETS`, `BAR_ACTIONS` / `BAR_CLICK_DEFAULTS` and the shared bar formatters (`format_clock`, `format_date`, `workspace_label`, `bar_on`), documented-default file templates, key/value parser. **No Win32** — pure data, shared with the settings GUI (aliased `config` in the WM). |
 | `crates/astur-settings/` | ~11200 (~1900 tests) | Settings GUI (egui), shipped. Separate process — a GUI crash can't touch the WM. Instant apply with Undo, Ctrl+F search, card rows (`row_core`), tables for record keys (`table`, `Rows`, `fold_*` / `*_check`), key capture chips, the Astur key picker with its 15 s Keep / revert trial (`key_picker`, `switch_key`, `Trial`) and per-shortcut notes from astur-config's `compile_keys` (`notes`, `row_noted`; the GUI has no conflict model of its own), the Status bar page (preset gallery `presets_ui` / `stamp` / `preset_diff`, egui previews `bar_preview` built from astur-config's own `format_clock` / `format_date` / `workspace_label`, drag-and-drop zones `zone_editor` / `move_widget`, format drop-downs `format_pick`, click actions `click_rows` / `click_ui` / `set_click` (the default is kept as no line), the screens picker `monitors_row`; `status_bar_rows_fit_their_width` guards against a row pushing the page past the window), Home's Quick setup (`bar_style_row`, `gaps_row`, `tips`), and pickers for non-technical users (`choice_row` drop-downs of detected apps / web searches with Custom… into More options, `font_row` with a GDI-drawn sample, `path_row` / `browse_button`, `window_picker`). Its only Win32 is `mod sys` (windows 0.58, the WM's version): font families, a font sample, installed browsers and App Paths, the open windows, the screen count, the file / folder dialog on its own thread. Never launch it to check a visual change: `cargo test -p astur-settings -- --ignored render_pages` renders every page to PNGs in %TEMP%\astur-settings-render. |
 | `Cargo.toml` (root) | — | `[workspace]` manifest + release profile. WM deps live in `crates/astur/Cargo.toml`. |

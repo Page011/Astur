@@ -23,8 +23,8 @@ Honest docs are a project goal (see `AGENTS.md` "bar to hold" #5).
 
 ## What Astur is
 
-Fast, free, portable tiling window manager for Windows 10/11. Single Rust `.exe`,
-no installer, no required config. Alt-drag move, nearest-corner resize, dwindle/
+Fast, free, portable tiling window manager for Windows 10/11. A portable Rust
+`.exe` or an installer (with Settings and RSB); no required config. Alt-drag move, nearest-corner resize, dwindle/
 master tiling, ≤20 workspaces, per-monitor status bar, composited workspace +
 window animations. The main key (`main_key`) is the modifier: Left Alt by default,
 reserved (apps never see it); Win / Alt / Ctrl+Win (passed through, masked) or

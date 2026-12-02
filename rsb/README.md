@@ -16,7 +16,11 @@ A status bar for Windows 10 and 11, written in Rust.
 
 ## Status
 
-Early development. Not ready for daily use.
+The status bar of [Astur](https://github.com/Page011/Astur) 3.0 (`status_bar = rsb`
+in Astur's config). Astur's installer puts `rsb.exe` beside `Astur.exe` (with the
+portable Astur, download `rsb.exe` into the same folder). Astur starts it, and
+starts it again if it crashes; after 3 crashes in a minute it shows its own bar
+until Astur restarts. RSB also runs on its own, with or without a window manager.
 
 ## The default bar
 
@@ -86,8 +90,9 @@ rsb --help
 A start creates `%APPDATA%\rsb` (or the folder in `--config-dir` or
 `RSB_CONFIG_DIR`) if needed, and writes whatever is missing from a commented
 `bar.toml`, an empty `style.css`, an empty `widgets\` folder and the Luau types.
-Logs go to `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`). To start the bar with Windows, put a shortcut to `rsb.exe`
-in the Startup folder.
+Logs go to `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`). With Astur, Astur starts
+the bar. On its own, put a shortcut to `rsb.exe` in the Startup folder to start it
+with Windows.
 
 Fonts: JetBrains Mono is built in. To add another, put the file in the `fonts`
 folder of the config folder and name it in `style.css`:
