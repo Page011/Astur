@@ -89,6 +89,28 @@ pub fn eject(config_dir: &Path, widget: &str) -> ExitCode {
     }
 }
 
+pub fn eject_preset(config_dir: &Path, preset: &str) -> ExitCode {
+    match firstrun::eject_preset(config_dir, preset) {
+        Ok(done) => {
+            for f in &done.copied {
+                println!("copied {}", f.replace('/', "\\"));
+            }
+            for f in &done.kept {
+                println!("kept your {}", f.replace('/', "\\"));
+            }
+            println!(
+                "set preset = \"{}\" in bar.toml to use it; save a change and the bar picks it up",
+                firstrun::CUSTOM_PRESET
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rsb: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn types(config_dir: &Path) -> ExitCode {
     if let Err(e) = std::fs::create_dir_all(config_dir) {
         eprintln!("rsb: cannot create the config folder: {e}");

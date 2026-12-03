@@ -191,6 +191,26 @@ preset has no separate shade for one of them it is `var(--accent)`, so setting
 
 If the colours block made by rsb settings is at the end of your style.css, change the accent there.
 
+### Your own preset
+
+To change everything about a preset, its bar layout and every rule of its
+sheet, copy it: `rsb eject --preset default` (or **Make my own** in Astur's
+Settings) writes `presets\custom.toml` and `presets\custom.css` into the config
+folder, and `preset = "custom"` in `bar.toml` picks it. Both files are yours: the
+TOML is a preset's `bar.toml` (its `[[bar]]` tables, zones and widget options),
+the CSS its whole sheet. Save either and the bar changes at once; a mistake shows
+on the bar with the file and line, and the last good version stays. The built-in
+presets stay as shipped, so picking `default` again gives ours, and `custom`
+yours.
+
+- Your `bar.toml` and `style.css` still sit on top of it, as on any preset. A
+  value that seems to do nothing in `custom.toml` is set in `bar.toml`, by you or
+  by a settings page: remove it there (a page's reset arrow does).
+- Any `presets\<name>.toml` is a preset (lower-case letters, digits and `-`, not
+  a built-in name), with an optional `<name>.css` beside it. Its `[about]` is
+  optional too; without one a gallery titles it by its name.
+- A changed built-in widget in `widgets\` applies to every preset, ours too.
+
 ### Preset metadata: `[about]`
 
 Each preset's TOML ends with an `[about]` table: its name for a gallery, the
@@ -1865,6 +1885,7 @@ rsb popup <name> [open|close|toggle]  open a popup by name on the monitor under 
 rsb status [--json]       widgets (state, calls, errors, memory), services, bars, memory as a table; --json is one line for scripts
 rsb trigger <event> [json]  send an event to rsb.events.on(<event>)
 rsb eject <widget>        copy a built-in widget into widgets\ to change it
+rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .css
 rsb types                 write types\rsb.d.luau (and .luaurc, .vscode\settings.json when missing)
 rsb render --out <png> [--width N] [--scale S] [--theme dark|light] [--preset P] [--live] [--wait-ms N]
 rsb --help | --version

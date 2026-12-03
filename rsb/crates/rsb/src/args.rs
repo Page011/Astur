@@ -21,7 +21,9 @@ usage:
                                open, close or toggle the popup with that name on the monitor
                                under the pointer (toggle when left out)
   rsb eject <widget>           copy a built-in widget into widgets\\ so you can change it
-  rsb types                    write types\\rsb.d.luau for luau-lsp
+  rsb eject --preset <preset>  copy a built-in preset into presets\\custom.toml and .css to
+                               change everything about it (then: preset = \"custom\")
+  rsb types                   write types\\rsb.d.luau for luau-lsp
   rsb render --out <file.png> [--width N] [--scale S] [--theme dark|light]
              [--preset NAME] [--live] [--wait-ms N]
                                draw the bar to a PNG without a window (sample data;
@@ -70,6 +72,8 @@ pub enum Cmd {
         json: bool,
     },
     Eject(String),
+    /// `eject --preset`: a built-in preset copied as the user's own.
+    EjectPreset(String),
     Types,
     Render(RenderOpts),
     /// `render --timeline`: a scripted run with no window, captured to pictures.
@@ -573,8 +577,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             done(Cmd::Send(cmd))
         }
         Some("eject") => match &rest[1..] {
+            [flag, preset] if flag == "--preset" => done(Cmd::EjectPreset(preset.clone())),
             [name] => done(Cmd::Eject(name.clone())),
-            _ => Err("usage: rsb eject <widget>".into()),
+            _ => Err("usage: rsb eject <widget> | rsb eject --preset <preset>".into()),
         },
         Some("types") if rest.len() == 1 => done(Cmd::Types),
         Some("types") => Err("usage: rsb types".into()),
@@ -755,6 +760,7 @@ mod tests {
         assert_eq!(p(&["eject", "clock"]).unwrap().cmd, Cmd::Eject("clock".into()));
         assert!(p(&["eject"]).is_err());
         assert!(p(&["eject", "a", "b"]).is_err());
+        assert_eq!(p(&["eject", "--preset", "glass"]).unwrap().cmd, Cmd::EjectPreset("glass".into()));
         assert_eq!(p(&["types"]).unwrap().cmd, Cmd::Types);
         assert!(p(&["types", "x"]).is_err());
         assert!(p(&["frobnicate"]).unwrap_err().contains("unknown command 'frobnicate'"));

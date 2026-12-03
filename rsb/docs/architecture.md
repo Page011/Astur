@@ -520,6 +520,7 @@ sends anything).
 | `rsb status` | a table for people: bars, widgets (state, calls, errors, restarts, memory), services, memory. `rsb status --json` prints the pipe's one line of JSON (script time and VM memory included) |
 | `rsb trigger <event> [json]` | delivers an event to `rsb.events.on` |
 | `rsb eject <widget>` | copies a built-in widget (and the helpers it needs) into `widgets\` without overwriting anything |
+| `rsb eject --preset <name>` | copies a built-in preset into `presets\custom.toml` and `custom.css`, the user's own preset, without overwriting anything |
 | `rsb types` | writes `types\rsb.d.luau`; `.luaurc` and the VS Code settings only when missing |
 | `rsb popup <name> [open\|close\|toggle]` | opens, closes or toggles the named popup on the monitor under the pointer (for hotkey tools) |
 | `rsb render --out <png>` | draws the bar to a PNG without a window, with sample values or (`--live`) this PC's |

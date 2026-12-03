@@ -44,7 +44,8 @@ The `volume` and `network` widgets, which are not in the default bar, bring
 panels of their own. Everything above is a Luau widget file written against
 the public API, so `rsb eject <widget>` copies any of them for you to change.
 Other presets (`fluent`, `glass`, `astur-classic`) are selected with
-`preset = "<name>"` in `bar.toml`.
+`preset = "<name>"` in `bar.toml`, and `rsb eject --preset <name>` copies one as
+`custom`, your own preset to change everything about.
 
 ## Build
 
@@ -80,6 +81,7 @@ rsb status [--json]       widgets, services, bars and memory as a table (--json:
 rsb trigger <event> [json]  send an event to rsb.events.on(<event>)
 rsb popup <name> [open|close|toggle]  open, close or toggle a popup (for a hotkey tool)
 rsb eject <widget>        copy a built-in widget into widgets\ to change it
+rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .css
 rsb types                 write types\rsb.d.luau for luau-lsp autocomplete
 rsb render --out bar.png  draw the bar to a PNG without a window
 rsb settings <verb>       read or change the preset, bar, zones and accent colour (JSON)
