@@ -2046,8 +2046,7 @@ main_key = lalt
 #   Alt + right-drag     side edge = column width, top/bottom = window height
 # On scrolling_vertical a column is a full-width row and the axes swap:
 #   Alt+Up / Down = row above / below, Alt+Left / Right = inside the row,
-#   right-drag bottom edge = row height, side edge = share of the row
-#   (README, Vertical scrolling).
+#   right-drag bottom edge = row height, side edge = share of the row.
 #
 # The letter keys above (J K H L M T F W Y, and R C [ ] for scrolling) are
 # rebindable. Each takes a single key name (see the 'keys' type at the top of
