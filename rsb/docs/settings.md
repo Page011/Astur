@@ -227,13 +227,15 @@ stay.
 | `kind` | `presets`. |
 | `current` | The preset in your `bar.toml` (null when the file does not parse). |
 | `high_contrast` | As in `get`. |
-| `presets` | One entry per built-in preset. |
-| `presets[].name`, `title`, `description` | The name used in `bar.toml`, and what a gallery shows. |
+| `presets` | One entry per preset: the built-in ones, then your own (`presets\<name>.toml` in the config folder, by name). |
+| `presets[].name`, `title`, `description` | The name used in `bar.toml`, and what a gallery shows. One of your own without a valid `[about]` is titled by its name. |
+| `source` | `builtin`, or `user` for one of your own. |
+| `error` | Null, or for one of your own that does not load where and why (`presets/custom.toml:2:5: ...`); its other fields are then empty. `set preset` refuses it with `unknown_preset`, and the bar keeps its last good version and shows the same error. |
 | `schemes` | The colour schemes the preset defines (`dark`, `light`). |
 | `bars` | How many bars the preset has. |
 | `bar` | The preset's first bar: `position`, `height`, `floating`. |
 | `tune` | The colours worth offering a picker for, in page order: `var` (the custom property without `--`), `label`, `editable` (only the accent is), and its value in each scheme as `dark` and `light`. |
-| `contrast` | The preset as shipped, per scheme. `pass` is true when no pair is under its limit. `text` and `graphic` each give `lowest` (the lowest ratio found), `what` (which pair) and `need` (the limit: 4.5 for text, 3.0 for icons and lines). |
+| `contrast` | The preset as shipped (as it is now, for one of your own), per scheme. `pass` is true when no pair is under its limit. `text` and `graphic` each give `lowest` (the lowest ratio found), `what` (which pair) and `need` (the limit: 4.5 for text, 3.0 for icons and lines). |
 
 ### `preview`
 
@@ -248,7 +250,9 @@ layout" would show. `--mine` refuses with `file_broken` when one of your files
 does not parse, rather than drawing an error plate. Defaults: `--theme both`,
 `--width 1920`, `--scale 1`. `--width` is 200 to 7680 and `--scale` 0.5 to 4; a
 preset with a wide centre zone needs 1280 or more to show all three zones, so use
-that or wider for a thumbnail strip.
+that or wider for a thumbnail strip. `--all` is every preset `presets` lists. One
+of your own is drawn with your widgets; one that does not load is left out of a
+list of several, and refused with `file_broken` when asked for alone.
 
 ```json
 {"contract":1,"ok":true,"kind":"preview","previews":[{"name":"glass",
@@ -268,7 +272,7 @@ that or wider for a thumbnail strip.
 | `cached` | It was found in the cache and not drawn. |
 
 The cache name holds a key over everything the picture depends on, so a changed
-preset, `style.css` (with `--mine`) or RSB version draws a new file. A file by that
+preset (an edit to one of your own too), `style.css` (with `--mine`) or RSB version draws a new file. A file by that
 name that is not a picture of the width asked for is drawn again.
 
 ### `widgets`
@@ -328,7 +332,7 @@ starts nothing, and `setup` is never called. A module that takes longer than
 | `label`, `help` | A short name and one line for a person, so a page need not write its own. |
 | `type` | `choice` (with `values`), `int` (with `min`, `max`, `unit`), `bool`, `zone` (with `max_items`; set with a whole list) or `color` (with `schemes`). |
 | `default` | The value when nothing sets it. For a zone, the built-in bar's list. |
-| `values`, `min`, `max`, `unit`, `max_items`, `schemes` | The limits of the type. |
+| `values`, `min`, `max`, `unit`, `max_items`, `schemes` | The limits of the type. The `values` of `preset` are the built-in presets; `presets` lists every one `set preset` takes, your own included. |
 | `file_only` | Keys that exist but are changed in the file only. |
 
 ### `log`
@@ -465,7 +469,7 @@ rollback could not run, or that `undo_conflict` names.
 | `unknown_key` | 2 | The key does not exist; the message has a "did you mean". |
 | `file_only` | 2 | The key is changed in the file only. |
 | `bad_value` | 2 | The value is not allowed; the message gives the limits. |
-| `unknown_preset` | 2 | No such preset (names are lower case; `Glass` gets a hint for `glass`). |
+| `unknown_preset` | 2 | No such preset: not a built-in one, and no `presets\<name>.toml` of yours (names are lower case; `Glass` gets a hint for `glass`). |
 | `unknown_bar` | 2 | No such bar; the message lists the bars. |
 | `unknown_widget` | 2 | No such widget. |
 | `widget_not_placed` | 2 | The widget is in no zone of that bar. |

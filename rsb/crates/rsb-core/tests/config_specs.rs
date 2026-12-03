@@ -190,3 +190,29 @@ fn about_is_read_from_presets_only() {
     let l = load_config(Some(("preset = \"wide\"\n", "bar.toml")), &bad);
     assert_eq!(l.diagnostics.len(), 1, "{:?}", l.diagnostics);
 }
+
+#[test]
+fn a_broken_preset_of_the_users_keeps_the_last_good_config_and_a_built_in_one_never_stops_the_bar() {
+    use rsb_core::diag::Severity;
+    let broken = |name: &str| matches!(name, "mine" | "default").then(|| "[[bar]\nheight = 40\n".to_string());
+    let l = load_config(Some(("preset = \"mine\"\n", "bar.toml")), &broken);
+    assert!(l.config.is_none());
+    let d = &l.diagnostics[0];
+    assert_eq!((d.severity, d.pos.as_ref().map(|p| &*p.file)), (Severity::Error, Some("presets/mine.toml")), "{d:?}");
+    // The same text as a built-in preset is only a warning: the bar starts.
+    let l = load_config(Some(("preset = \"default\"\n", "bar.toml")), &broken);
+    assert!(l.config.is_some());
+    assert!(l.diagnostics.iter().all(|d| d.severity == Severity::Warning), "{:?}", l.diagnostics);
+}
+
+#[test]
+fn a_user_preset_name_is_lower_case_and_never_a_built_in_one() {
+    use rsb_core::config::is_user_preset_name;
+    for ok in ["custom", "my-glass", "a1"] {
+        assert!(is_user_preset_name(ok), "{ok}");
+    }
+    let long = "x".repeat(33);
+    for bad in ["", "Custom", "my_glass", "a.b", "../x", "x:y", "default", "glass", long.as_str()] {
+        assert!(!is_user_preset_name(bad), "{bad}");
+    }
+}

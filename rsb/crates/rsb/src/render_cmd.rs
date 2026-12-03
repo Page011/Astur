@@ -82,13 +82,13 @@ pub fn run(config_dir: Option<&Path>, log_dir: Option<&Path>, o: &RenderOpts) ->
     if let Err(e) = logger::init(&log_dir) {
         eprintln!("rsb: {e} (continuing without a log)");
     }
+    let config_dir = paths::config_dir(config_dir);
     if let Some(p) = &o.preset
-        && !BUILTIN_PRESETS.contains(&p.as_str())
+        && !crate::preview::is_preset(&config_dir, p)
     {
         eprintln!("rsb: unknown preset '{p}' (presets: {})", BUILTIN_PRESETS.join(", "));
         return ExitCode::from(1);
     }
-    let config_dir = paths::config_dir(config_dir);
     let built = cfgload::build(&config_dir, o.preset.as_deref(), "default");
     let drawn = match draw(&config_dir, &built, o) {
         Ok(d) => d,

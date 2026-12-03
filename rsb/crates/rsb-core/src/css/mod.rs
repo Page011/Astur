@@ -44,6 +44,12 @@ pub const BASE_SHEET: &str = "base.css";
 pub const PRESET_SHEET: &str = "preset.css";
 pub(crate) const BUILTIN_SHEETS: [&str; 2] = [BASE_SHEET, PRESET_SHEET];
 
+/// A preset's sheet: a built-in one (`preset.css`) or one of the user's own,
+/// parsed under its real name (`presets/<name>.css`).
+pub fn is_preset_sheet(file: &str) -> bool {
+    file == PRESET_SHEET || file.starts_with("presets/")
+}
+
 use crate::diag::{Diagnostic, SourcePos};
 
 pub(crate) mod cascade;

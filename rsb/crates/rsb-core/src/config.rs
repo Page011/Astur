@@ -23,10 +23,20 @@ pub const DEFAULT_PRESET: &str = "default";
 /// Presets shipped inside the binary.
 pub const BUILTIN_PRESETS: &[&str] = &["default", "fluent", "astur-classic", "glass"];
 
+/// The name of a preset of the user's own, `presets\<name>.toml` in the
+/// config folder: lower-case letters, digits and `-`, at most 32. A built-in
+/// name is never the user's, so ours can always be picked again.
+pub fn is_user_preset_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !BUILTIN_PRESETS.contains(&name)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub config_version: i64,
-    /// Name of a built-in preset (`BUILTIN_PRESETS`). Its TOML fills keys the
+    /// Name of a built-in preset (`BUILTIN_PRESETS`) or one of the user's own
+    /// (`is_user_preset_name`). Its TOML fills keys the
     /// user left out; its CSS sits under the user's `style.css`.
     pub preset: String,
     /// At least one bar unless the user wrote `bar = []`, which means no bars.
@@ -529,7 +539,7 @@ pub fn load_config_sourced(
     user: Option<(&str, &str)>,
     preset_toml: &dyn Fn(&str) -> Option<String>,
 ) -> ConfigLoadSourced {
-    let (load, sources) = load_inner(user, preset_toml);
+    let (load, sources) = load_inner(user, preset_toml, None);
     ConfigLoadSourced { load, sources }
 }
 
@@ -924,13 +934,25 @@ fn read_layer(text: &str, file: &str, preset: bool, diags: &mut Vec<Diagnostic>)
 /// Monitor selectors accept `"DISPLAY2"` as a short form of the full device
 /// name.
 pub fn load_config(user: Option<(&str, &str)>, preset_toml: &dyn Fn(&str) -> Option<String>) -> ConfigLoad {
-    load_inner(user, preset_toml).0
+    load_inner(user, preset_toml, None).0
+}
+
+/// `load_config` with `preset` in place of the user's own `preset` line: a
+/// preset as shipped (no user file), or what switching to it would show.
+/// The preset is checked, and its problems named, under its own name.
+pub fn load_config_as(
+    user: Option<(&str, &str)>,
+    preset: &str,
+    preset_toml: &dyn Fn(&str) -> Option<String>,
+) -> ConfigLoad {
+    load_inner(user, preset_toml, Some(preset)).0
 }
 
 /// `load_config` and the layer each setting came from, in one merge.
 fn load_inner(
     user: Option<(&str, &str)>,
     preset_toml: &dyn Fn(&str) -> Option<String>,
+    preset_override: Option<&str>,
 ) -> (ConfigLoad, Option<ConfigSources>) {
     let mut diags = Vec::new();
     let user_layer = match user {
@@ -952,15 +974,23 @@ fn load_inner(
     }
 
     // The preset layer.
-    let wanted = user_layer.as_ref().and_then(|l| l.preset.clone());
-    let mut preset_name = wanted.as_ref().map_or_else(|| DEFAULT_PRESET.to_string(), |(n, _)| n.clone());
+    let wanted = user_layer.as_ref().and_then(|l| l.preset.clone()).filter(|_| preset_override.is_none());
+    let mut preset_name = match preset_override {
+        Some(p) => p.to_string(),
+        None => wanted.as_ref().map_or_else(|| DEFAULT_PRESET.to_string(), |(n, _)| n.clone()),
+    };
     let mut preset_text = preset_toml(&preset_name);
     if preset_text.is_none() && preset_name != DEFAULT_PRESET {
+        let own = if is_user_preset_name(&preset_name) {
+            format!("your own is presets\\{preset_name}.toml")
+        } else {
+            "names are lower-case letters, digits and -".to_string()
+        };
         diags.push(Diagnostic::warning(
             DiagKind::Config,
             wanted.map(|(_, p)| p),
             format!(
-                "unknown preset '{preset_name}'; using '{DEFAULT_PRESET}' (presets: {})",
+                "unknown preset '{preset_name}'; using '{DEFAULT_PRESET}' (built in: {}; {own})",
                 BUILTIN_PRESETS.join(", ")
             ),
         ));
@@ -970,14 +1000,19 @@ fn load_inner(
     let mut preset_layer = Layer::default();
     if let Some(text) = preset_text {
         let mut pd = Vec::new();
-        if let Some(l) = read_layer(&text, &format!("presets/{preset_name}.toml"), true, &mut pd) {
+        let read = read_layer(&text, &format!("presets/{preset_name}.toml"), true, &mut pd);
+        if BUILTIN_PRESETS.contains(&preset_name.as_str()) {
+            // A broken built-in preset must not stop the bar from starting.
+            pd.iter_mut().for_each(|d| d.severity = Severity::Warning);
+        } else if read.is_none() || pd.iter().any(|d| d.severity == Severity::Error) {
+            // The user's own preset is their file: broken, the last good config stays.
+            diags.extend(pd);
+            return (ConfigLoad { config: None, diagnostics: diags }, None);
+        }
+        diags.extend(pd);
+        if let Some(l) = read {
             preset_layer = l;
         }
-        // A broken built-in preset must not stop the bar from starting.
-        diags.extend(pd.into_iter().map(|mut d| {
-            d.severity = Severity::Warning;
-            d
-        }));
     }
 
     // Bars.

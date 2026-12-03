@@ -281,3 +281,30 @@ fn a_preset_reset_says_so_when_it_removes_a_hand_edited_colour() {
     assert!(has_edit_notice(&done), "{done}");
     assert!(!env.read("style.css").contains("abcdef"), "the colour went with the block");
 }
+
+#[test]
+fn a_preset_of_your_own_is_listed_picked_and_left_even_when_it_breaks() {
+    let env = Env::new("real-own-preset");
+    write(&env, "bar.toml", "config_version = 1\n");
+    std::fs::create_dir_all(env.cfg().join("presets")).unwrap();
+    write(&env, "presets/custom.toml", "[about]\ntitle = \"Custom\"\n\n[[bar]]\nheight = 44\n");
+    let listed = ok(&env.settings(&["presets"]));
+    let mine = listed["presets"].as_array().unwrap().iter().find(|p| p["name"] == "custom").expect("listed").clone();
+    assert_eq!((&mine["source"], &mine["title"], &mine["error"]), (&"user".into(), &"Custom".into(), &Value::Null));
+    ok(&env.settings(&["set", "preset", "custom"]));
+    assert_eq!(ok(&env.settings(&["get"]))["preset"]["value"], "custom");
+
+    // Broken: still listed, with where; the bar's settings still read, and switching away works.
+    write(&env, "presets/custom.toml", "[[bar]\nheight = 44\n");
+    let listed = ok(&env.settings(&["presets"]));
+    let mine =
+        listed["presets"].as_array().unwrap().iter().find(|p| p["name"] == "custom").expect("still listed").clone();
+    assert!(mine["error"].as_str().is_some_and(|e| e.starts_with("presets/custom.toml:1:")), "{mine}");
+    let got = ok(&env.settings(&["get"]));
+    assert!(got["bars"][0]["name"].is_string() && got["files"]["style.css"]["error"].is_null(), "{got}");
+    ok(&env.settings(&["set", "preset", "default"]));
+    // Picking it again says what is wrong, never "internal".
+    let refused = env.settings(&["set", "preset", "custom"]).json();
+    assert_eq!(refused["error"]["code"], "unknown_preset", "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("does not load"), "{refused}");
+}

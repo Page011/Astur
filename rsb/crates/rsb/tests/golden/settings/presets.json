@@ -41,10 +41,12 @@
         }
       },
       "description": "string",
+      "error": "null",
       "name": "string",
       "schemes": [
         "string"
       ],
+      "source": "string",
       "title": "string",
       "tune": [
         {

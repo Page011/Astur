@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rsb_core::contract::{ConfigFile, FileHash};
 use rsb_core::msg::ScriptIn;
-use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, WIDGETS_DIR};
+use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, PRESETS_DIR, WIDGETS_DIR};
 use rsb_core::wake::Wake;
 use rsb_services::watch::DirWatcher;
 
@@ -80,7 +80,13 @@ pub fn classify(dir: &Path, paths: &[PathBuf]) -> Touched {
             t.fonts = true;
             continue;
         }
-        if parts.len() == 1 && lower == BAR_TOML {
+        let in_presets = first.eq_ignore_ascii_case(PRESETS_DIR);
+        if in_presets && parts.len() == 1 {
+            // The presets folder itself came or went: its files with it.
+            (t.toml, t.css) = (true, true);
+        } else if (parts.len() == 1 && lower == BAR_TOML)
+            || (in_presets && parts.len() == 2 && lower.ends_with(".toml"))
+        {
             t.toml = true;
         } else if lower.ends_with(".css") {
             t.css = true;
@@ -115,9 +121,10 @@ fn widget_files(dir: &Path) -> BTreeSet<String> {
     out
 }
 
-/// The version of every file a rebuild reads: `bar.toml` and each `.css` file
-/// under the folder (the style chain, its imports included), found by name
-/// and in path order. A rebuild of the same bytes shows nothing new.
+/// The version of every file a rebuild reads: `bar.toml`, each `.css` file
+/// under the folder (the style chain, its imports included) and each preset's
+/// `presets\*.toml`, found by name and in path order. A rebuild of the same
+/// bytes shows nothing new.
 type Print = Vec<(String, FileHash)>;
 
 /// Most style files looked at, so a folder full of them stays cheap.
@@ -136,7 +143,10 @@ fn fingerprint(dir: &Path) -> Print {
                 if !skip {
                     walk(root, &path, depth + 1, out);
                 }
-            } else if name.ends_with(".css")
+            } else if (name.ends_with(".css")
+                || (depth == 1
+                    && name.ends_with(".toml")
+                    && at.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PRESETS_DIR))))
                 && out.len() < MAX_PRINT_FILES
                 && let (Ok(rel), Ok(Some((_, hash)))) =
                     (path.strip_prefix(root), read_bytes_capped_hashed(&path, MAX_SOURCE_BYTES))
@@ -433,6 +443,12 @@ mod tests {
             t.widgets.iter().map(String::as_str).collect::<Vec<_>>(),
             ["widgets/lib/format.luau", "widgets/my/weather.luau"]
         );
+        // A preset of the user's own: its .toml is a config change, its .css a style one.
+        assert!(classify(&dir, &[p(&dir, "Presets/custom.toml")]).toml);
+        assert!(classify(&dir, &[p(&dir, "presets/custom.css")]).css);
+        assert_eq!(classify(&dir, &[p(&dir, "sub/bar.toml"), p(&dir, "presets/a/b.toml")]), Touched::default());
+        let t = classify(&dir, &[p(&dir, "presets")]);
+        assert!(t.toml && t.css, "the folder deleted or moved in");
     }
 
     #[test]
@@ -752,6 +768,14 @@ mod tests {
         std::fs::remove_file(d.join("colors.css")).unwrap();
         r.worker.changed(&[d.join("colors.css")], 0);
         assert_eq!(config_updates(&r), 1);
+        // So is a preset's .toml, once, and the same bytes again are not.
+        std::fs::create_dir_all(d.join("presets")).unwrap();
+        let preset = [d.join("presets\\mine.toml")];
+        std::fs::write(&preset[0], "[[bar]]\nheight = 40\n").unwrap();
+        r.worker.changed(&preset, 0);
+        assert_eq!(config_updates(&r), 1);
+        r.worker.changed(&preset, 0);
+        assert_eq!(config_updates(&r), 0);
     }
 
     #[test]
