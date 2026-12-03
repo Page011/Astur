@@ -6716,6 +6716,11 @@ struct Rsb {
     /// The file versions (a reply's `files`) the queued changes were picked
     /// on, sent as their `--expect` (`rsb_next_expect`).
     expect: Option<serde_json::Value>,
+    /// The window had the focus last frame: coming back to it reads again,
+    /// as the person may have edited RSB's files meanwhile.
+    focused: bool,
+    /// Draw the gallery again (a preset of the person's own was just made).
+    regallery: bool,
 }
 
 type GalleryKey = (bool, u32);
@@ -6724,8 +6729,9 @@ type GalleryKey = (bool, u32);
 /// presets with their pictures, and the built-in widgets (name, title).
 type Gallery = (Vec<Preset>, Vec<(String, String)>);
 
-/// A preset of `rsb settings presets`: name, title, description, picture.
-type Preset = (String, String, String, Option<egui::TextureHandle>);
+/// A preset of `rsb settings presets`: name, title, description, picture,
+/// and whether it is the person's own (`presets\<name>.toml`).
+type Preset = (String, String, String, Option<egui::TextureHandle>, bool);
 
 /// rsb.exe is a console program: started with this, no console flashes.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -6740,6 +6746,8 @@ static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     gallery: None,
     want: (false, 100),
     expect: None,
+    focused: false,
+    regallery: false,
 });
 
 /// RSB's own settings, read and changed through `rsb settings` (RSB's
@@ -6750,9 +6758,11 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
     let pass = ui.ctx().cumulative_pass_nr();
     let mut guard = RSB.lock().unwrap_or_else(PoisonError::into_inner);
     let s = &mut *guard;
-    // Back on the page: read again, the files may have changed meanwhile.
-    s.reread |= s.drawn.wrapping_add(1) != pass;
-    s.drawn = pass;
+    // Back on the page, or back in the window: read again, the files may
+    // have changed meanwhile.
+    let focused = ui.ctx().input(|i| i.focused);
+    s.reread |= s.drawn.wrapping_add(1) != pass || (focused && !s.focused);
+    (s.drawn, s.focused) = (pass, focused);
     // The scheme the bar shows now (it follows Windows), and the scale that
     // draws a 1280 px bar at the width of a card here: sharp pictures.
     let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
@@ -6769,9 +6779,9 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
         None if !f.on() => note(ui, "Reading RSB's settings\u{2026}"),
         Some(Err(e)) if !f.on() => warn_note(ui, e),
         Some(Ok(v)) => {
+            // The preset in use, as the cards show it: a change not sent yet counts.
+            let now = pending("preset").or_else(|| v["preset"]["value"].as_str().map(Into::into));
             if !f.on() {
-                let now =
-                    pending("preset").or_else(|| v["preset"]["value"].as_str().map(Into::into));
                 if let Some(name) = rsb_presets_ui(ui, &s.gallery, now.as_deref()) {
                     changes.push(("preset".to_string(), Some(name)));
                 }
@@ -6857,6 +6867,32 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
                         });
                 });
             }
+            if let (Some(dir), Some((_, Ok((presets, _))))) = (v["config_dir"].as_str(), &s.gallery)
+            {
+                // One preset of the person's own: made from the one in use,
+                // or opened once it is there (custom first, a broken one too).
+                let mut own: Vec<&String> = presets.iter().filter(|p| p.4).map(|p| &p.0).collect();
+                own.sort_by_key(|n| *n != "custom");
+                let own = own.first().map(|n| n.to_string());
+                let meta = (
+                    "Your own preset",
+                    "Copies the preset in use into RSB's folder as Custom: every colour, gap and shape of it, for you to change. The bar picks up each save; the other presets stay as shipped.",
+                    "",
+                );
+                row_core(ui, f, meta, false, false, |ui| match &own {
+                    Some(name) => {
+                        if ui.button("Open its files").clicked() {
+                            let file = Path::new(dir).join("presets").join(format!("{name}.toml"));
+                            explorer_select(&file);
+                        }
+                    }
+                    None => {
+                        if ui.button("Make my own").clicked() {
+                            rsb_make_own(ui.ctx(), now.as_deref().unwrap_or("default"), dir);
+                        }
+                    }
+                });
+            }
             // To a search too, when it found one of these rows.
             if let Some(said) = s.said.as_ref().filter(|_| !f.on() || f.hits > hits) {
                 warn_note(ui, said);
@@ -6909,7 +6945,7 @@ fn rsb_presets_ui(
         Some((_, Ok((presets, _)))) => presets,
     };
     let mut apply = None;
-    for (name, title, description, picture) in presets {
+    for (name, title, description, picture, _) in presets {
         ui.add_space(6.0);
         card(ui, |ui| {
             if let Some(t) = picture {
@@ -6972,7 +7008,12 @@ fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Galler
         .map(|p| {
             let name = text(p, "name");
             let picture = picture(&name);
-            (name, text(p, "title"), text(p, "description"), picture)
+            let own = p["source"] == "user";
+            let description = match p["error"].as_str() {
+                Some(e) => format!("Not working: {e}"),
+                None => text(p, "description"),
+            };
+            (name, text(p, "title"), description, picture, own)
         })
         .collect();
     // No list (an old rsb.exe, say) only leaves "Customise a widget" empty.
@@ -6989,37 +7030,70 @@ fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Galler
 /// Then Explorer shows the copy (this one, or one made before), and RSB's
 /// own words go under the rows. On a worker.
 fn rsb_eject(ctx: &egui::Context, widget: &str, dir: &str) {
-    use std::os::windows::process::CommandExt;
     let (ctx, widget) = (ctx.clone(), widget.to_string());
     let file = Path::new(dir)
         .join("widgets")
         .join(format!("{widget}.luau"));
     std::thread::spawn(move || {
-        let out = std::env::current_exe().and_then(|exe| {
-            std::process::Command::new(exe.with_file_name("rsb.exe"))
-                .args(["eject", &widget])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-        });
-        let said = match out {
-            Ok(o) => {
-                let text = if o.status.success() {
-                    o.stdout
-                } else {
-                    o.stderr
-                };
-                let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
-                text.trim().trim_start_matches("rsb: ").to_string()
-            }
-            Err(e) => format!("RSB could not be started: {e}"),
-        };
+        let (_, said) = rsb_run(&["eject", &widget]);
         if file.exists() {
-            let select = format!("/select,\"{}\"", file.display());
-            let _ = std::process::Command::new("explorer")
-                .raw_arg(select)
-                .spawn();
+            explorer_select(&file);
         }
         RSB.lock().unwrap_or_else(PoisonError::into_inner).said = Some(said);
+        ctx.request_repaint();
+    });
+}
+
+/// Runs `rsb.exe <args>` (beside this exe, no console) and gives whether it
+/// did it and what it said: its output, or why it refused, without the
+/// "rsb: " in front.
+fn rsb_run(args: &[&str]) -> (bool, String) {
+    use std::os::windows::process::CommandExt;
+    let out = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe.with_file_name("rsb.exe"))
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    });
+    match out {
+        Ok(o) => {
+            let ok = o.status.success();
+            let text = if ok { o.stdout } else { o.stderr };
+            let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
+            (ok, text.trim().trim_start_matches("rsb: ").to_string())
+        }
+        Err(e) => (false, format!("RSB could not be started: {e}")),
+    }
+}
+
+/// Explorer with `file` selected.
+fn explorer_select(file: &Path) {
+    use std::os::windows::process::CommandExt;
+    let select = format!("/select,\"{}\"", file.display());
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(select)
+        .spawn();
+}
+
+/// "Make my own": `rsb eject --preset <from>` copies the preset in use into
+/// `presets\custom.toml` and `custom.css`, never over a file there. Then the
+/// bar switches to it, the gallery is drawn again with its card, Explorer
+/// shows the sheet, and RSB's own words go under the rows. On a worker.
+fn rsb_make_own(ctx: &egui::Context, from: &str, dir: &str) {
+    let (ctx, from) = (ctx.clone(), from.to_string());
+    let file = Path::new(dir).join("presets").join("custom.css");
+    std::thread::spawn(move || {
+        let (made, said) = rsb_run(&["eject", "--preset", &from]);
+        if made {
+            explorer_select(&file);
+        }
+        let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+        if made {
+            s.edits.retain(|e| e.0 != "preset");
+            s.edits.push(("preset".into(), Some("custom".into())));
+            s.regallery = true;
+        }
+        s.said = Some(said);
         ctx.request_repaint();
     });
 }
@@ -7041,13 +7115,7 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
     } else {
         s.edits.first().cloned()
     };
-    // Pictures missing, for another scheme or size, or a visit ago with no
-    // list or any picture missing (a draw that failed or timed out).
-    let partial = |g: &Result<Gallery, String>| {
-        g.as_ref()
-            .map_or(true, |(p, _)| p.iter().any(|p| p.3.is_none()))
-    };
-    let stale = (s.gallery.as_ref()).is_none_or(|g| g.0 != s.want || (s.reread && partial(&g.1)));
+    let stale = s.regallery || gallery_stale(s.gallery.as_ref(), s.want, s.reread);
     let args = match &edit {
         Some(edit) => rsb_args(&s, edit),
         None if (s.get.is_none() || s.reread || stale) && s.drawn == ctx.cumulative_pass_nr() => {
@@ -7056,6 +7124,7 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
         None => return,
     };
     let gallery = (edit.is_none() && stale).then_some(s.want);
+    s.regallery &= gallery.is_none();
     s.running = true;
     s.reread = false;
     let ctx = ctx.clone();
@@ -7109,6 +7178,22 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
         s.running = false;
         ctx.request_repaint();
     });
+}
+
+/// Whether the gallery is drawn again: none yet, or for another scheme or
+/// size; or, on a read (`reread`), any picture missing (a draw that failed
+/// or timed out), or a preset of the person's own, which may have been edited.
+fn gallery_stale(
+    gallery: Option<&(GalleryKey, Result<Gallery, String>)>,
+    want: GalleryKey,
+    reread: bool,
+) -> bool {
+    gallery.is_none_or(|(key, g)| {
+        let redraw = g
+            .as_ref()
+            .map_or(true, |(p, _)| p.iter().any(|p| p.3.is_none() || p.4));
+        *key != want || (reread && redraw)
+    })
 }
 
 /// The versions the next change is checked against, after a call. Nothing
@@ -10656,6 +10741,47 @@ mod tests {
             hash(rsb_next_expect(was, true, Some(&wrote), Some(&hand))),
             Some("written".into())
         );
+    }
+
+    #[test]
+    fn the_gallery_is_drawn_again_for_a_new_size_a_missing_picture_or_a_preset_of_your_own() {
+        let ctx = egui::Context::default();
+        let picture = || {
+            let image = egui::ColorImage::new([1, 1], egui::Color32::WHITE);
+            Some(ctx.load_texture("t", image, egui::TextureOptions::LINEAR))
+        };
+        let preset =
+            |name: &str, picture, own| (name.into(), String::new(), String::new(), picture, own);
+        let key = (false, 100);
+        let shipped = (
+            key,
+            Ok((vec![preset("default", picture(), false)], Vec::new())),
+        );
+        let mine = (
+            key,
+            Ok((
+                vec![
+                    preset("default", picture(), false),
+                    preset("custom", picture(), true),
+                ],
+                Vec::new(),
+            )),
+        );
+        let missing = (key, Ok((vec![preset("default", None, false)], Vec::new())));
+        assert!(gallery_stale(None, key, false), "none yet");
+        assert!(
+            gallery_stale(Some(&shipped), (true, 100), false),
+            "another scheme"
+        );
+        assert!(
+            !gallery_stale(Some(&shipped), key, true),
+            "complete and shipped: kept"
+        );
+        assert!(
+            gallery_stale(Some(&missing), key, true) && !gallery_stale(Some(&missing), key, false)
+        );
+        // Yours may have been edited: drawn again on a read, not every frame.
+        assert!(gallery_stale(Some(&mine), key, true) && !gallery_stale(Some(&mine), key, false));
     }
 
     #[test]
