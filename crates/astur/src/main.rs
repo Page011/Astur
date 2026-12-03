@@ -6728,7 +6728,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "close" => push_cmd(Cmd::CloseFocused),
         "promote_master" => push_cmd(Cmd::PromoteMaster),
         // A name, `next` or `previous`: the active workspace's (#28).
-        "layout" if config::layout_step("", &argument).is_some() => {
+        "layout" if config::layout_step(&[], "", &argument).is_some() => {
             push_cmd(Cmd::SetLayout(argument));
         }
         "scratchpad" => push_cmd(Cmd::ToggleScratchpad),
@@ -13158,7 +13158,7 @@ unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
         return;
     };
     let cur = mgr.layout(mi, a);
-    let Some(new) = config::layout_step(cur, layout) else {
+    let Some(new) = config::layout_step(&mgr.cfg.layout_cycle, cur, layout) else {
         return;
     };
     // Away from scrolling the new layout's tiles are all on screen, so the
@@ -29262,7 +29262,7 @@ mod tests {
             .iter()
             .position(|w| *w == "layout")
             .unwrap() as u8;
-        let next = config::layout_step(&mgr.cfg.layout, "next").unwrap();
+        let next = config::layout_step(&[], &mgr.cfg.layout, "next").unwrap();
         let hmon = mgr.monitors[1].hmon;
         unsafe { run_bar_action(&mut mgr, hmon, wgt, 0, 0) };
         assert_eq!(mgr.active_layout(1), next);
@@ -29289,14 +29289,14 @@ mod tests {
         unsafe { set_workspace_layout(&mut mgr, 0, "previous") };
         assert_eq!(
             mgr.layout(0, 0),
-            config::layout_step("grid", "previous").unwrap()
+            config::layout_step(&[], "grid", "previous").unwrap()
         );
         assert_eq!(mgr.layout(0, 1), "scrolling", "hidden: untouched");
         mgr.monitors[0].active = 1;
         unsafe { set_workspace_layout(&mut mgr, 0, "next") };
         assert_eq!(
             mgr.active_layout(0),
-            config::layout_step("scrolling", "next").unwrap()
+            config::layout_step(&[], "scrolling", "next").unwrap()
         );
         for ws in &mut mgr.monitors[0].workspaces {
             ws.layout = None;
@@ -29310,6 +29310,14 @@ mod tests {
         }
         unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
         assert_eq!(mgr.active_layout(0), "floating");
+        // layout_cycle: the keys follow the list, from outside it too.
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "grid".into()];
+        for want in ["mosaic", "grid", "mosaic"] {
+            unsafe { process(&mut mgr, Cmd::CycleLayout(1)) };
+            assert_eq!(mgr.active_layout(0), want);
+        }
+        unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
+        assert_eq!(mgr.active_layout(0), "grid");
     }
 
     /// #27: a mosaic drop takes the slot nearest the dropped window's centre

@@ -1272,7 +1272,7 @@ impl App {
             section(ui, f, "Quick setup");
             note(ui, "The basics, one click each. Every change applies at once, and Undo (Ctrl+Z) takes it back.");
             theme_row(ui, f, &mut c.theme, &d.theme);
-            layout_row(ui, f, &mut c.layout, &d.layout);
+            layout_row(ui, f, &mut c.layout, &d.layout, None);
             preset = bar_style_row(ui, f, bar_now, &mut c.status_bar);
             toggle(
                 ui,
@@ -1519,7 +1519,8 @@ impl App {
         );
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         section(ui, f, "Tiling");
-        layout_row(ui, f, &mut c.layout, &d.layout);
+        let cycle = (&mut c.layout_cycle, d.layout_cycle.as_slice());
+        layout_row(ui, f, &mut c.layout, &d.layout, Some(cycle));
         pct(
             ui,
             f,
@@ -3558,15 +3559,132 @@ fn theme_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
     );
 }
 
-fn layout_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
-    let meta = (
-        "Default layout",
-        "How windows share the screen. Each monitor can have its own on the Layout page.",
-        "layout",
-    );
-    if row_core(ui, f, meta, v != d, true, |ui| layout_picker(ui, v)) {
+/// The default layout's thumbnails. With `cycle` (value, default), the same
+/// thumbnails edit the layout cycle: a corner box and drag to reorder.
+fn layout_row(
+    ui: &mut Ui,
+    f: &mut Find,
+    v: &mut String,
+    d: &str,
+    mut cycle: Option<(&mut Vec<String>, &[String])>,
+) {
+    let meta = match cycle {
+        Some(_) => (
+            "Default layout and cycle",
+            "Click a layout to make it the default. A ticked corner box keeps it in the cycle (the cycle layout keys, next / previous); drag the layouts to set the cycle's order. Each monitor can have its own below.",
+            "layout, layout_cycle",
+        ),
+        None => (
+            "Default layout",
+            "How windows share the screen. Each monitor can have its own on the Layout page.",
+            "layout",
+        ),
+    };
+    let modified = v != d || cycle.as_ref().is_some_and(|(c, d)| c.as_slice() != *d);
+    if row_core(ui, f, meta, modified, true, |ui| {
+        layout_picker(ui, v, cycle.as_mut().map(|(c, _)| &mut **c))
+    }) {
         *v = d.to_string();
+        if let Some((c, d)) = cycle {
+            *c = d.to_vec();
+        }
     }
+}
+
+/// Every layout in the cycle editor's order, ticked when it is in the cycle:
+/// the entries of `layout_cycle` (`-name` unticked), then those it leaves out.
+fn cycle_rows(cycle: &[String]) -> Vec<(&'static str, bool)> {
+    let mut rows: Vec<(&'static str, bool)> = Vec::new();
+    for entry in cycle {
+        let name = entry.trim_start_matches('-');
+        if let Some(&l) = LAYOUTS.iter().find(|l| **l == name) {
+            if !rows.iter().any(|r| r.0 == l) {
+                rows.push((l, !entry.starts_with('-')));
+            }
+        }
+    }
+    // Nothing ticked is the default: every layout (cycle_list).
+    if !rows.iter().any(|r| r.1) {
+        return LAYOUTS.iter().map(|&l| (l, true)).collect();
+    }
+    for &l in LAYOUTS {
+        if !rows.iter().any(|r| r.0 == l) {
+            rows.push((l, false));
+        }
+    }
+    rows
+}
+
+/// Store the rows; every layout ticked in the built-in order is stored as
+/// nothing, so a layout added by a later Astur joins the default cycle.
+fn set_cycle(v: &mut Vec<String>, rows: &[(&str, bool)]) {
+    let default = rows.iter().map(|r| r.0).eq(LAYOUTS.iter().copied()) && rows.iter().all(|r| r.1);
+    *v = if default {
+        Vec::new()
+    } else {
+        (rows
+            .iter()
+            .map(|&(l, on)| format!("{}{l}", if on { "" } else { "-" })))
+        .collect()
+    };
+}
+
+/// Tick or untick `name` where it stands. One layout always stays ticked.
+fn toggle_cycle(v: &mut Vec<String>, name: &str) {
+    let mut rows = cycle_rows(v);
+    let ticked = rows.iter().filter(|r| r.1).count();
+    if let Some(row) = rows.iter_mut().find(|r| r.0 == name) {
+        if row.1 && ticked == 1 {
+            return;
+        }
+        row.1 = !row.1;
+        set_cycle(v, &rows);
+    }
+}
+
+/// Move `name` to position `to`, the others closing up around it.
+fn move_cycle(v: &mut Vec<String>, name: &str, to: usize) {
+    let mut rows = cycle_rows(v);
+    if let Some(from) = rows.iter().position(|r| r.0 == name) {
+        let row = rows.remove(from);
+        rows.insert(to.min(rows.len()), row);
+        set_cycle(v, &rows);
+    }
+}
+
+/// The corner box of a thumbnail: whether its layout is in the cycle.
+fn cycle_box(ui: &mut Ui, thumb: egui::Rect, id: egui::Id, name: &str, on: bool) -> bool {
+    let min = thumb.right_top() + egui::vec2(-24.0, 6.0);
+    let rect = egui::Rect::from_min_size(min, egui::vec2(18.0, 18.0));
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        let label = format!("{name} in the layout cycle");
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label)
+    });
+    let vis = ui.visuals();
+    let acc = accent(ui);
+    let edge = if resp.hovered() {
+        vis.strong_text_color()
+    } else if on {
+        acc
+    } else {
+        sub(ui)
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        4.0,
+        if on { acc } else { vis.extreme_bg_color },
+        Stroke::new(1.0_f32, edge),
+        egui::StrokeKind::Inside,
+    );
+    if on {
+        let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+        let ink = Stroke::new(2.0_f32, vis.extreme_bg_color);
+        p.line_segment([at(4.0, 9.5), at(7.5, 13.0)], ink);
+        p.line_segment([at(7.5, 13.0), at(14.0, 5.5)], ink);
+    }
+    resp.on_hover_text("In the layout cycle").clicked()
 }
 
 /// A drop-down of ready-made values (`opts`), then, with `browse`, "Choose
@@ -5103,19 +5221,36 @@ fn layout_tiles(name: &str) -> &'static [[f32; 4]] {
     }
 }
 
-/// Clickable drawn thumbnails, one per layout.
-fn layout_picker(ui: &mut Ui, v: &mut String) {
+/// Clickable drawn thumbnails, one per layout. With `cycle` they follow its
+/// order, carry its tick box and can be dragged onto each other.
+fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
+    let rows = cycle_rows(cycle.as_ref().map_or(&[][..], |c| c.as_slice()));
+    let editing = cycle.is_some();
+    let (mut toggled, mut moved) = (None, None);
     ui.horizontal_wrapped(|ui| {
-        for &l in LAYOUTS {
+        for (i, &(l, ticked)) in rows.iter().enumerate() {
             let selected = v.as_str() == l;
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(108.0, 92.0), Sense::click());
+            let sense = if editing {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            };
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(108.0, 92.0), sense);
+            let mut target = false;
+            if editing {
+                resp.dnd_set_drag_payload(l);
+                target = resp.dnd_hover_payload::<&'static str>().is_some();
+                if let Some(from) = resp.dnd_release_payload::<&'static str>() {
+                    moved = Some((*from, i));
+                }
+            }
             let name = layout_label(l);
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
             });
             let vis = ui.visuals();
             let acc = accent(ui);
-            let edge = if selected {
+            let edge = if selected || target {
                 Stroke::new(2.0_f32, acc)
             } else if resp.hovered() {
                 Stroke::new(1.0_f32, vis.strong_text_color())
@@ -5139,6 +5274,9 @@ fn layout_picker(ui: &mut Ui, v: &mut String) {
                 (false, true) => Color32::from_gray(92),
                 (false, false) => Color32::from_gray(196),
             };
+            // Left out of the cycle: greyed.
+            let fade = if ticked { 1.0 } else { 0.4 };
+            let tile = tile.gamma_multiply(fade);
             for t in layout_tiles(l) {
                 let r = egui::Rect::from_min_max(
                     screen.lerp_inside(egui::vec2(t[0], t[1])),
@@ -5151,13 +5289,25 @@ fn layout_picker(ui: &mut Ui, v: &mut String) {
                 egui::Align2::CENTER_CENTER,
                 name,
                 FontId::proportional(12.0),
-                vis.text_color(),
+                vis.text_color().gamma_multiply(fade),
             );
+            let id = resp.id.with("cycle");
             if resp.on_hover_text(layout_help(l)).clicked() {
                 *v = l.to_string();
             }
+            if editing && cycle_box(ui, rect, id, name, ticked) {
+                toggled = Some(l);
+            }
         }
     });
+    if let Some(c) = cycle {
+        if let Some(l) = toggled {
+            toggle_cycle(c, l);
+        }
+        if let Some((l, to)) = moved {
+            move_cycle(c, l, to);
+        }
+    }
 }
 
 fn nav_item(ui: &mut Ui, selected: bool, icon: char, title: &str) -> egui::Response {
@@ -5896,7 +6046,7 @@ fn hotkey_check(h: &HotkeyDef) -> Result<HotkeyDef, String> {
         Arg::Workspace if !h.argument.parse::<usize>().is_ok_and(|n| n >= 1) => {
             Err("Pick a workspace number".into())
         }
-        Arg::Layout if layout_step("", &h.argument).is_none() => Err("Pick a layout".into()),
+        Arg::Layout if layout_step(&[], "", &h.argument).is_none() => Err("Pick a layout".into()),
         Arg::Command if h.argument.is_empty() => Err("Type the command to run".into()),
         _ => round_trip(h, format_hotkeys, parse_hotkeys),
     }
@@ -6277,6 +6427,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("layout", c.layout.clone()),
         ("monitor_layouts", c.monitor_layouts.join(", ")),
         ("workspace_layouts", c.workspace_layouts.join(", ")),
+        ("layout_cycle", c.layout_cycle.join(", ")),
         ("monitor_outer_gaps", c.monitor_outer_gaps.join(", ")),
         ("master_ratio", format!("{:.2}", c.master_ratio)),
         (
@@ -10470,6 +10621,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astur_config::cycle_list;
     use astur_config::parse_text;
 
     /// Two config files in a fresh temp folder; never the user's real ones.
@@ -10610,6 +10762,34 @@ mod tests {
             }
         }
         out.shapes.iter().any(|c| walk(&c.shape))
+    }
+
+    #[test]
+    fn layout_cycle_editing_keeps_order_and_one_layout() {
+        let mut v = Vec::new();
+        assert!(cycle_rows(&v).iter().all(|r| r.1));
+        toggle_cycle(&mut v, "master");
+        assert_eq!(cycle_rows(&v)[1], ("master", false), "stays in place");
+        assert_eq!(v[1], "-master");
+        toggle_cycle(&mut v, "master");
+        assert!(v.is_empty(), "the default is stored as nothing: {v:?}");
+        move_cycle(&mut v, "mosaic", 0);
+        assert_eq!(v[..2], ["mosaic", "dwindle"]);
+        move_cycle(&mut v, "mosaic", 8);
+        assert!(v.is_empty(), "{v:?}");
+        move_cycle(&mut v, "dwindle", 2);
+        assert_eq!(v[..3], ["master", "columns", "dwindle"]);
+        // A hand-written list: what it leaves out follows, unticked.
+        let mut two = vec!["mosaic".to_string(), "grid".to_string()];
+        let rows = cycle_rows(&two);
+        assert_eq!(rows.len(), LAYOUTS.len());
+        assert_eq!(
+            rows[..3],
+            [("mosaic", true), ("grid", true), ("dwindle", false)]
+        );
+        toggle_cycle(&mut two, "grid");
+        toggle_cycle(&mut two, "mosaic");
+        assert_eq!(cycle_list(&two), ["mosaic"], "the last one stays");
     }
 
     #[test]
