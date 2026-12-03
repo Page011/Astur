@@ -6756,6 +6756,8 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             log_info!("IPC launch: {argument}");
             launch(&argument);
         }
+        // The layout of every monitor and workspace, as one JSON line.
+        "layouts" => return yasb::layouts_reply(),
         "status" => {
             return format!(
                 "ok windows={} launcher={} system_menu={}\n",
@@ -6765,7 +6767,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             );
         }
         "help" => {
-            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
         }
         // The scrolling actions, the same list as extra_hotkeys.
         other => match scroll_action(other) {
