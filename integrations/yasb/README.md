@@ -50,6 +50,47 @@ For manual configuration (the portable Astur has no Settings app):
   internal names (`m<monitor-handle>-w<number>`) while displaying friendly labels.
 - Reconnect after restarting Astur, and hot enable/disable/port changes.
 
+## Layout and workspace state
+
+Astur adds its own fields to `query monitors`. YASB's GlazeWM widget ignores
+them and its service does not pass them to QML, so a widget that needs them
+opens its own connection (`import QtWebSockets`).
+
+| On | Field | Meaning |
+|---|---|---|
+| monitor | `x`, `y`, `width`, `height` | The whole monitor, in physical pixels: match it to your bar's screen. |
+| monitor | `tiling` | `false` while tiling is toggled off (one switch for all monitors). |
+| workspace | `layout` | `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`, `scrolling`, `scrolling_vertical`, `mosaic` or `floating`. |
+| workspace | `icon` | Its `workspace_icons` entry, `""` when it has none. `displayName` is unchanged. |
+| workspace | `windows`, `empty` | Number of shown windows, tiled and floating (a hidden scratchpad does not count), and whether that is zero. |
+
+The monitor's current layout is that of its child with `isDisplayed: true`.
+Send `sub -e workspace_updated`, then `query monitors` after the subscription
+reply and after every `event_subscription` message: any change to these fields
+(layout keys, hotkeys, the pipe, a bar click, a config reload) sends one. No
+polling is needed.
+
+```json
+{"type": "workspace", "name": "2", "isDisplayed": true, "hasFocus": true,
+ "layout": "mosaic", "icon": "", "windows": 0, "empty": true, "children": []}
+```
+
+Scripts can ask the named pipe instead (`ipc_enabled = true`, whatever the
+status bar is): send `layouts`, read one line, `ok ` followed by this JSON
+(shown wrapped), or `error layouts not ready` during startup.
+
+```json
+{"tiling": true, "monitors": [
+  {"monitor": 1, "handle": 65537, "x": 0, "y": 0, "width": 2560, "height": 1440,
+   "focused": true, "active_workspace": 1, "layout": "scrolling", "empty": false,
+   "workspaces": [
+     {"workspace": 1, "layout": "scrolling", "icon": "", "windows": 3, "empty": false}]}]}
+```
+
+`monitor` counts from 1, leftmost first. `workspace` is the number the bar
+shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
+the same message as a `layout` command may still show the previous layout.
+
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
 modes, tiling-direction controls, arbitrary commands, and window title/process
 metadata are not exposed. Unsupported commands return a failure response.
