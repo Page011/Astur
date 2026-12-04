@@ -25458,6 +25458,9 @@ unsafe fn tray_icon() -> HICON {
         .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
 }
 
+/// "TaskbarCreated" as the tray window knows it (setup_tray).
+static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+
 unsafe fn tray_add(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -25533,7 +25536,18 @@ unsafe fn tray_open_settings_async() {
     }
 }
 
+/// Is `msg` the "TaskbarCreated" broadcast (`taskbar_created`, 0 when it could
+/// not be registered)? The new taskbar holds no icons: add ours again.
+fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
+    taskbar_created != 0 && msg == taskbar_created
+}
+
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
+        // Refused, harmlessly, by a taskbar that still has the icon.
+        tray_add(h);
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         // Classic NOTIFYICON callback: lParam low word = the mouse message.
         let event = (l.0 as u32) & 0xFFFF;
@@ -25600,6 +25614,14 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
         None,
     )
     .ok()?;
+    // The marker registers the same name later and gets the same number; this
+    // window is made first and keeps its own copy. Elevated, UIPI would drop
+    // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
+    let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+    TRAY_TASKBAR_MSG.store(taskbar_created, Ordering::Relaxed);
+    if taskbar_created != 0 && process_elevated() {
+        let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+    }
     tray_add(hwnd);
     Some(hwnd)
 }
@@ -26532,6 +26554,15 @@ mod tests {
         // Cancellable: Astur keeps running after these.
         assert!(!exit_restore_msg(WM_QUERYENDSESSION, 0));
         assert!(!exit_restore_msg(WM_ENDSESSION, 0));
+    }
+
+    /// A new taskbar (Explorer, or a bar that replaces its tray, restarting)
+    /// holds no icons until each app adds its own again.
+    #[test]
+    fn a_new_taskbar_gets_the_tray_icon_again() {
+        assert!(tray_readd_msg(0xC123, 0xC123));
+        assert!(!tray_readd_msg(0xC123, 0xC124));
+        assert!(!tray_readd_msg(0, 0), "unregistered: WM_NULL is not it");
     }
 
     #[test]
