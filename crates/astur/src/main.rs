@@ -6728,7 +6728,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
         "close" => push_cmd(Cmd::CloseFocused),
         "promote_master" => push_cmd(Cmd::PromoteMaster),
         // A name, `next` or `previous`: the active workspace's (#28).
-        "layout" if config::layout_step("", &argument).is_some() => {
+        "layout" if config::layout_step(&[], "", &argument).is_some() => {
             push_cmd(Cmd::SetLayout(argument));
         }
         "scratchpad" => push_cmd(Cmd::ToggleScratchpad),
@@ -6756,6 +6756,8 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             log_info!("IPC launch: {argument}");
             launch(&argument);
         }
+        // The layout of every monitor and workspace, as one JSON line.
+        "layouts" => return yasb::layouts_reply(),
         "status" => {
             return format!(
                 "ok windows={} launcher={} system_menu={}\n",
@@ -6765,7 +6767,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             );
         }
         "help" => {
-            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
+            return "ok switch move focus_next focus_prev toggle_tiling toggle_float close promote_master layout scratchpad terminal browser launcher system_menu reload launch status layouts focus_column_left focus_column_right move_column_left move_column_right cycle_width cycle_height center_column consume_left consume_right toggle_tabbed maximize_column first_column last_column\n".to_string();
         }
         // The scrolling actions, the same list as extra_hotkeys.
         other => match scroll_action(other) {
@@ -13146,17 +13148,30 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
     }
 }
 
-/// Switch monitor `mi`'s ACTIVE workspace to `layout` (#28): a layout name,
-/// or `next` / `previous` from its current one (config::layout_step). Ignored
-/// if unknown or `mi` is gone. Retiles it. Takes the monitor rather than
-/// reading focused_mon so a bar click can change another screen's layout
-/// without moving the focus there.
+/// `set_layout_of` monitor `mi`'s ACTIVE workspace.
 unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
-    let Some(a) = mgr.monitors.get(mi).map(|m| m.active) else {
+    if let Some(a) = mgr.monitors.get(mi).map(|m| m.active) {
+        set_layout_of(mgr, mi, a, layout);
+    }
+}
+
+/// Switch workspace `wi` of monitor `mi` to `layout` (#28): a layout name, or
+/// `next` / `previous` from its current one (config::layout_step). Ignored if
+/// unknown or the workspace is gone. Retiles it if it is shown; a hidden one
+/// takes the layout when next shown. Takes the monitor rather than reading
+/// focused_mon so a bar click can change another screen's layout without
+/// moving the focus there.
+unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
+    let Some(active) = mgr
+        .monitors
+        .get(mi)
+        .filter(|m| wi < m.workspaces.len())
+        .map(|m| m.active)
+    else {
         return;
     };
-    let cur = mgr.layout(mi, a);
-    let Some(new) = config::layout_step(cur, layout) else {
+    let cur = mgr.layout(mi, wi);
+    let Some(new) = config::layout_step(&mgr.cfg.layout_cycle, cur, layout) else {
         return;
     };
     // Away from scrolling the new layout's tiles are all on screen, so the
@@ -13166,9 +13181,14 @@ unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
     if config::is_strip(cur) && new != cur {
         cold_clear();
     }
-    mgr.monitors[mi].workspaces[a].layout = Some(new);
-    ensure_visible(mgr, mi, a);
-    retile_monitor(mgr, mi);
+    mgr.monitors[mi].workspaces[wi].layout = Some(new);
+    ensure_visible(mgr, mi, wi);
+    if wi == active {
+        retile_monitor(mgr, mi);
+    } else {
+        // Its cached picture, slid in on the next switch, shows the old layout.
+        snap_clear();
+    }
 }
 
 /// Repaint every bar (a value changed outside a snapshot: the mute state).
@@ -29260,7 +29280,7 @@ mod tests {
             .iter()
             .position(|w| *w == "layout")
             .unwrap() as u8;
-        let next = config::layout_step(&mgr.cfg.layout, "next").unwrap();
+        let next = config::layout_step(&[], &mgr.cfg.layout, "next").unwrap();
         let hmon = mgr.monitors[1].hmon;
         unsafe { run_bar_action(&mut mgr, hmon, wgt, 0, 0) };
         assert_eq!(mgr.active_layout(1), next);
@@ -29287,14 +29307,14 @@ mod tests {
         unsafe { set_workspace_layout(&mut mgr, 0, "previous") };
         assert_eq!(
             mgr.layout(0, 0),
-            config::layout_step("grid", "previous").unwrap()
+            config::layout_step(&[], "grid", "previous").unwrap()
         );
         assert_eq!(mgr.layout(0, 1), "scrolling", "hidden: untouched");
         mgr.monitors[0].active = 1;
         unsafe { set_workspace_layout(&mut mgr, 0, "next") };
         assert_eq!(
             mgr.active_layout(0),
-            config::layout_step("scrolling", "next").unwrap()
+            config::layout_step(&[], "scrolling", "next").unwrap()
         );
         for ws in &mut mgr.monitors[0].workspaces {
             ws.layout = None;
@@ -29308,6 +29328,14 @@ mod tests {
         }
         unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
         assert_eq!(mgr.active_layout(0), "floating");
+        // layout_cycle: the keys follow the list, from outside it too.
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "grid".into()];
+        for want in ["mosaic", "grid", "mosaic"] {
+            unsafe { process(&mut mgr, Cmd::CycleLayout(1)) };
+            assert_eq!(mgr.active_layout(0), want);
+        }
+        unsafe { process(&mut mgr, Cmd::CycleLayout(-1)) };
+        assert_eq!(mgr.active_layout(0), "grid");
     }
 
     /// #27: a mosaic drop takes the slot nearest the dropped window's centre
