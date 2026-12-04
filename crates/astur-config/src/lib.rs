@@ -43,6 +43,9 @@ pub struct HotkeyDef {
     pub argument: String,
 }
 
+/// The shipped `focused_border`, #66AAFF (COLORREF).
+pub const DEFAULT_FOCUSED_BORDER: u32 = 0x00FF_AA66;
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -57,6 +60,7 @@ pub struct Config {
     pub workspace_names: Vec<String>, // optional display names, in workspace order
     pub workspace_icons: Vec<String>, // optional short labels/icons, in workspace order
     pub layout: String,            // default layout: one of LAYOUTS
+    pub layout_cycle: Vec<String>, // what next / previous step through, in order; empty = LAYOUTS
     pub monitor_layouts: Vec<String>, // per monitor (1st entry = monitor 1); "" = `layout`
     pub workspace_layouts: Vec<String>, // per workspace number; "" = its monitor's layout
     pub monitor_outer_gaps: Vec<String>, // per monitor, gap_entry form; "" = `outer_gap`
@@ -72,6 +76,7 @@ pub struct Config {
     pub unfocused_opacity: f32,    // 0.0-1.0 alpha for unfocused windows (1.0 = off)
     pub border_enabled: bool,      // draw coloured DWM borders (Windows 11)
     pub focused_border: u32,       // COLORREF for the focused window border
+    pub focused_border_accent: bool, // `focused_border = accent`: Windows' instead
     pub unfocused_border: u32,     // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
@@ -224,6 +229,7 @@ pub struct Config {
     pub key_consume_right: u32,  // Alt+<key> scrolling: consume/expel right (default ])
     pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
     pub theme: String,         // popup palette: dark | light | auto (follows Windows)
+    pub accent_windows: bool,  // accent_source = windows: colours left alone take it
     pub acrylic: bool,         // experimental acrylic blur behind the popups
     pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
     pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
@@ -608,20 +614,40 @@ pub fn strip_vertical(layout: &str) -> bool {
     layout == "scrolling_vertical"
 }
 
+/// The layouts `next` / `previous` step through: `layout_cycle`'s known
+/// names in its order, else all of LAYOUTS. Never empty.
+pub fn cycle_list(cycle: &[String]) -> Vec<&'static str> {
+    let mut list: Vec<&'static str> = Vec::new();
+    for name in cycle {
+        if let Some(&l) = LAYOUTS.iter().find(|l| **l == name.as_str()) {
+            if !list.contains(&l) {
+                list.push(l);
+            }
+        }
+    }
+    if list.is_empty() {
+        list.extend_from_slice(LAYOUTS);
+    }
+    list
+}
+
 /// What the `layout` action's argument `arg` switches a workspace on `cur`
-/// to (#28): a name from LAYOUTS, or `next` / `previous`, which step through
-/// LAYOUTS in order and wrap both ways (from an unknown `cur`: the first).
-/// None for anything else, so it is the one check of that argument for the
-/// IPC, extra hotkeys and Settings.
-pub fn layout_step(cur: &str, arg: &str) -> Option<&'static str> {
-    let d = match arg {
-        "next" => 1,
-        "previous" => LAYOUTS.len() - 1,
+/// to (#28): a name from LAYOUTS (listed in `cycle` or not), or `next` /
+/// `previous`, which step through `cycle_list(cycle)` and wrap both ways
+/// (from a `cur` outside it: its first / its last). None for anything else,
+/// so it is the one check of that argument for the IPC, extra hotkeys and
+/// Settings.
+pub fn layout_step(cycle: &[String], cur: &str, arg: &str) -> Option<&'static str> {
+    let forward = match arg {
+        "next" => true,
+        "previous" => false,
         _ => return LAYOUTS.iter().find(|l| **l == arg).copied(),
     };
-    Some(match LAYOUTS.iter().position(|l| *l == cur) {
-        Some(i) => LAYOUTS[(i + d) % LAYOUTS.len()],
-        None => LAYOUTS[0],
+    let list = cycle_list(cycle);
+    let n = list.len();
+    Some(match list.iter().position(|l| *l == cur) {
+        Some(i) => list[(i + if forward { 1 } else { n - 1 }) % n],
+        None => list[if forward { 0 } else { n - 1 }],
     })
 }
 
@@ -1195,6 +1221,7 @@ impl Config {
             ],
             workspace_icons: Vec::new(),
             layout: "dwindle".to_string(),
+            layout_cycle: Vec::new(),
             monitor_layouts: Vec::new(),
             workspace_layouts: Vec::new(),
             monitor_outer_gaps: Vec::new(),
@@ -1209,7 +1236,8 @@ impl Config {
             browser: String::new(),
             unfocused_opacity: 0.8,
             border_enabled: true,
-            focused_border: parse_color("#66AAFF", 0x00FFAA66),
+            focused_border: DEFAULT_FOCUSED_BORDER,
+            focused_border_accent: false,
             unfocused_border: parse_color("#223A5E", 0x005E3A22),
             cursor_follows_focus: true,
             focus_follows_mouse: false,
@@ -1355,6 +1383,7 @@ impl Config {
             key_cycle_layout: 0x59,   // Y
             main_key: MainKey::LAlt,
             theme: "dark".to_string(),
+            accent_windows: false,
             acrylic: false,
             bar_floating: false,
             bar_margin: 8,
@@ -1440,6 +1469,40 @@ impl Config {
             accent_fg: self.bar_accent_fg.unwrap_or(accent_fg),
             swatches: base.swatches,
         }
+    }
+
+    /// `r` with the Windows accent `sys` (None = unread) in place of the
+    /// palette's, for `accent_source = windows` or `palette = system`. A
+    /// pinned `accent` wins; the text on it is black or white by its
+    /// luminance unless `accent_fg` is pinned.
+    pub fn with_windows_accent(&self, mut r: BarRoles, sys: Option<u32>) -> BarRoles {
+        let Some(sys) = sys.filter(|_| self.accent_windows || self.bar_palette == "system") else {
+            return r;
+        };
+        if self.bar_accent.is_none() {
+            r.accent = sys;
+        }
+        if self.bar_accent_fg.is_none() {
+            r.accent_fg = text_on(r.accent);
+        }
+        r
+    }
+
+    /// The launcher's and menus' selection (fill, text) over the theme's
+    /// `fill` and `text`, with the Windows accent at `sys`.
+    pub fn popup_accent_pair(&self, fill: u32, text: u32, sys: Option<u32>) -> (u32, u32) {
+        let sys = sys.filter(|_| self.accent_windows && self.popup_accent.is_none());
+        (
+            self.popup_accent.or(sys).unwrap_or(fill),
+            self.popup_accent_fg.or(sys.map(text_on)).unwrap_or(text),
+        )
+    }
+
+    /// Does the focused window's border take the Windows accent? Asked for by
+    /// itself, or by `accent_source` while the border colour is the shipped one.
+    pub fn border_uses_accent(&self) -> bool {
+        self.focused_border_accent
+            || (self.accent_windows && self.focused_border == DEFAULT_FOCUSED_BORDER)
     }
 
     /// The capsule colour `widget_colors` gives `widget` under the roles `r`:
@@ -1649,6 +1712,14 @@ start_tiled = true
 #         scrolling_vertical | mosaic | floating
 layout = dwindle
 
+# The layouts Alt+Y / Alt+Shift+Y (and the layout action's next / previous)
+# step through, in this order, e.g. layout_cycle = dwindle, mosaic, scrolling
+# Empty = every layout above, in that order. A layout left out can still be
+# set by name; stepping from it goes to the first (previous: the last).
+# -name skips a layout too, and keeps its place in Settings. With every entry
+# skipped none is listed, so every layout is stepped through.  list
+layout_cycle =
+
 # Per-monitor layout, by monitor number (1 = leftmost, as in window_rules).
 # Empty or 'default' = use layout above. Example: scrolling on monitor 1 and
 # master on monitor 3:  monitor_layouts = scrolling, , master
@@ -1790,6 +1861,14 @@ window_anim = glide
 # values: dark | light | auto
 theme = dark
 
+# Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
+# bar and the focused window's border. A colour you set yourself still wins; for
+# the border that is any colour but the shipped #66AAFF.
+#   astur   = Astur's own blue (default)
+#   windows = the Windows accent colour
+# values: astur | windows
+accent_source = astur
+
 # EXPERIMENTAL: acrylic blur behind the launcher and system menu (frosted-glass
 # look). Uses an undocumented Windows API; if popups render oddly, turn it off.
 # bool
@@ -1819,7 +1898,8 @@ unfocused_opacity = 0.8
 
 # Coloured window borders. Requires Windows 11 (no effect on Windows 10).  bool
 border_enabled = true
-# Border colour of the focused window.    colour
+# Border colour of the focused window; `accent` follows the Windows accent
+# colour.                                 colour | accent
 focused_border = #66AAFF
 # Border colour of unfocused windows.     colour
 unfocused_border = #223A5E
@@ -1936,6 +2016,8 @@ config_folder = appdata
 log_level = error
 # Local named-pipe command API. Pipe name only; no remote/network listener.
 # The pipe is restricted to your own user account and rejects remote clients.
+# `help` lists the verbs; `layouts` answers every monitor's and workspace's
+# layout as one line, ok {json}.
 ipc_enabled = false
 ipc_pipe = astur
 # Allow `launch <command>` over IPC to run arbitrary commands. Window-management
@@ -2836,16 +2918,20 @@ pub fn pin_theme_color(c: u32, legacy_default: u32) -> u32 {
 /// Parse a #RRGGBB hex string into a Win32 COLORREF (0x00BBGGRR). Falls back to
 /// `fallback` on any malformed input.
 fn parse_color(v: &str, fallback: u32) -> u32 {
+    parse_hex(v).unwrap_or(fallback)
+}
+
+/// A #RRGGBB hex string as a COLORREF; None on any malformed input.
+fn parse_hex(v: &str) -> Option<u32> {
     let s = v.trim().trim_start_matches('#');
-    if s.len() == 6 {
-        if let Ok(rgb) = u32::from_str_radix(s, 16) {
-            let r = (rgb >> 16) & 0xFF;
-            let g = (rgb >> 8) & 0xFF;
-            let b = rgb & 0xFF;
-            return (b << 16) | (g << 8) | r;
-        }
+    if s.len() != 6 {
+        return None;
     }
-    fallback
+    let rgb = u32::from_str_radix(s, 16).ok()?;
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    Some((b << 16) | (g << 8) | r)
 }
 
 /// Resolve a config file path: the `env` override, else <Astur folder>\<name>.
@@ -3103,6 +3189,23 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.layout = m;
                 }
             }
+            "layout_cycle" => {
+                // Typos and repeats drop out; nothing left = every layout.
+                let mut l: Vec<String> = Vec::new();
+                for s in parse_list(v) {
+                    let s = s.to_ascii_lowercase();
+                    let name = s.trim_start_matches('-');
+                    if LAYOUTS.contains(&name)
+                        && !l.iter().any(|x| x.trim_start_matches('-') == name)
+                    {
+                        l.push(s);
+                    }
+                }
+                if l.iter().all(|s| s.starts_with('-')) {
+                    l.clear();
+                }
+                c.layout_cycle = l;
+            }
             "monitor_layouts" | "workspace_layouts" => {
                 // Positional: blanks must survive so "scrolling, , master"
                 // still means monitor 3. `default` and typos read as blank
@@ -3182,7 +3285,14 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "border_enabled" => c.border_enabled = parse_bool(v),
-            "focused_border" => c.focused_border = parse_color(v, c.focused_border),
+            "focused_border" => {
+                if v.trim().eq_ignore_ascii_case("accent") {
+                    c.focused_border_accent = true;
+                } else if let Some(colour) = parse_hex(v) {
+                    c.focused_border_accent = false;
+                    c.focused_border = colour;
+                }
+            }
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
             "focus_follows_mouse" => c.focus_follows_mouse = parse_bool(v),
@@ -3536,6 +3646,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "show_cpu" | "bar_show_cpu" => c.bar_show_cpu = parse_bool(v),
             "show_mem" | "show_memory" | "bar_show_mem" => c.bar_show_mem = parse_bool(v),
             "show_battery" | "bar_show_battery" => c.bar_show_battery = parse_bool(v),
+            "accent_source" => match v.trim().to_ascii_lowercase().as_str() {
+                "windows" => c.accent_windows = true,
+                "astur" => c.accent_windows = false,
+                _ => {}
+            },
             "theme" => {
                 let m = v.trim().to_ascii_lowercase();
                 if matches!(m.as_str(), "dark" | "light" | "auto") {
@@ -3803,6 +3918,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         workspace_names,
         workspace_icons,
         layout,
+        layout_cycle,
         monitor_layouts,
         workspace_layouts,
         monitor_outer_gaps,
@@ -3818,6 +3934,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         unfocused_opacity,
         border_enabled,
         focused_border,
+        focused_border_accent,
         unfocused_border,
         cursor_follows_focus,
         focus_follows_mouse,
@@ -3945,6 +4062,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         key_cycle_layout,
         main_key,
         theme,
+        accent_windows,
         acrylic,
         bar_floating,
         bar_margin,
@@ -4000,13 +4118,16 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(wm: scroll_width_presets);
     diff!(wm: outer_gap_extra, monitor_outer_gaps);
     diff!(wm: scroll_height_presets, scroll_center, scroll_peek, tab_bar_height);
-    diff!(live: scroll_move);
+    diff!(live: scroll_move, layout_cycle);
     diff!(wm: bar_enabled, bar_height, bar_bottom, bar_floating, bar_margin, bar_autohide);
     diff!(wm: status_bar);
     // `shape` decides floating, which changes the reserved height; `monitors`
     // which screens reserve one at all.
     diff!(wm: bar_shape, bar_monitors);
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
+    diff!(style: focused_border_accent, accent_windows);
+    diff!(bar: accent_windows);
+    diff!(live: accent_windows);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
@@ -5088,13 +5209,19 @@ outer_gap = 4
         assert_eq!(LAYOUTS.len(), 10);
         // next / previous: rows right after columns, vertical right after
         // scrolling, mosaic and floating last, then wrap.
-        assert_eq!(layout_step("columns", "next"), Some("rows"));
-        assert_eq!(layout_step("rows", "next"), Some("grid"));
-        assert_eq!(layout_step("scrolling", "next"), Some("scrolling_vertical"));
-        assert_eq!(layout_step("scrolling_vertical", "next"), Some("mosaic"));
-        assert_eq!(layout_step("mosaic", "next"), Some("floating"));
-        assert_eq!(layout_step("floating", "next"), Some("dwindle"));
-        assert_eq!(layout_step("dwindle", "previous"), Some("floating"));
+        assert_eq!(layout_step(&[], "columns", "next"), Some("rows"));
+        assert_eq!(layout_step(&[], "rows", "next"), Some("grid"));
+        assert_eq!(
+            layout_step(&[], "scrolling", "next"),
+            Some("scrolling_vertical")
+        );
+        assert_eq!(
+            layout_step(&[], "scrolling_vertical", "next"),
+            Some("mosaic")
+        );
+        assert_eq!(layout_step(&[], "mosaic", "next"), Some("floating"));
+        assert_eq!(layout_step(&[], "floating", "next"), Some("dwindle"));
+        assert_eq!(layout_step(&[], "dwindle", "previous"), Some("floating"));
         assert!(!is_strip("mosaic") && !is_strip("floating"));
         let c = parse_text("workspace_layouts = , mosaic, floating");
         assert_eq!(c.workspace_layouts, vec!["", "mosaic", "floating"]);
@@ -5199,14 +5326,59 @@ outer_gap = 4
     #[test]
     fn layout_step_cycles_both_ways() {
         let (first, last) = (LAYOUTS[0], LAYOUTS[LAYOUTS.len() - 1]);
-        assert_eq!(layout_step(first, "next"), Some(LAYOUTS[1]));
-        assert_eq!(layout_step(last, "next"), Some(first));
-        assert_eq!(layout_step(first, "previous"), Some(last));
-        assert_eq!(layout_step(LAYOUTS[1], "previous"), Some(first));
-        assert_eq!(layout_step("bogus", "next"), Some(first));
-        assert_eq!(layout_step(first, "grid"), Some("grid"));
-        assert_eq!(layout_step(first, "nope"), None);
-        assert_eq!(layout_step(first, ""), None);
+        assert_eq!(layout_step(&[], first, "next"), Some(LAYOUTS[1]));
+        assert_eq!(layout_step(&[], last, "next"), Some(first));
+        assert_eq!(layout_step(&[], first, "previous"), Some(last));
+        assert_eq!(layout_step(&[], LAYOUTS[1], "previous"), Some(first));
+        assert_eq!(layout_step(&[], "bogus", "next"), Some(first));
+        assert_eq!(layout_step(&[], "bogus", "previous"), Some(last));
+        assert_eq!(layout_step(&[], first, "grid"), Some("grid"));
+        assert_eq!(layout_step(&[], first, "nope"), None);
+        assert_eq!(layout_step(&[], first, ""), None);
+    }
+
+    #[test]
+    fn layout_cycle_parses_in_order_without_typos_or_repeats() {
+        assert!(Config::defaults().layout_cycle.is_empty());
+        let c = parse_text("layout_cycle = Mosaic, scrolling, nope, mosaic, , grid");
+        assert_eq!(c.layout_cycle, vec!["mosaic", "scrolling", "grid"]);
+        for none in ["", "nope", " , ,"] {
+            let c = parse_text(&format!("layout_cycle = {none}"));
+            assert!(c.layout_cycle.is_empty(), "{none:?}");
+        }
+        assert_eq!(
+            parse_pair(default_config_text(), "").layout_cycle,
+            Config::defaults().layout_cycle
+        );
+    }
+
+    /// `-name` holds a skipped layout's place, so Settings can show it there.
+    #[test]
+    fn layout_cycle_keeps_a_skipped_layouts_place() {
+        let c = parse_text("layout_cycle = dwindle, -Rows, grid, rows, -grid, -nope");
+        assert_eq!(c.layout_cycle, vec!["dwindle", "-rows", "grid"]);
+        assert_eq!(cycle_list(&c.layout_cycle), vec!["dwindle", "grid"]);
+        assert!(parse_text("layout_cycle = -grid, -rows")
+            .layout_cycle
+            .is_empty());
+    }
+
+    #[test]
+    fn layout_step_follows_the_cycle_list() {
+        let cycle: Vec<String> = ["mosaic", "grid", "scrolling"].map(String::from).into();
+        let step = |cur, arg| layout_step(&cycle, cur, arg);
+        assert_eq!(step("mosaic", "next"), Some("grid"));
+        assert_eq!(step("scrolling", "next"), Some("mosaic"));
+        assert_eq!(step("mosaic", "previous"), Some("scrolling"));
+        // From a layout left out of the list: its ends.
+        assert_eq!(step("floating", "next"), Some("mosaic"));
+        assert_eq!(step("floating", "previous"), Some("scrolling"));
+        // Naming a layout works whether or not it is listed.
+        assert_eq!(step("mosaic", "floating"), Some("floating"));
+        let one = vec!["rows".to_string()];
+        assert_eq!(layout_step(&one, "rows", "next"), Some("rows"));
+        assert_eq!(layout_step(&one, "rows", "previous"), Some("rows"));
+        assert_eq!(layout_step(&one, "grid", "next"), Some("rows"));
     }
 
     #[test]
@@ -5734,6 +5906,7 @@ outer_gap = 4
             "home",
             "stack",
             "legacy",
+            "windows",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());
@@ -6286,6 +6459,77 @@ floating = true"
                 ("date", "pink")
             ]
         );
+    }
+
+    #[test]
+    fn focused_border_accepts_the_windows_accent() {
+        let c = parse_text("focused_border = Accent");
+        assert!(c.focused_border_accent);
+        // The colour underneath stays, for when the accent is switched off.
+        assert_eq!(c.focused_border, Config::defaults().focused_border);
+        let c = parse_text("focused_border = accent\nfocused_border = #112233");
+        assert!(!c.focused_border_accent);
+        assert_eq!(c.focused_border, 0x0033_2211);
+        assert!(!Config::defaults().focused_border_accent);
+        let mut on = Config::defaults();
+        on.focused_border_accent = true;
+        assert!(reload_groups(&Config::defaults(), &on).style);
+    }
+
+    #[test]
+    fn a_malformed_focused_border_keeps_the_last_choice() {
+        let c = parse_text(
+            "focused_border = accent
+focused_border = #xyz",
+        );
+        assert!(c.focused_border_accent);
+        let c = parse_text(
+            "focused_border = #112233
+focused_border = #xyz",
+        );
+        assert!(!c.focused_border_accent);
+        assert_eq!(c.focused_border, 0x0033_2211);
+    }
+
+    #[test]
+    fn the_windows_accent_source_reaches_every_surface_left_alone() {
+        let sys = 0x00D4_7800;
+        let off = Config::defaults();
+        assert!(!off.accent_windows);
+        assert_eq!(off.popup_accent_pair(1, 2, Some(sys)), (1, 2));
+        assert_eq!(
+            off.with_windows_accent(off.bar_roles(false), Some(sys))
+                .accent,
+            off.bar_roles(false).accent
+        );
+        assert!(!off.border_uses_accent());
+
+        let on = parse_text("accent_source = Windows");
+        assert!(on.accent_windows);
+        assert_eq!(on.popup_accent_pair(1, 2, Some(sys)), (sys, text_on(sys)));
+        assert_eq!(on.popup_accent_pair(1, 2, None), (1, 2), "unread accent");
+        assert_eq!(
+            on.with_windows_accent(on.bar_roles(false), Some(sys))
+                .accent,
+            sys
+        );
+        assert!(on.border_uses_accent());
+
+        // A colour set by hand wins.
+        let own = parse_text(
+            "accent_source = windows\npopup_accent = #112233\naccent = #445566\nfocused_border = #778899",
+        );
+        assert_eq!(own.popup_accent_pair(1, 2, Some(sys)), (0x0033_2211, 2));
+        assert_eq!(
+            own.with_windows_accent(own.bar_roles(false), Some(sys))
+                .accent,
+            0x0066_5544
+        );
+        assert!(!own.border_uses_accent());
+
+        assert!(parse_text("accent_source = windows\naccent_source = pink").accent_windows);
+        let g = reload_groups(&off, &on);
+        assert!(g.bar && g.style);
     }
 
     #[test]

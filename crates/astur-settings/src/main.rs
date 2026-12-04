@@ -22,13 +22,14 @@ use astur_config::{
     set_conf_key, text_on, vk_to_key, workspace_label, Action, BarPreset, BarRoles, BindIssue,
     Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar, SystemAction, WindowRule,
     BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS,
-    BAR_WIDGETS, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN,
-    PALETTES, SWATCH_NAMES,
+    BAR_WIDGETS, DEFAULT_FOCUSED_BORDER, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER,
+    MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
     Stroke, Ui,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant, SystemTime};
@@ -81,14 +82,21 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
-            .with_title("Astur Settings"),
+            .with_title("Astur Settings")
+            // Empty, not absent: with none, eframe puts its own "e" on the
+            // window. The icons are ours to set (`sys::theme_window_icons`).
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     };
     let run = eframe::run_native(
         "Astur Settings",
         options,
         Box::new(|cc| {
+            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+                sys::theme_window_icons(h.hwnd.get());
+            }
             setup_look(&cc.egui_ctx);
+            sys::repaint_on_colour_change(cc.egui_ctx.clone());
             Ok(Box::new(App::load(paths)))
         }),
     );
@@ -880,11 +888,11 @@ impl App {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
-        ctx.set_theme(match self.cfg.theme.as_str() {
-            "light" => egui::ThemePreference::Light,
-            "auto" => egui::ThemePreference::System,
-            _ => egui::ThemePreference::Dark,
-        });
+        ctx.set_theme(window_theme(&self.cfg.theme, sys::apps_light()));
+        let light = ctx.theme() == egui::Theme::Light;
+        sys::set_window_light(light);
+        theme_title_bar(ctx, light);
+        sync_accent(ctx, sys::accent().filter(|_| self.cfg.accent_windows));
         self.keys(ctx);
         self.tick_trial(ctx, Instant::now());
         self.find = Find {
@@ -1272,7 +1280,7 @@ impl App {
             section(ui, f, "Quick setup");
             note(ui, "The basics, one click each. Every change applies at once, and Undo (Ctrl+Z) takes it back.");
             theme_row(ui, f, &mut c.theme, &d.theme);
-            layout_row(ui, f, &mut c.layout, &d.layout);
+            layout_row(ui, f, &mut c.layout, &d.layout, None);
             preset = bar_style_row(ui, f, bar_now, &mut c.status_bar);
             toggle(
                 ui,
@@ -1519,7 +1527,8 @@ impl App {
         );
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         section(ui, f, "Tiling");
-        layout_row(ui, f, &mut c.layout, &d.layout);
+        let cycle = (&mut c.layout_cycle, d.layout_cycle.as_slice());
+        layout_row(ui, f, &mut c.layout, &d.layout, Some(cycle));
         pct(
             ui,
             f,
@@ -1856,6 +1865,7 @@ impl App {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         section(ui, f, "Theme");
         theme_row(ui, f, &mut c.theme, &d.theme);
+        accent_row(ui, f, &mut c.accent_windows, d.accent_windows);
         section(ui, f, "Windows");
         let cur = dim_pct(c.unfocused_opacity);
         let mut dim = cur;
@@ -1883,13 +1893,22 @@ impl App {
             d.border_enabled,
         );
         when(ui, f, c.border_enabled, |ui, f| {
-            color(
+            let mut v = (c.border_uses_accent(), c.focused_border);
+            row(
                 ui,
                 f,
                 ("Active window's border", "", "focused_border"),
-                &mut c.focused_border,
-                d.focused_border,
+                &mut v,
+                &(c.accent_windows, d.focused_border),
+                |ui, (accent, colour)| {
+                    if !*accent {
+                        color_button(ui, colour);
+                    }
+                    ui.checkbox(accent, "Windows accent")
+                        .on_hover_text("Follow the accent colour set in Windows");
+                },
             );
+            set_border_choice(c, v.0, v.1);
             color(
                 ui,
                 f,
@@ -2145,7 +2164,9 @@ impl App {
     }
 
     fn bar_body(&mut self, ui: &mut Ui) {
-        let roles = self.cfg.bar_roles(!ui.visuals().dark_mode);
+        let roles = self
+            .cfg
+            .with_windows_accent(self.cfg.bar_roles(!ui.visuals().dark_mode), sys::accent());
         let apply = if self.find.on() {
             None
         } else {
@@ -3558,15 +3579,166 @@ fn theme_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
     );
 }
 
-fn layout_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
-    let meta = (
-        "Default layout",
-        "How windows share the screen. Each monitor can have its own on the Layout page.",
-        "layout",
+fn accent_row(ui: &mut Ui, f: &mut Find, v: &mut bool, d: bool) {
+    let name = |windows: bool| if windows { "windows" } else { "astur" }.to_string();
+    let mut s = name(*v);
+    seg_row(
+        ui,
+        f,
+        ("Accent colour", "For the launcher, menus, bar, this window and the active window's border. A colour you set yourself still wins.", "accent_source"),
+        &mut s,
+        &name(d),
+        &[("astur", "Astur"), ("windows", "Windows")],
     );
-    if row_core(ui, f, meta, v != d, true, |ui| layout_picker(ui, v)) {
-        *v = d.to_string();
+    *v = s == "windows";
+}
+
+/// The active border's row, as the user left it: follow the accent, or
+/// `colour`. Under `accent_source = windows` the shipped colour means "not
+/// chosen", so picking it by hand is pinned one step off.
+fn set_border_choice(c: &mut Config, accent: bool, colour: u32) {
+    if accent == c.border_uses_accent() && colour == c.focused_border {
+        return;
     }
+    let shipped = colour == DEFAULT_FOCUSED_BORDER;
+    c.focused_border_accent = accent && !(c.accent_windows && shipped);
+    c.focused_border = if !accent && c.accent_windows {
+        pin_theme_color(colour, DEFAULT_FOCUSED_BORDER)
+    } else {
+        colour
+    };
+}
+
+/// The default layout's thumbnails. With `cycle` (value, default), the same
+/// thumbnails edit the layout cycle: a corner box and drag to reorder.
+fn layout_row(
+    ui: &mut Ui,
+    f: &mut Find,
+    v: &mut String,
+    d: &str,
+    mut cycle: Option<(&mut Vec<String>, &[String])>,
+) {
+    let meta = match cycle {
+        Some(_) => (
+            "Default layout and cycle",
+            "Click a layout to make it the default. A ticked corner box keeps it in the cycle (the cycle layout keys, next / previous); drag the layouts to set the cycle's order. Each monitor can have its own below.",
+            "layout, layout_cycle",
+        ),
+        None => (
+            "Default layout",
+            "How windows share the screen. Each monitor can have its own on the Layout page.",
+            "layout",
+        ),
+    };
+    let modified = v != d || cycle.as_ref().is_some_and(|(c, d)| c.as_slice() != *d);
+    if row_core(ui, f, meta, modified, true, |ui| {
+        layout_picker(ui, v, cycle.as_mut().map(|(c, _)| &mut **c))
+    }) {
+        *v = d.to_string();
+        if let Some((c, d)) = cycle {
+            *c = d.to_vec();
+        }
+    }
+}
+
+/// Every layout in the cycle editor's order, ticked when it is in the cycle:
+/// the entries of `layout_cycle` (`-name` unticked), then those it leaves out.
+fn cycle_rows(cycle: &[String]) -> Vec<(&'static str, bool)> {
+    let mut rows: Vec<(&'static str, bool)> = Vec::new();
+    for entry in cycle {
+        let name = entry.trim_start_matches('-');
+        if let Some(&l) = LAYOUTS.iter().find(|l| **l == name) {
+            if !rows.iter().any(|r| r.0 == l) {
+                rows.push((l, !entry.starts_with('-')));
+            }
+        }
+    }
+    // Nothing ticked is the default: every layout (cycle_list).
+    if !rows.iter().any(|r| r.1) {
+        return LAYOUTS.iter().map(|&l| (l, true)).collect();
+    }
+    for &l in LAYOUTS {
+        if !rows.iter().any(|r| r.0 == l) {
+            rows.push((l, false));
+        }
+    }
+    rows
+}
+
+/// Store the rows; every layout ticked in the built-in order is stored as
+/// nothing, so a layout added by a later Astur joins the default cycle.
+fn set_cycle(v: &mut Vec<String>, rows: &[(&str, bool)]) {
+    let default = rows.iter().map(|r| r.0).eq(LAYOUTS.iter().copied()) && rows.iter().all(|r| r.1);
+    *v = if default {
+        Vec::new()
+    } else {
+        (rows
+            .iter()
+            .map(|&(l, on)| format!("{}{l}", if on { "" } else { "-" })))
+        .collect()
+    };
+}
+
+/// Tick or untick `name` where it stands. One layout always stays ticked.
+fn toggle_cycle(v: &mut Vec<String>, name: &str) {
+    let mut rows = cycle_rows(v);
+    let ticked = rows.iter().filter(|r| r.1).count();
+    if let Some(row) = rows.iter_mut().find(|r| r.0 == name) {
+        if row.1 && ticked == 1 {
+            return;
+        }
+        row.1 = !row.1;
+        set_cycle(v, &rows);
+    }
+}
+
+/// Move `name` to position `to`, the others closing up around it.
+fn move_cycle(v: &mut Vec<String>, name: &str, to: usize) {
+    let mut rows = cycle_rows(v);
+    if let Some(from) = rows.iter().position(|r| r.0 == name) {
+        let to = to.min(rows.len() - 1);
+        // Dropped in its own place: nothing to write, undo or reload.
+        if from != to {
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            set_cycle(v, &rows);
+        }
+    }
+}
+
+/// The corner box of a thumbnail: whether its layout is in the cycle.
+fn cycle_box(ui: &mut Ui, thumb: egui::Rect, id: egui::Id, name: &str, on: bool) -> bool {
+    let min = thumb.right_top() + egui::vec2(-24.0, 6.0);
+    let rect = egui::Rect::from_min_size(min, egui::vec2(18.0, 18.0));
+    let resp = ui.interact(rect, id, Sense::click());
+    resp.widget_info(|| {
+        let label = format!("{name} in the layout cycle");
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label)
+    });
+    let vis = ui.visuals();
+    let acc = accent(ui);
+    let edge = if resp.hovered() {
+        vis.strong_text_color()
+    } else if on {
+        acc
+    } else {
+        sub(ui)
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        4.0,
+        if on { acc } else { vis.extreme_bg_color },
+        Stroke::new(1.0_f32, edge),
+        egui::StrokeKind::Inside,
+    );
+    if on {
+        let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+        let ink = Stroke::new(2.0_f32, vis.extreme_bg_color);
+        p.line_segment([at(4.0, 9.5), at(7.5, 13.0)], ink);
+        p.line_segment([at(7.5, 13.0), at(14.0, 5.5)], ink);
+    }
+    resp.on_hover_text("In the layout cycle").clicked()
 }
 
 /// A drop-down of ready-made values (`opts`), then, with `browse`, "Choose
@@ -5103,61 +5275,216 @@ fn layout_tiles(name: &str) -> &'static [[f32; 4]] {
     }
 }
 
-/// Clickable drawn thumbnails, one per layout.
-fn layout_picker(ui: &mut Ui, v: &mut String) {
-    ui.horizontal_wrapped(|ui| {
-        for &l in LAYOUTS {
-            let selected = v.as_str() == l;
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(108.0, 92.0), Sense::click());
-            let name = layout_label(l);
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
-            });
-            let vis = ui.visuals();
-            let acc = accent(ui);
-            let edge = if selected {
-                Stroke::new(2.0_f32, acc)
-            } else if resp.hovered() {
-                Stroke::new(1.0_f32, vis.strong_text_color())
-            } else {
-                vis.widgets.noninteractive.bg_stroke
-            };
-            let p = ui.painter();
-            p.rect(
-                rect,
-                8.0,
-                vis.extreme_bg_color,
-                edge,
-                egui::StrokeKind::Inside,
-            );
-            let screen = egui::Rect::from_min_size(
-                rect.min + egui::vec2(12.0, 10.0),
-                egui::vec2(84.0, 52.0),
-            );
-            let tile = match (selected, vis.dark_mode) {
-                (true, _) => acc,
-                (false, true) => Color32::from_gray(92),
-                (false, false) => Color32::from_gray(196),
-            };
-            for t in layout_tiles(l) {
-                let r = egui::Rect::from_min_max(
-                    screen.lerp_inside(egui::vec2(t[0], t[1])),
-                    screen.lerp_inside(egui::vec2(t[2].min(1.0), t[3])),
-                );
-                p.rect_filled(r.shrink(1.5), 2.0, tile);
+/// A layout thumbnail.
+const THUMB: egui::Vec2 = egui::vec2(108.0, 92.0);
+
+/// The grid slot under `centre` (from the grid's corner), among `n` slots in
+/// `cols` columns `step` apart.
+fn slot_at(centre: egui::Vec2, step: egui::Vec2, cols: usize, n: usize) -> usize {
+    let col = ((centre.x / step.x).max(0.0) as usize).min(cols - 1);
+    let row = (centre.y / step.y).max(0.0) as usize;
+    (row * cols + col).min(n - 1)
+}
+
+/// One frame of an ease-out from `from` to `to`, landing exactly on `to`.
+fn glide(from: egui::Vec2, to: egui::Vec2, dt: f32) -> egui::Vec2 {
+    let next = from + (to - from) * (1.0 - (-18.0 * dt).exp());
+    if (to - next).length() < 0.5 {
+        to
+    } else {
+        next
+    }
+}
+
+/// Clickable drawn thumbnails, one per layout. With `cycle` they follow its
+/// order, carry its tick box and can be dragged into place: the others make
+/// room while one is held, and the order is stored on the drop.
+fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
+    let mut rows = cycle_rows(cycle.as_ref().map_or(&[][..], |c| c.as_slice()));
+    let editing = cycle.is_some();
+    let n = rows.len();
+    let gap = ui.spacing().item_spacing;
+    let step = THUMB + gap;
+    let cols = (((ui.available_width() + gap.x) / step.x) as usize).clamp(1, n);
+    let size = egui::vec2(cols as f32, n.div_ceil(cols) as f32) * step - gap;
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let slot = |i: usize| egui::vec2((i % cols) as f32, (i / cols) as f32) * step;
+    let ctx = ui.ctx().clone();
+    let base = ui.id().with("layout_picker");
+    // Keyed by layout, not by place, so a drag survives the others moving.
+    let id_of = |l: &str| base.with(l);
+    let pos_of = |l: &str| id_of(l).with("pos");
+    let grab_id = base.with("grab");
+
+    let held = rows.iter().map(|r| r.0).find(|l| {
+        editing && (ctx.is_being_dragged(id_of(l)) || ctx.drag_stopped_id() == Some(id_of(l)))
+    });
+    // Where the button came up, if it did this frame: a touch release is
+    // followed by PointerGone, and a mouse may have moved on since.
+    let released = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    let pointer = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    // Where a button is held down.
+    let press = ctx.input(|i| i.pointer.press_origin());
+    // The held thumbnail's corner (from the grid's) and the slot it is over.
+    let drag = held.zip(pointer).map(|(l, pointer)| {
+        let grab = ctx.data_mut(|d| d.get_temp::<egui::Vec2>(grab_id));
+        let grab = grab.unwrap_or_else(|| {
+            let from = rows.iter().position(|r| r.0 == l).unwrap_or(0);
+            let at = ctx.data_mut(|d| d.get_temp(pos_of(l)));
+            let at = area.min + at.unwrap_or_else(|| slot(from));
+            let grab = press.unwrap_or(pointer) - at;
+            ctx.data_mut(|d| d.insert_temp(grab_id, grab));
+            grab
+        });
+        let at = pointer - grab - area.min;
+        (l, at, slot_at(at + THUMB / 2.0, step, cols, n))
+    });
+    if let Some((l, _, to)) = drag {
+        // Preview the order the drop would store.
+        if let Some(from) = rows.iter().position(|r| r.0 == l) {
+            let row = rows.remove(from);
+            rows.insert(to, row);
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ui.painter().rect(
+            egui::Rect::from_min_size(area.min + slot(to), THUMB),
+            8.0,
+            accent(ui).gamma_multiply(0.12),
+            Stroke::new(1.0_f32, accent(ui).gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::Vec2>(grab_id));
+    }
+
+    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+    let mut order: Vec<(usize, &'static str, bool)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(l, on))| (i, l, on))
+        .collect();
+    // The held one last, so it is drawn over the others.
+    order.sort_by_key(|&(_, l, _)| held == Some(l));
+    let (mut toggled, mut dropped) = (None, None);
+    for (i, l, ticked) in order {
+        let lifted = drag.filter(|d| d.0 == l);
+        let at = match lifted {
+            Some((_, at, _)) => at,
+            None => {
+                let to = slot(i);
+                let from = ctx.data_mut(|d| d.get_temp(pos_of(l))).unwrap_or(to);
+                // Pressed while gliding: it waits under the pointer, so a drag
+                // starts from where it was caught.
+                let caught = editing
+                    && drag.is_none()
+                    && press.is_some_and(|p| {
+                        egui::Rect::from_min_size(area.min + from, THUMB).contains(p)
+                    });
+                let at = if caught { from } else { glide(from, to, dt) };
+                if at != to {
+                    ctx.request_repaint();
+                }
+                at
             }
-            p.text(
-                egui::pos2(rect.center().x, rect.bottom() - 15.0),
-                egui::Align2::CENTER_CENTER,
-                name,
-                FontId::proportional(12.0),
-                vis.text_color(),
-            );
-            if resp.on_hover_text(layout_help(l)).clicked() {
-                *v = l.to_string();
+        };
+        ctx.data_mut(|d| d.insert_temp(pos_of(l), at));
+        let rect = egui::Rect::from_min_size(area.min + at, THUMB);
+        let sense = if editing {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let resp = ui.interact(rect, id_of(l), sense);
+        if let Some((_, _, to)) = lifted {
+            // Escape stops a drag too, with the button still down or coming
+            // up in the same frame: no drop.
+            if resp.drag_stopped() && released.is_some() && !escaped {
+                dropped = Some((l, to));
+                // One more frame to start gliding into the slot.
+                ctx.request_repaint();
             }
         }
-    });
+        let selected = v.as_str() == l;
+        let name = layout_label(l);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
+        });
+        let vis = ui.visuals();
+        let acc = accent(ui);
+        let edge = if selected || lifted.is_some() {
+            Stroke::new(2.0_f32, acc)
+        } else if resp.hovered() {
+            Stroke::new(1.0_f32, vis.strong_text_color())
+        } else {
+            vis.widgets.noninteractive.bg_stroke
+        };
+        let p = ui.painter();
+        if lifted.is_some() {
+            let shadow = egui::Shadow {
+                offset: [0, 5],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(90),
+            };
+            p.add(shadow.as_shape(rect, 8.0));
+        }
+        p.rect(
+            rect,
+            8.0,
+            vis.extreme_bg_color,
+            edge,
+            egui::StrokeKind::Inside,
+        );
+        let screen =
+            egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 10.0), egui::vec2(84.0, 52.0));
+        let tile = match (selected, vis.dark_mode) {
+            (true, _) => acc,
+            (false, true) => Color32::from_gray(92),
+            (false, false) => Color32::from_gray(196),
+        };
+        // Left out of the cycle: greyed.
+        let fade = if ticked { 1.0 } else { 0.4 };
+        let tile = tile.gamma_multiply(fade);
+        for t in layout_tiles(l) {
+            let r = egui::Rect::from_min_max(
+                screen.lerp_inside(egui::vec2(t[0], t[1])),
+                screen.lerp_inside(egui::vec2(t[2].min(1.0), t[3])),
+            );
+            p.rect_filled(r.shrink(1.5), 2.0, tile);
+        }
+        p.text(
+            egui::pos2(rect.center().x, rect.bottom() - 15.0),
+            egui::Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.0),
+            vis.text_color().gamma_multiply(fade),
+        );
+        let box_id = id_of(l).with("cycle");
+        if resp.on_hover_text(layout_help(l)).clicked() {
+            *v = l.to_string();
+        }
+        if editing && cycle_box(ui, rect, box_id, name, ticked) {
+            toggled = Some(l);
+        }
+    }
+    if let Some(c) = cycle {
+        if let Some(l) = toggled {
+            toggle_cycle(c, l);
+        }
+        if let Some((l, to)) = dropped {
+            move_cycle(c, l, to);
+        }
+    }
 }
 
 fn nav_item(ui: &mut Ui, selected: bool, icon: char, title: &str) -> egui::Response {
@@ -5342,8 +5669,49 @@ fn setup_look(ctx: &egui::Context) {
         s.visuals.menu_corner_radius = CornerRadius::same(8);
         s.visuals.slider_trailing_fill = true;
     });
-    ctx.style_mut_of(egui::Theme::Dark, |s| palette(&mut s.visuals, true));
-    ctx.style_mut_of(egui::Theme::Light, |s| palette(&mut s.visuals, false));
+    paint_looks(ctx, None);
+}
+
+/// This window's theme for `theme`, with Windows' apps mode at `apps_light`.
+/// Never `ThemePreference::System`: seen on Windows 11 26300, what winit
+/// reports lagged one switch behind (dark window under light Windows).
+fn window_theme(theme: &str, apps_light: bool) -> egui::ThemePreference {
+    match theme {
+        "light" => egui::ThemePreference::Light,
+        "auto" if apps_light => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::Dark,
+    }
+}
+
+/// Have the native title bar match the window's theme, which is what the small
+/// icon on it is chosen by; left alone it follows Windows. Sent on a change.
+fn theme_title_bar(ctx: &egui::Context, light: bool) {
+    let id = egui::Id::new("title_bar_light");
+    if ctx.data(|d| d.get_temp::<bool>(id)) != Some(light) {
+        ctx.data_mut(|d| d.insert_temp(id, light));
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light {
+            egui::SystemTheme::Light
+        } else {
+            egui::SystemTheme::Dark
+        }));
+    }
+}
+
+/// Both themes' colours, with `accent` (COLORREF) in place of Astur's own.
+fn paint_looks(ctx: &egui::Context, accent: Option<u32>) {
+    ctx.style_mut_of(egui::Theme::Dark, |s| palette(&mut s.visuals, true, accent));
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        palette(&mut s.visuals, false, accent)
+    });
+}
+
+/// Repaint the looks when the accent to use changes.
+fn sync_accent(ctx: &egui::Context, accent: Option<u32>) {
+    let id = egui::Id::new("accent");
+    if ctx.data(|d| d.get_temp::<Option<u32>>(id)).flatten() != accent {
+        paint_looks(ctx, accent);
+        ctx.data_mut(|d| d.insert_temp(id, accent));
+    }
 }
 
 fn add_font(fonts: &mut egui::FontDefinitions, name: &str, data: Vec<u8>, family: FontFamily) {
@@ -5358,12 +5726,12 @@ fn add_font(fonts: &mut egui::FontDefinitions, name: &str, data: Vec<u8>, family
         .insert(0, name.to_owned());
 }
 
-/// Windows 11 settings colours over egui's defaults, with Astur's own theme
-/// accent so Settings matches the bar and popups. Text contrast is lifted:
+/// Windows 11 settings colours over egui's defaults, with `accent`, else
+/// Astur's own, so Settings matches the bar and popups. Text contrast is lifted:
 /// egui's dark default labels are ~gray(140) on near-black.
-fn palette(v: &mut egui::Visuals, dark: bool) {
+fn palette(v: &mut egui::Visuals, dark: bool, accent: Option<u32>) {
     let g = Color32::from_gray;
-    let accent = colorref(if dark { BAR_DARK[2] } else { BAR_LIGHT[2] });
+    let accent = colorref(accent.unwrap_or(if dark { BAR_DARK[2] } else { BAR_LIGHT[2] }));
     let [bg, card, edge, field, fg, button, hover] = if dark {
         [g(32), g(43), g(56), g(29), g(242), g(55), g(66)]
     } else {
@@ -5896,7 +6264,7 @@ fn hotkey_check(h: &HotkeyDef) -> Result<HotkeyDef, String> {
         Arg::Workspace if !h.argument.parse::<usize>().is_ok_and(|n| n >= 1) => {
             Err("Pick a workspace number".into())
         }
-        Arg::Layout if layout_step("", &h.argument).is_none() => Err("Pick a layout".into()),
+        Arg::Layout if layout_step(&[], "", &h.argument).is_none() => Err("Pick a layout".into()),
         Arg::Command if h.argument.is_empty() => Err("Type the command to run".into()),
         _ => round_trip(h, format_hotkeys, parse_hotkeys),
     }
@@ -6277,6 +6645,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("layout", c.layout.clone()),
         ("monitor_layouts", c.monitor_layouts.join(", ")),
         ("workspace_layouts", c.workspace_layouts.join(", ")),
+        ("layout_cycle", c.layout_cycle.join(", ")),
         ("monitor_outer_gaps", c.monitor_outer_gaps.join(", ")),
         ("master_ratio", format!("{:.2}", c.master_ratio)),
         (
@@ -6299,6 +6668,10 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("workspace_anim", c.workspace_anim.clone()),
         ("window_anim", c.window_anim.clone()),
         ("theme", c.theme.clone()),
+        (
+            "accent_source",
+            if c.accent_windows { "windows" } else { "astur" }.into(),
+        ),
         ("acrylic", b(c.acrylic)),
         ("popup_font_name", c.popup_font_name.clone()),
         ("popup_font_size", c.popup_font_size.to_string()),
@@ -6314,7 +6687,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("popup_border", opt_hex(c.popup_border)),
         ("unfocused_opacity", format!("{:.2}", c.unfocused_opacity)),
         ("border_enabled", b(c.border_enabled)),
-        ("focused_border", color_to_hex(c.focused_border)),
+        ("focused_border", border_text(c)),
         ("unfocused_border", color_to_hex(c.unfocused_border)),
         ("ignore_classes", c.ignore_classes.join(", ")),
         ("float_classes", c.float_classes.join(", ")),
@@ -6620,6 +6993,15 @@ fn layout_help(name: &str) -> &str {
         }
         "floating" => "Floating: Astur leaves this workspace's windows where you put them.",
         _ => name,
+    }
+}
+
+/// `focused_border` as conf text: its colour, or `accent`.
+fn border_text(c: &Config) -> String {
+    if c.focused_border_accent {
+        "accent".into()
+    } else {
+        color_to_hex(c.focused_border)
     }
 }
 
@@ -8961,7 +9343,7 @@ fn bar_preview(ui: &mut Ui, c: &Config, h: f32) {
     let draw = drawable(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
-    let r = c.bar_roles(light);
+    let r = c.with_windows_accent(c.bar_roles(light), sys::accent());
     let k = |v: i32| v as f32 * PREVIEW;
     let desk = if light {
         Color32::from_rgb(188, 200, 216)
@@ -10058,9 +10440,15 @@ fn scratch_class(command: &str) -> &'static str {
 mod sys {
     use super::{OpenWindow, Pick};
     use std::path::Path;
-    use windows::core::{HSTRING, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, HWND, LPARAM, SIZE};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM, SIZE, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetColorizationColor, DwmGetWindowAttribute, DWMWA_CLOAKED,
+    };
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DeleteDC, DeleteObject,
         EnumFontFamiliesExW, GdiFlush, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
@@ -10071,14 +10459,17 @@ mod sys {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
+        RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
@@ -10086,8 +10477,168 @@ mod sys {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsWindowVisible, LoadImageW, PostMessageW, GWL_EXSTYLE, GW_OWNER,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+        WS_EX_TOOLWINDOW,
     };
+
+    /// The icons in astur-settings.rc: the black bird (also the exe's icon)
+    /// and the white one.
+    const ICON_BLACK: u16 = 1;
+    const ICON_WHITE: u16 = 2;
+
+    static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static WINDOW_LIGHT: AtomicBool = AtomicBool::new(false);
+
+    /// (small, big) icon: the small one sits on this window's title bar, so it
+    /// follows the window's theme; the big one is the taskbar button and
+    /// Alt+Tab, so it follows the taskbar's. A light surface takes the black
+    /// bird.
+    pub fn icon_ids(window_light: bool, taskbar_light: bool) -> (u16, u16) {
+        let id = |light| if light { ICON_BLACK } else { ICON_WHITE };
+        (id(window_light), id(taskbar_light))
+    }
+
+    /// Give this window the Astur icons and keep them in step with Windows'
+    /// theme. The watcher is a thread of its own because a minimised window
+    /// draws no frames, and its taskbar button is what still shows.
+    pub fn theme_window_icons(hwnd: isize) {
+        WINDOW.store(hwnd, Ordering::Relaxed);
+        apply_window_icons();
+        std::thread::spawn(|| watch_user_key(PERSONALIZE, apply_window_icons));
+    }
+
+    /// Runs `changed` after every write to a value of `path` (under HKCU),
+    /// for good. Blocks: give it its own thread.
+    fn watch_user_key(path: PCWSTR, changed: impl Fn()) {
+        // SAFETY: a key of our own, waited on synchronously and then closed.
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_NOTIFY, &mut key).is_err() {
+                return;
+            }
+            while RegNotifyChangeKeyValue(
+                key,
+                BOOL(0),
+                REG_NOTIFY_CHANGE_LAST_SET,
+                HANDLE::default(),
+                BOOL(0),
+            )
+            .is_ok()
+            {
+                changed();
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    /// The Windows accent colour (COLORREF), as the WM reads it.
+    pub fn accent() -> Option<u32> {
+        let mut argb = 0u32;
+        let mut opaque = BOOL(0);
+        // SAFETY: both out-params point at live locals.
+        unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) }.ok()?;
+        Some(((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF))
+    }
+
+    /// An idle window draws no frames: ask for one when Windows changes its
+    /// accent or its light / dark mode.
+    pub fn repaint_on_colour_change(ctx: eframe::egui::Context) {
+        let mode = ctx.clone();
+        std::thread::spawn(move || watch_user_key(PERSONALIZE, || mode.request_repaint()));
+        std::thread::spawn(move || {
+            watch_user_key(w!("Software\\Microsoft\\Windows\\DWM"), || {
+                ctx.request_repaint()
+            })
+        });
+    }
+
+    /// The window's own theme, told every frame; acts only on a change.
+    pub fn set_window_light(light: bool) {
+        if WINDOW_LIGHT.swap(light, Ordering::Relaxed) != light {
+            apply_window_icons();
+        }
+    }
+
+    const PERSONALIZE: PCWSTR =
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+    fn taskbar_light() -> bool {
+        light(w!("SystemUsesLightTheme"))
+    }
+
+    /// Windows' mode for app windows.
+    pub fn apps_light() -> bool {
+        light(w!("AppsUseLightTheme"))
+    }
+
+    fn light(value: PCWSTR) -> bool {
+        let mut data = 0u32;
+        let mut cb = 4u32;
+        // SAFETY: reads one DWORD into a DWORD. Missing = dark.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PERSONALIZE,
+                value,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut data as *mut u32).cast()),
+                Some(&mut cb),
+            )
+        };
+        read.is_ok() && data == 1
+    }
+
+    fn apply_window_icons() {
+        let hwnd = WINDOW.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        // The UI thread and the registry watcher both come here: one at a time
+        // from reading the theme to posting, or the older icons can land last.
+        static APPLYING: Mutex<()> = Mutex::new(());
+        let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
+        // Loaded once, for the window's first DPI, and kept for the process:
+        // [small black, small white, big black, big white].
+        static ICONS: OnceLock<[isize; 4]> = OnceLock::new();
+        // SAFETY: loads this exe's own icon resources and posts the handles,
+        // which live as long as the process.
+        unsafe {
+            let icons = ICONS.get_or_init(|| {
+                let module = GetModuleHandleW(None).unwrap_or_default();
+                let dpi = GetDpiForWindow(hwnd);
+                let load = |id: u16, metric| {
+                    let size = GetSystemMetricsForDpi(metric, dpi);
+                    LoadImageW(
+                        module,
+                        PCWSTR(id as usize as *const u16),
+                        IMAGE_ICON,
+                        size,
+                        size,
+                        LR_DEFAULTCOLOR,
+                    )
+                    .map_or(0, |h| h.0 as isize)
+                };
+                [
+                    load(ICON_BLACK, SM_CXSMICON),
+                    load(ICON_WHITE, SM_CXSMICON),
+                    load(ICON_BLACK, SM_CXICON),
+                    load(ICON_WHITE, SM_CXICON),
+                ]
+            });
+            let (small, big) = icon_ids(WINDOW_LIGHT.load(Ordering::Relaxed), taskbar_light());
+            for (kind, icon) in [
+                (ICON_SMALL, icons[usize::from(small - 1)]),
+                (ICON_BIG, icons[usize::from(big + 1)]),
+            ] {
+                if icon != 0 {
+                    let _ = PostMessageW(hwnd, WM_SETICON, WPARAM(kind as usize), LPARAM(icon));
+                }
+            }
+        }
+    }
 
     /// Astur's marker window, while the window manager runs.
     fn astur_marker() -> Option<HWND> {
@@ -10118,8 +10669,7 @@ mod sys {
     /// Ask the running Astur to restart, as its power menu's Restart Astur
     /// does (the WM's RESTART_MSG). True = asked.
     pub fn restart_astur() -> bool {
-        use windows::Win32::Foundation::WPARAM;
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
         let Some(h) = astur_marker() else {
             return false;
         };
@@ -10470,7 +11020,81 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astur_config::cycle_list;
     use astur_config::parse_text;
+
+    #[test]
+    fn the_accent_border_is_written_as_the_word() {
+        let mut c = parse_text("focused_border = #112233");
+        assert_eq!(border_text(&c), "#112233");
+        c.focused_border_accent = true;
+        assert_eq!(border_text(&c), "accent");
+        assert!(parse_text(&format!("focused_border = {}", border_text(&c))).focused_border_accent);
+    }
+
+    #[test]
+    fn the_border_row_sticks_with_either_accent_source() {
+        for source in ["astur", "windows"] {
+            let mut c = parse_text(&format!("accent_source = {source}"));
+            let own = c.focused_border;
+            // Switching it off keeps a colour, even the shipped one.
+            set_border_choice(&mut c, true, own);
+            assert!(c.border_uses_accent(), "{source}");
+            set_border_choice(&mut c, false, own);
+            assert!(!c.border_uses_accent(), "{source}");
+            let text = format!(
+                "accent_source = {source}\nfocused_border = {}",
+                border_text(&c)
+            );
+            assert!(
+                !parse_text(&text).border_uses_accent(),
+                "{source}: after a reload"
+            );
+        }
+        // Reset under the Windows source follows it again.
+        let mut c = parse_text("accent_source = windows\nfocused_border = #112233");
+        let shipped = Config::defaults().focused_border;
+        set_border_choice(&mut c, true, shipped);
+        assert!(c.border_uses_accent() && !c.focused_border_accent);
+    }
+
+    #[test]
+    fn the_window_theme_is_read_from_windows_not_guessed() {
+        use egui::ThemePreference as P;
+        for apps_light in [false, true] {
+            assert_eq!(window_theme("light", apps_light), P::Light);
+            assert_eq!(window_theme("dark", apps_light), P::Dark);
+        }
+        assert_eq!(window_theme("auto", true), P::Light);
+        assert_eq!(window_theme("auto", false), P::Dark);
+    }
+
+    #[test]
+    fn window_icons_contrast_with_their_surface() {
+        // (title bar, taskbar and Alt+Tab): each follows its own surface.
+        assert_eq!(sys::icon_ids(false, false), (WHITE, WHITE));
+        assert_eq!(sys::icon_ids(true, true), (BLACK, BLACK));
+        assert_eq!(sys::icon_ids(true, false), (BLACK, WHITE));
+        assert_eq!(sys::icon_ids(false, true), (WHITE, BLACK));
+    }
+
+    const BLACK: u16 = 1;
+    const WHITE: u16 = 2;
+
+    /// (width, height) of each image in an .ico.
+    fn ico_sizes(ico: &[u8]) -> Vec<(u8, u8)> {
+        (0..ico[4] as usize)
+            .map(|i| (ico[6 + 16 * i], ico[7 + 16 * i]))
+            .collect()
+    }
+
+    #[test]
+    fn the_white_icon_has_every_size_of_the_black_one() {
+        let black = include_bytes!("../../astur/assets/astur.ico");
+        let white = include_bytes!("../../astur/assets/astur-white.ico");
+        assert_eq!(ico_sizes(black), ico_sizes(white));
+        assert_ne!(&black[..], &white[..]);
+    }
 
     /// Two config files in a fresh temp folder; never the user's real ones.
     fn temp_paths(name: &str, wm: &str, nav: &str) -> [PathBuf; 2] {
@@ -10610,6 +11234,233 @@ mod tests {
             }
         }
         out.shapes.iter().any(|c| walk(&c.shape))
+    }
+
+    #[test]
+    fn thumbnails_find_their_slot_and_glide_there() {
+        let step = egui::vec2(100.0, 80.0);
+        let at = |x, y| slot_at(egui::vec2(x, y), step, 3, 8);
+        assert_eq!(at(10.0, 10.0), 0);
+        assert_eq!(at(250.0, 90.0), 5);
+        assert_eq!(at(-500.0, -500.0), 0);
+        assert_eq!(at(900.0, 900.0), 7, "past the end: the last slot");
+        let (from, to) = (egui::Vec2::ZERO, egui::vec2(100.0, 0.0));
+        let mut p = glide(from, to, 1.0 / 60.0);
+        assert!(p.x > 0.0 && p.x < 100.0);
+        for _ in 0..60 {
+            p = glide(p, to, 1.0 / 60.0);
+        }
+        assert_eq!(p, to, "settles exactly, so repainting stops");
+    }
+
+    /// A real egui drag over the thumbnails: nothing changes until the drop.
+    #[test]
+    fn dragging_a_thumbnail_reorders_the_cycle_on_drop() {
+        let ctx = egui::Context::default();
+        let (mut layout, mut cycle) = (String::from("dwindle"), Vec::new());
+        let mut origin = egui::Pos2::ZERO;
+        let mut frame = |events: Vec<egui::Event>, cycle: &mut Vec<String>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    origin = ui.cursor().min;
+                    layout_picker(ui, &mut layout, Some(cycle));
+                });
+            });
+            origin + THUMB / 2.0
+        };
+        let first = frame(Vec::new(), &mut cycle);
+        let third = first + egui::vec2(2.0 * (THUMB.x + ctx.style().spacing.item_spacing.x), 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(first)], &mut cycle);
+        frame(vec![button(first, true)], &mut cycle);
+        frame(vec![egui::Event::PointerMoved(third)], &mut cycle);
+        frame(vec![egui::Event::PointerMoved(third)], &mut cycle);
+        assert!(cycle.is_empty(), "only a preview while held: {cycle:?}");
+        frame(vec![button(third, false)], &mut cycle);
+        frame(Vec::new(), &mut cycle);
+        assert_eq!(cycle[..3], ["master", "columns", "dwindle"]);
+        assert_eq!(layout, "dwindle", "a drag is not a click");
+    }
+
+    /// The layout picker in a real egui context, driven frame by frame.
+    struct Picker {
+        ctx: egui::Context,
+        layout: String,
+        cycle: Vec<String>,
+        origin: egui::Pos2,
+    }
+
+    impl Picker {
+        fn new() -> Self {
+            let mut picker = Picker {
+                ctx: egui::Context::default(),
+                layout: "dwindle".into(),
+                cycle: Vec::new(),
+                origin: egui::Pos2::ZERO,
+            };
+            picker.frame(Vec::new());
+            picker
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let (layout, cycle, origin) = (&mut self.layout, &mut self.cycle, &mut self.origin);
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    *origin = ui.cursor().min;
+                    layout_picker(ui, layout, Some(cycle));
+                });
+            });
+        }
+
+        /// The middle of grid slot `i` of the first line.
+        fn slot(&self, i: usize) -> egui::Pos2 {
+            let step = THUMB.x + self.ctx.style().spacing.item_spacing.x;
+            self.origin + THUMB / 2.0 + egui::vec2(i as f32 * step, 0.0)
+        }
+
+        /// Press on slot `from` and hold over slot `to`.
+        fn drag(&mut self, from: usize, to: usize) {
+            let (from, to) = (self.slot(from), self.slot(to));
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// A touch release arrives with PointerGone behind it, and a mouse may move
+    /// on within the same frame: the drop is where the release was.
+    #[test]
+    fn a_drop_lands_where_the_release_was() {
+        for after in [
+            egui::Event::PointerGone,
+            egui::Event::PointerMoved(egui::pos2(880.0, 20.0)),
+        ] {
+            let mut p = Picker::new();
+            p.drag(0, 2);
+            p.frame(vec![button(p.slot(2), false), after.clone()]);
+            p.frame(Vec::new());
+            assert!(p.cycle.len() > 2, "{after:?}: dropped");
+            assert_eq!(p.cycle[2], "dwindle", "{after:?}");
+        }
+    }
+
+    fn escape() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_drag() {
+        let mut p = Picker::new();
+        p.drag(0, 2);
+        p.frame(vec![escape()]);
+        p.frame(vec![button(p.slot(2), false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "{:?}", p.cycle);
+    }
+
+    /// Escape and the release can arrive together; egui still says the drag
+    /// stopped.
+    #[test]
+    fn escape_in_the_release_frame_cancels_too() {
+        let mut p = Picker::new();
+        p.drag(0, 2);
+        p.frame(vec![escape(), button(p.slot(2), false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "{:?}", p.cycle);
+    }
+
+    /// Pressed while still gliding, a thumbnail waits under the pointer: the
+    /// drag starts from where it was when pressed.
+    #[test]
+    fn a_gliding_thumbnail_is_caught_where_it_is() {
+        let mut p = Picker::new();
+        move_cycle(&mut p.cycle, "dwindle", 1);
+        p.frame(Vec::new());
+        // Dwindle has left slot 0 by about a quarter of the way to slot 1.
+        let press = p.slot(0) + egui::vec2(30.0, 0.0);
+        p.frame(vec![egui::Event::PointerMoved(press)]);
+        p.frame(vec![button(press, true)]);
+        for _ in 0..12 {
+            p.frame(Vec::new());
+        }
+        let moved = press + egui::vec2(8.0, 0.0);
+        p.frame(vec![egui::Event::PointerMoved(moved)]);
+        p.frame(vec![egui::Event::PointerMoved(moved)]);
+        p.frame(vec![button(moved, false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "back in slot 0: {:?}", p.cycle);
+    }
+
+    #[test]
+    fn a_drop_in_its_own_place_changes_nothing() {
+        let mut v = vec![String::from("mosaic"), String::from("grid")];
+        move_cycle(&mut v, "mosaic", 0);
+        assert_eq!(v, ["mosaic", "grid"]);
+    }
+
+    #[test]
+    fn layout_cycle_editing_keeps_order_and_one_layout() {
+        let mut v = Vec::new();
+        assert!(cycle_rows(&v).iter().all(|r| r.1));
+        toggle_cycle(&mut v, "master");
+        assert_eq!(cycle_rows(&v)[1], ("master", false), "stays in place");
+        assert_eq!(v[1], "-master");
+        toggle_cycle(&mut v, "master");
+        assert!(v.is_empty(), "the default is stored as nothing: {v:?}");
+        move_cycle(&mut v, "mosaic", 0);
+        assert_eq!(v[..2], ["mosaic", "dwindle"]);
+        move_cycle(&mut v, "mosaic", 8);
+        assert!(v.is_empty(), "{v:?}");
+        move_cycle(&mut v, "dwindle", 2);
+        assert_eq!(v[..3], ["master", "columns", "dwindle"]);
+        // A hand-written list: what it leaves out follows, unticked.
+        let mut two = vec!["mosaic".to_string(), "grid".to_string()];
+        let rows = cycle_rows(&two);
+        assert_eq!(rows.len(), LAYOUTS.len());
+        assert_eq!(
+            rows[..3],
+            [("mosaic", true), ("grid", true), ("dwindle", false)]
+        );
+        toggle_cycle(&mut two, "grid");
+        toggle_cycle(&mut two, "mosaic");
+        assert_eq!(cycle_list(&two), ["mosaic"], "the last one stays");
     }
 
     #[test]
@@ -10887,6 +11738,34 @@ mod tests {
         assert!(write_atomic(&dir, "x").is_err());
         assert!(!dir.with_file_name("sub.tmp").exists());
         assert!(dir.is_dir());
+    }
+
+    /// The native title bar, where the small icon sits, must be told the
+    /// theme too: left alone it follows Windows.
+    #[test]
+    fn the_title_bar_takes_the_window_theme() {
+        let paths = temp_paths(
+            "caption",
+            "theme = light
+",
+            "",
+        );
+        let mut app = App::load(paths);
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        let told = |app: &mut App| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+            let root = &out.viewport_output[&egui::ViewportId::ROOT];
+            let themes = root.commands.iter().filter_map(|c| match c {
+                egui::ViewportCommand::SetTheme(t) => Some(*t),
+                _ => None,
+            });
+            themes.collect::<Vec<_>>()
+        };
+        assert_eq!(told(&mut app), [egui::SystemTheme::Light]);
+        assert_eq!(told(&mut app), [], "once");
+        app.cfg.theme = "dark".into();
+        assert_eq!(told(&mut app), [egui::SystemTheme::Dark]);
     }
 
     #[test]

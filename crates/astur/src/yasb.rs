@@ -22,8 +22,21 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
-    Workspace { monitor: isize, index: usize },
-    Cycle { delta: i32, on_monitor: bool },
+    Workspace {
+        monitor: isize,
+        index: usize,
+    },
+    Cycle {
+        delta: i32,
+        on_monitor: bool,
+    },
+    /// Set the layout of `target` (monitor handle, workspace index), or of the
+    /// focused monitor's active workspace: a name, `next` or `previous`
+    /// (config::layout_step). Moves no focus and shows no workspace.
+    Layout {
+        target: Option<(isize, usize)>,
+        layout: String,
+    },
 }
 
 #[derive(Default)]
@@ -33,10 +46,15 @@ struct Snapshot {
     focused: usize,
     per_monitor: bool,
     labels: Vec<String>,
+    icons: Vec<String>,
+    layout_cycle: Vec<String>,
+    tiling: bool,
 }
 
 struct MonitorState {
     handle: isize,
+    /// x, y, width, height of the whole monitor, physical pixels.
+    rect: [i32; 4],
     active: usize,
     workspaces: Vec<WorkspaceState>,
 }
@@ -45,6 +63,11 @@ struct WorkspaceState {
     windows: Vec<isize>,
     floating: Vec<isize>,
     focused: isize,
+    layout: String,
+}
+
+fn rect_of(r: &super::RECT) -> [i32; 4] {
+    [r.left, r.top, r.right - r.left, r.bottom - r.top]
 }
 
 impl Snapshot {
@@ -53,17 +76,31 @@ impl Snapshot {
             && self.focused == mgr.focused_mon
             && self.per_monitor == mgr.cfg.per_monitor
             && self.labels == mgr.cfg.workspace_names
+            && self.icons == mgr.cfg.workspace_icons
+            && self.layout_cycle == mgr.cfg.layout_cycle
+            && self.tiling == mgr.tiling
             && self.monitors.len() == mgr.monitors.len()
-            && self.monitors.iter().zip(&mgr.monitors).all(|(a, b)| {
-                a.handle == b.hmon
-                    && a.active == b.active
-                    && a.workspaces.len() == b.workspaces.len()
-                    && a.workspaces.iter().zip(&b.workspaces).all(|(a, b)| {
-                        a.windows.iter().copied().eq(super::shown_windows(b))
-                            && a.floating == b.floating
-                            && a.focused == b.focused
-                    })
-            })
+            && self
+                .monitors
+                .iter()
+                .zip(&mgr.monitors)
+                .enumerate()
+                .all(|(mi, (a, b))| {
+                    a.handle == b.hmon
+                        && a.rect == rect_of(&b.full)
+                        && a.active == b.active
+                        && a.workspaces.len() == b.workspaces.len()
+                        && a.workspaces
+                            .iter()
+                            .zip(&b.workspaces)
+                            .enumerate()
+                            .all(|(wi, (a, b))| {
+                                a.windows.iter().copied().eq(super::shown_windows(b))
+                                    && a.floating == b.floating
+                                    && a.focused == b.focused
+                                    && a.layout == mgr.layout(mi, wi)
+                            })
+                })
     }
 
     fn from_manager(mgr: &Manager) -> Self {
@@ -72,20 +109,27 @@ impl Snapshot {
             focused: mgr.focused_mon,
             per_monitor: mgr.cfg.per_monitor,
             labels: mgr.cfg.workspace_names.clone(),
+            icons: mgr.cfg.workspace_icons.clone(),
+            layout_cycle: mgr.cfg.layout_cycle.clone(),
+            tiling: mgr.tiling,
             monitors: mgr
                 .monitors
                 .iter()
-                .map(|m| MonitorState {
+                .enumerate()
+                .map(|(mi, m)| MonitorState {
                     handle: m.hmon,
+                    rect: rect_of(&m.full),
                     active: m.active,
                     workspaces: m
                         .workspaces
                         .iter()
-                        .map(|w| WorkspaceState {
+                        .enumerate()
+                        .map(|(wi, w)| WorkspaceState {
                             // The toggled-away scratchpad is not shown (#22).
                             windows: super::shown_windows(w).collect(),
                             floating: w.floating.clone(),
                             focused: w.focused,
+                            layout: mgr.layout(mi, wi).to_string(),
                         })
                         .collect(),
                 })
@@ -123,6 +167,57 @@ impl Snapshot {
         })
     }
 
+    /// Workspace `number`'s `workspace_icons` entry, "" when it has none.
+    fn icon(&self, number: usize) -> &str {
+        self.icons.get(number - 1).map_or("", String::as_str)
+    }
+
+    /// The layouts next / previous step through, in order.
+    fn cycle(&self) -> Vec<&'static str> {
+        super::config::cycle_list(&self.layout_cycle)
+    }
+
+    /// The pipe's `layouts` reply: one line, `ok {json}`.
+    fn layouts_line(&self) -> String {
+        if self.monitors.is_empty() {
+            return "error layouts not ready\n".to_string();
+        }
+        let monitors: Vec<_> = self
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(mi, m)| {
+                let workspaces: Vec<_> = m
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .map(|(wi, w)| {
+                        let number = self.number(mi, wi);
+                        json!({
+                            "workspace": number, "layout": w.layout, "icon": self.icon(number),
+                            "windows": w.windows.len(), "empty": w.windows.is_empty(),
+                        })
+                    })
+                    .collect();
+                let active = m.workspaces.get(m.active);
+                let [x, y, width, height] = m.rect;
+                json!({
+                    "monitor": mi + 1, "handle": m.handle,
+                    "x": x, "y": y, "width": width, "height": height,
+                    "focused": mi == self.focused,
+                    "active_workspace": self.number(mi, m.active),
+                    "layout": active.map_or("", |w| w.layout.as_str()),
+                    "empty": active.is_none_or(|w| w.windows.is_empty()),
+                    "workspaces": workspaces,
+                })
+            })
+            .collect();
+        format!(
+            "ok {}\n",
+            json!({"tiling": self.tiling, "layout_cycle": self.cycle(), "monitors": monitors})
+        )
+    }
+
     fn monitors_json(&self) -> Value {
         let monitors: Vec<_> = self
             .monitors
@@ -153,14 +248,21 @@ impl Snapshot {
                             "isDisplayed": wi == m.active,
                             "hasFocus": mi == self.focused && wi == m.active,
                             "children": windows,
+                            // Astur's own fields; YASB's GlazeWM client ignores them.
+                            "layout": w.layout, "icon": self.icon(number),
+                            "windows": w.windows.len(), "empty": w.windows.is_empty(),
                         })
                     })
                     .collect();
+                let [x, y, width, height] = m.rect;
                 json!({"type": "monitor", "handle": m.handle,
-                "hardwareId": format!("astur-{}", m.handle), "children": workspaces})
+                "hardwareId": format!("astur-{}", m.handle),
+                "x": x, "y": y, "width": width, "height": height,
+                "tiling": self.tiling, "children": workspaces})
             })
             .collect();
-        json!({"monitors": monitors})
+        // Astur's own field, like the ones on monitors and workspaces.
+        json!({"monitors": monitors, "layout_cycle": self.cycle()})
     }
 }
 
@@ -177,9 +279,11 @@ static STATE: LazyLock<(Mutex<Published>, Condvar)> =
 
 pub(super) fn publish(mgr: &Manager) {
     // No lock, model copy or wakeup on the default (disabled) path.
-    if !mgr.cfg.workspace_server() && !ENABLED.load(Ordering::Relaxed) {
+    let wanted = mgr.cfg.workspace_server() || mgr.cfg.ipc_enabled;
+    if !wanted && !ENABLED.load(Ordering::Relaxed) {
         return;
     }
+    ENABLED.store(wanted, Ordering::Relaxed);
     let mut state = STATE.0.lock().unwrap();
     let port = if mgr.cfg.workspace_server() {
         mgr.cfg.yasb_port
@@ -192,8 +296,14 @@ pub(super) fn publish(mgr: &Manager) {
     state.port = port;
     state.snapshot = Arc::new(Snapshot::from_manager(mgr));
     state.revision = state.revision.wrapping_add(1);
-    ENABLED.store(port != 0, Ordering::Relaxed);
     STATE.1.notify_one();
+}
+
+/// The pipe's `layouts` reply, from the manager's last published model. It
+/// can trail a command sent in the same message by that command's run time.
+pub(super) fn layouts_reply() -> String {
+    let snapshot = Arc::clone(&STATE.0.lock().unwrap().snapshot);
+    snapshot.layouts_line()
 }
 
 /// Runs only on the manager. Relative commands resolve here so rapid scroll
@@ -203,6 +313,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         return;
     }
     let target = match focus {
+        Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
             .filter(|&mi| index < mgr.monitors[mi].workspaces.len())
@@ -221,6 +332,19 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     };
     if let Some((mi, wi)) = target {
         super::show_workspace(mgr, mi, wi);
+    }
+}
+
+unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layout: &str) {
+    let at = match target {
+        Some((monitor, index)) => mgr.mon_by_hmon(monitor).map(|mi| (mi, index)),
+        None => mgr
+            .monitors
+            .get(mgr.focused_mon)
+            .map(|m| (mgr.focused_mon, m.active)),
+    };
+    if let Some((mi, wi)) = at {
+        super::set_layout_of(mgr, mi, wi, layout);
     }
 }
 
@@ -303,9 +427,27 @@ fn dispatch(
                 None => Err("unsupported focus command"),
             }
         }
+        // A layout name, `next` or `previous`: what the pipe's `layout` takes.
+        ["command", "layout", layout, target @ ..]
+            if super::config::layout_step(&[], "", layout).is_some() =>
+        {
+            let target = match target {
+                [] => Ok(None),
+                ["--workspace", name] => match snapshot.workspace(name) {
+                    Some(Focus::Workspace { monitor, index }) => Ok(Some((monitor, index))),
+                    _ => Err("unknown workspace"),
+                },
+                _ => Err("unsupported layout command"),
+            };
+            target.map(|target| {
+                let layout = layout.to_string();
+                enqueue(Focus::Layout { target, layout });
+                json!({})
+            })
+        }
         // YASB sends these after every event even for a workspace-only widget.
         ["query", "binding-modes"] => Ok(json!({"bindingModes": []})),
-        _ => Err("Astur supports workspace queries, subscriptions and focus commands only"),
+        _ => Err("Astur supports workspace queries, subscriptions, focus and layout commands only"),
     };
     response(command, result)
 }
@@ -676,6 +818,171 @@ mod tests {
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["success"], true);
         assert!(subscribed);
+    }
+
+    #[test]
+    fn layout_commands_take_a_direction_and_an_optional_workspace() {
+        let state = Snapshot::from_manager(&manager(false));
+        let monitors = state.monitors_json();
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command layout",
+            "command layout nope",
+            "command layout next --workspace",
+            "command layout next --workspace 999",
+            "command layout next --workspace 1 extra",
+            "command layout next 1",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send("command layout next"));
+        assert!(send("command layout previous --workspace 1"));
+        assert!(send("command layout mosaic --workspace 1"));
+        assert_eq!(
+            commands,
+            vec![
+                Focus::Layout {
+                    target: None,
+                    layout: "next".into()
+                },
+                Focus::Layout {
+                    target: Some((0x1001, 0)),
+                    layout: "previous".into()
+                },
+                Focus::Layout {
+                    target: Some((0x1001, 0)),
+                    layout: "mosaic".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layout_command_changes_its_workspace_and_leaves_the_focus() {
+        let mut mgr = manager(false);
+        mgr.cfg.yasb_enabled = true;
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "grid".into()];
+        let before = Snapshot::from_manager(&mgr);
+        let (focused, active) = (mgr.focused_mon, mgr.monitors[0].active);
+        let hidden = (active + 1) % mgr.monitors[0].workspaces.len();
+        let monitor = mgr.monitors[0].hmon;
+        let target = Some((monitor, hidden));
+        let send = |mgr: &mut Manager, layout: &str| {
+            let layout = layout.to_string();
+            unsafe { focus_workspace(mgr, Focus::Layout { target, layout }) };
+        };
+        send(&mut mgr, "next");
+        assert_eq!(mgr.layout(0, hidden), "mosaic");
+        send(&mut mgr, "previous");
+        assert_eq!(mgr.layout(0, hidden), "grid");
+        send(&mut mgr, "columns");
+        assert_eq!(mgr.layout(0, hidden), "columns", "named: even if skipped");
+        assert_eq!((mgr.focused_mon, mgr.monitors[0].active), (focused, active));
+        assert_eq!(mgr.layout(0, active), "dwindle", "only the target");
+        assert!(!before.matches(&mgr), "published: workspace_updated");
+    }
+
+    #[test]
+    fn the_layout_cycle_is_served_as_it_steps_and_published() {
+        let mut mgr = manager(false);
+        let before = Snapshot::from_manager(&mgr);
+        let all = json!(super::super::config::LAYOUTS);
+        assert_eq!(before.monitors_json()["layout_cycle"], all, "empty: all");
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "-grid".into(), "rows".into()];
+        assert!(!before.matches(&mgr));
+        let state = Snapshot::from_manager(&mgr);
+        assert_eq!(
+            state.monitors_json()["layout_cycle"],
+            json!(["mosaic", "rows"])
+        );
+        let line = state.layouts_line();
+        let data: Value = serde_json::from_str(line.strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(data["layout_cycle"], json!(["mosaic", "rows"]));
+    }
+
+    #[test]
+    fn query_monitors_carries_layout_icon_emptiness_and_geometry() {
+        let mut mgr = manager(false);
+        mgr.cfg.layout = "columns".into();
+        mgr.cfg.workspace_icons = vec!["A".into(), "B".into()];
+        mgr.monitors[0].full = super::super::RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1120,
+        };
+        mgr.monitors[1].workspaces[1].layout = Some("mosaic");
+        let data = Snapshot::from_manager(&mgr).monitors_json();
+        let left = &data["monitors"][0];
+        assert_eq!(
+            (&left["x"], &left["y"], &left["width"], &left["height"]),
+            (&json!(-1920), &json!(40), &json!(1920), &json!(1080))
+        );
+        assert_eq!(left["tiling"], true);
+        // Primary is monitor 1, so it owns workspace 1 and monitor 0 gets 2.
+        assert_eq!(left["children"][0]["icon"], "B");
+        assert_eq!(left["children"][0]["displayName"], "Chat");
+        assert_eq!(left["children"][1]["icon"], "", "list shorter: no icon");
+        assert_eq!(left["children"][0]["layout"], "columns");
+        assert_eq!(left["children"][0]["empty"], true);
+        assert_eq!(left["children"][0]["windows"], 0);
+        let busy = &data["monitors"][1]["children"][1];
+        assert_eq!(busy["layout"], "mosaic", "a runtime switch");
+        assert_eq!(busy["empty"], false);
+        assert_eq!(busy["windows"], 2);
+    }
+
+    #[test]
+    fn layout_icon_tiling_and_geometry_changes_publish() {
+        type Change = fn(&mut Manager);
+        let changes: [Change; 5] = [
+            |m| m.monitors[0].workspaces[2].layout = Some("grid"),
+            |m| m.cfg.layout = "rows".into(),
+            |m| m.cfg.workspace_icons = vec!["Z".into()],
+            |m| m.tiling = false,
+            |m| m.monitors[0].full.right = 800,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut mgr = manager(false);
+            let state = Snapshot::from_manager(&mgr);
+            assert!(state.matches(&mgr));
+            change(&mut mgr);
+            assert!(!state.matches(&mgr), "change {i}");
+        }
+    }
+
+    #[test]
+    fn pipe_layouts_reply_lists_every_monitor_and_workspace() {
+        let mut mgr = manager(false);
+        mgr.cfg.workspace_icons = vec!["A".into()];
+        mgr.monitors[1].workspaces[1].layout = Some("mosaic");
+        let line = Snapshot::from_manager(&mgr).layouts_line();
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.ends_with(char::from(10)));
+        let data: Value = serde_json::from_str(line.strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(data["tiling"], true);
+        let main = &data["monitors"][1];
+        assert_eq!(main["monitor"], 2);
+        assert_eq!(main["handle"], 0x1001);
+        assert_eq!(main["focused"], true);
+        assert_eq!(main["active_workspace"], 3);
+        assert_eq!(main["layout"], "mosaic");
+        assert_eq!(main["empty"], false);
+        assert_eq!(
+            main["workspaces"][0],
+            json!({"workspace": 1, "layout": "dwindle", "icon": "A", "windows": 0, "empty": true})
+        );
+        assert_eq!(data["monitors"][0]["focused"], false);
+        assert_eq!(
+            Snapshot::default().layouts_line(),
+            "error layouts not ready\n"
+        );
     }
 
     struct TestServer {
