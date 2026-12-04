@@ -1675,7 +1675,8 @@ layout = dwindle
 # step through, in this order, e.g. layout_cycle = dwindle, mosaic, scrolling
 # Empty = every layout above, in that order. A layout left out can still be
 # set by name; stepping from it goes to the first (previous: the last).
-# -name skips a layout too, and keeps its place in Settings.  list
+# -name skips a layout too, and keeps its place in Settings. With every entry
+# skipped none is listed, so every layout is stepped through.  list
 layout_cycle =
 
 # Per-monitor layout, by monitor number (1 = leftmost, as in window_rules).

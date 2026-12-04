@@ -3646,9 +3646,13 @@ fn toggle_cycle(v: &mut Vec<String>, name: &str) {
 fn move_cycle(v: &mut Vec<String>, name: &str, to: usize) {
     let mut rows = cycle_rows(v);
     if let Some(from) = rows.iter().position(|r| r.0 == name) {
-        let row = rows.remove(from);
-        rows.insert(to.min(rows.len()), row);
-        set_cycle(v, &rows);
+        let to = to.min(rows.len() - 1);
+        // Dropped in its own place: nothing to write, undo or reload.
+        if from != to {
+            let row = rows.remove(from);
+            rows.insert(to, row);
+            set_cycle(v, &rows);
+        }
     }
 }
 
@@ -5265,7 +5269,21 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
     let held = rows.iter().map(|r| r.0).find(|l| {
         editing && (ctx.is_being_dragged(id_of(l)) || ctx.drag_stopped_id() == Some(id_of(l)))
     });
-    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    // Where the button came up, if it did this frame: a touch release is
+    // followed by PointerGone, and a mouse may have moved on since.
+    let released = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    let pointer = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    // Where a button is held down.
+    let press = ctx.input(|i| i.pointer.press_origin());
     // The held thumbnail's corner (from the grid's) and the slot it is over.
     let drag = held.zip(pointer).map(|(l, pointer)| {
         let grab = ctx.data_mut(|d| d.get_temp::<egui::Vec2>(grab_id));
@@ -5273,7 +5291,6 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
             let from = rows.iter().position(|r| r.0 == l).unwrap_or(0);
             let at = ctx.data_mut(|d| d.get_temp(pos_of(l)));
             let at = area.min + at.unwrap_or_else(|| slot(from));
-            let press = ctx.input(|i| i.pointer.press_origin());
             let grab = press.unwrap_or(pointer) - at;
             ctx.data_mut(|d| d.insert_temp(grab_id, grab));
             grab
@@ -5315,7 +5332,14 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
             None => {
                 let to = slot(i);
                 let from = ctx.data_mut(|d| d.get_temp(pos_of(l))).unwrap_or(to);
-                let at = glide(from, to, dt);
+                // Pressed while gliding: it waits under the pointer, so a drag
+                // starts from where it was caught.
+                let caught = editing
+                    && drag.is_none()
+                    && press.is_some_and(|p| {
+                        egui::Rect::from_min_size(area.min + from, THUMB).contains(p)
+                    });
+                let at = if caught { from } else { glide(from, to, dt) };
                 if at != to {
                     ctx.request_repaint();
                 }
@@ -5331,7 +5355,8 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
         };
         let resp = ui.interact(rect, id_of(l), sense);
         if let Some((_, _, to)) = lifted {
-            if resp.drag_stopped() {
+            // Escape stops a drag too, with the button still down: no drop.
+            if resp.drag_stopped() && released.is_some() {
                 dropped = Some((l, to));
                 // One more frame to start gliding into the slot.
                 ctx.request_repaint();
@@ -10921,6 +10946,131 @@ mod tests {
         frame(Vec::new(), &mut cycle);
         assert_eq!(cycle[..3], ["master", "columns", "dwindle"]);
         assert_eq!(layout, "dwindle", "a drag is not a click");
+    }
+
+    /// The layout picker in a real egui context, driven frame by frame.
+    struct Picker {
+        ctx: egui::Context,
+        layout: String,
+        cycle: Vec<String>,
+        origin: egui::Pos2,
+    }
+
+    impl Picker {
+        fn new() -> Self {
+            let mut picker = Picker {
+                ctx: egui::Context::default(),
+                layout: "dwindle".into(),
+                cycle: Vec::new(),
+                origin: egui::Pos2::ZERO,
+            };
+            picker.frame(Vec::new());
+            picker
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let (layout, cycle, origin) = (&mut self.layout, &mut self.cycle, &mut self.origin);
+            let _ = self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    *origin = ui.cursor().min;
+                    layout_picker(ui, layout, Some(cycle));
+                });
+            });
+        }
+
+        /// The middle of grid slot `i` of the first line.
+        fn slot(&self, i: usize) -> egui::Pos2 {
+            let step = THUMB.x + self.ctx.style().spacing.item_spacing.x;
+            self.origin + THUMB / 2.0 + egui::vec2(i as f32 * step, 0.0)
+        }
+
+        /// Press on slot `from` and hold over slot `to`.
+        fn drag(&mut self, from: usize, to: usize) {
+            let (from, to) = (self.slot(from), self.slot(to));
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+            self.frame(vec![egui::Event::PointerMoved(to)]);
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// A touch release arrives with PointerGone behind it, and a mouse may move
+    /// on within the same frame: the drop is where the release was.
+    #[test]
+    fn a_drop_lands_where_the_release_was() {
+        for after in [
+            egui::Event::PointerGone,
+            egui::Event::PointerMoved(egui::pos2(880.0, 20.0)),
+        ] {
+            let mut p = Picker::new();
+            p.drag(0, 2);
+            p.frame(vec![button(p.slot(2), false), after.clone()]);
+            p.frame(Vec::new());
+            assert!(p.cycle.len() > 2, "{after:?}: dropped");
+            assert_eq!(p.cycle[2], "dwindle", "{after:?}");
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_drag() {
+        let mut p = Picker::new();
+        p.drag(0, 2);
+        p.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        p.frame(vec![button(p.slot(2), false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "{:?}", p.cycle);
+    }
+
+    /// Pressed while still gliding, a thumbnail waits under the pointer: the
+    /// drag starts from where it was when pressed.
+    #[test]
+    fn a_gliding_thumbnail_is_caught_where_it_is() {
+        let mut p = Picker::new();
+        move_cycle(&mut p.cycle, "dwindle", 1);
+        p.frame(Vec::new());
+        // Dwindle has left slot 0 by about a quarter of the way to slot 1.
+        let press = p.slot(0) + egui::vec2(30.0, 0.0);
+        p.frame(vec![egui::Event::PointerMoved(press)]);
+        p.frame(vec![button(press, true)]);
+        for _ in 0..12 {
+            p.frame(Vec::new());
+        }
+        let moved = press + egui::vec2(8.0, 0.0);
+        p.frame(vec![egui::Event::PointerMoved(moved)]);
+        p.frame(vec![egui::Event::PointerMoved(moved)]);
+        p.frame(vec![button(moved, false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "back in slot 0: {:?}", p.cycle);
+    }
+
+    #[test]
+    fn a_drop_in_its_own_place_changes_nothing() {
+        let mut v = vec![String::from("mosaic"), String::from("grid")];
+        move_cycle(&mut v, "mosaic", 0);
+        assert_eq!(v, ["mosaic", "grid"]);
     }
 
     #[test]

@@ -62,7 +62,7 @@ opens its own connection (`import QtWebSockets`).
 | monitor | `tiling` | `false` while tiling is toggled off (one switch for all monitors). |
 | workspace | `layout` | `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`, `scrolling`, `scrolling_vertical`, `mosaic` or `floating`. |
 | workspace | `icon` | Its `workspace_icons` entry, `""` when it has none. `displayName` is unchanged. |
-| workspace | `windows`, `empty` | Number of shown windows, tiled and floating (a hidden scratchpad does not count), and whether that is zero. |
+| workspace | `windows`, `empty` | Number of windows on the workspace, tiled and floating, minimised ones and those of a hidden workspace included (a toggled-away scratchpad is not), and whether that is zero. |
 
 Beside `monitors`, `layout_cycle` lists the layouts `next` / `previous` step
 through, in order, for a widget's own layout menu.
