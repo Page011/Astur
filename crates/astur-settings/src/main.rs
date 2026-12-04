@@ -5221,90 +5221,190 @@ fn layout_tiles(name: &str) -> &'static [[f32; 4]] {
     }
 }
 
+/// A layout thumbnail.
+const THUMB: egui::Vec2 = egui::vec2(108.0, 92.0);
+
+/// The grid slot under `centre` (from the grid's corner), among `n` slots in
+/// `cols` columns `step` apart.
+fn slot_at(centre: egui::Vec2, step: egui::Vec2, cols: usize, n: usize) -> usize {
+    let col = ((centre.x / step.x).max(0.0) as usize).min(cols - 1);
+    let row = (centre.y / step.y).max(0.0) as usize;
+    (row * cols + col).min(n - 1)
+}
+
+/// One frame of an ease-out from `from` to `to`, landing exactly on `to`.
+fn glide(from: egui::Vec2, to: egui::Vec2, dt: f32) -> egui::Vec2 {
+    let next = from + (to - from) * (1.0 - (-18.0 * dt).exp());
+    if (to - next).length() < 0.5 {
+        to
+    } else {
+        next
+    }
+}
+
 /// Clickable drawn thumbnails, one per layout. With `cycle` they follow its
-/// order, carry its tick box and can be dragged onto each other.
+/// order, carry its tick box and can be dragged into place: the others make
+/// room while one is held, and the order is stored on the drop.
 fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
-    let rows = cycle_rows(cycle.as_ref().map_or(&[][..], |c| c.as_slice()));
+    let mut rows = cycle_rows(cycle.as_ref().map_or(&[][..], |c| c.as_slice()));
     let editing = cycle.is_some();
-    let (mut toggled, mut moved) = (None, None);
-    ui.horizontal_wrapped(|ui| {
-        for (i, &(l, ticked)) in rows.iter().enumerate() {
-            let selected = v.as_str() == l;
-            let sense = if editing {
-                Sense::click_and_drag()
-            } else {
-                Sense::click()
-            };
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(108.0, 92.0), sense);
-            let mut target = false;
-            if editing {
-                resp.dnd_set_drag_payload(l);
-                target = resp.dnd_hover_payload::<&'static str>().is_some();
-                if let Some(from) = resp.dnd_release_payload::<&'static str>() {
-                    moved = Some((*from, i));
+    let n = rows.len();
+    let gap = ui.spacing().item_spacing;
+    let step = THUMB + gap;
+    let cols = (((ui.available_width() + gap.x) / step.x) as usize).clamp(1, n);
+    let size = egui::vec2(cols as f32, n.div_ceil(cols) as f32) * step - gap;
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let slot = |i: usize| egui::vec2((i % cols) as f32, (i / cols) as f32) * step;
+    let ctx = ui.ctx().clone();
+    let base = ui.id().with("layout_picker");
+    // Keyed by layout, not by place, so a drag survives the others moving.
+    let id_of = |l: &str| base.with(l);
+    let pos_of = |l: &str| id_of(l).with("pos");
+    let grab_id = base.with("grab");
+
+    let held = rows.iter().map(|r| r.0).find(|l| {
+        editing && (ctx.is_being_dragged(id_of(l)) || ctx.drag_stopped_id() == Some(id_of(l)))
+    });
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    // The held thumbnail's corner (from the grid's) and the slot it is over.
+    let drag = held.zip(pointer).map(|(l, pointer)| {
+        let grab = ctx.data_mut(|d| d.get_temp::<egui::Vec2>(grab_id));
+        let grab = grab.unwrap_or_else(|| {
+            let from = rows.iter().position(|r| r.0 == l).unwrap_or(0);
+            let at = ctx.data_mut(|d| d.get_temp(pos_of(l)));
+            let at = area.min + at.unwrap_or_else(|| slot(from));
+            let press = ctx.input(|i| i.pointer.press_origin());
+            let grab = press.unwrap_or(pointer) - at;
+            ctx.data_mut(|d| d.insert_temp(grab_id, grab));
+            grab
+        });
+        let at = pointer - grab - area.min;
+        (l, at, slot_at(at + THUMB / 2.0, step, cols, n))
+    });
+    if let Some((l, _, to)) = drag {
+        // Preview the order the drop would store.
+        if let Some(from) = rows.iter().position(|r| r.0 == l) {
+            let row = rows.remove(from);
+            rows.insert(to, row);
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ui.painter().rect(
+            egui::Rect::from_min_size(area.min + slot(to), THUMB),
+            8.0,
+            accent(ui).gamma_multiply(0.12),
+            Stroke::new(1.0_f32, accent(ui).gamma_multiply(0.6)),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::Vec2>(grab_id));
+    }
+
+    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+    let mut order: Vec<(usize, &'static str, bool)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(l, on))| (i, l, on))
+        .collect();
+    // The held one last, so it is drawn over the others.
+    order.sort_by_key(|&(_, l, _)| held == Some(l));
+    let (mut toggled, mut dropped) = (None, None);
+    for (i, l, ticked) in order {
+        let lifted = drag.filter(|d| d.0 == l);
+        let at = match lifted {
+            Some((_, at, _)) => at,
+            None => {
+                let to = slot(i);
+                let from = ctx.data_mut(|d| d.get_temp(pos_of(l))).unwrap_or(to);
+                let at = glide(from, to, dt);
+                if at != to {
+                    ctx.request_repaint();
                 }
+                at
             }
-            let name = layout_label(l);
-            resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
-            });
-            let vis = ui.visuals();
-            let acc = accent(ui);
-            let edge = if selected || target {
-                Stroke::new(2.0_f32, acc)
-            } else if resp.hovered() {
-                Stroke::new(1.0_f32, vis.strong_text_color())
-            } else {
-                vis.widgets.noninteractive.bg_stroke
-            };
-            let p = ui.painter();
-            p.rect(
-                rect,
-                8.0,
-                vis.extreme_bg_color,
-                edge,
-                egui::StrokeKind::Inside,
-            );
-            let screen = egui::Rect::from_min_size(
-                rect.min + egui::vec2(12.0, 10.0),
-                egui::vec2(84.0, 52.0),
-            );
-            let tile = match (selected, vis.dark_mode) {
-                (true, _) => acc,
-                (false, true) => Color32::from_gray(92),
-                (false, false) => Color32::from_gray(196),
-            };
-            // Left out of the cycle: greyed.
-            let fade = if ticked { 1.0 } else { 0.4 };
-            let tile = tile.gamma_multiply(fade);
-            for t in layout_tiles(l) {
-                let r = egui::Rect::from_min_max(
-                    screen.lerp_inside(egui::vec2(t[0], t[1])),
-                    screen.lerp_inside(egui::vec2(t[2].min(1.0), t[3])),
-                );
-                p.rect_filled(r.shrink(1.5), 2.0, tile);
-            }
-            p.text(
-                egui::pos2(rect.center().x, rect.bottom() - 15.0),
-                egui::Align2::CENTER_CENTER,
-                name,
-                FontId::proportional(12.0),
-                vis.text_color().gamma_multiply(fade),
-            );
-            let id = resp.id.with("cycle");
-            if resp.on_hover_text(layout_help(l)).clicked() {
-                *v = l.to_string();
-            }
-            if editing && cycle_box(ui, rect, id, name, ticked) {
-                toggled = Some(l);
+        };
+        ctx.data_mut(|d| d.insert_temp(pos_of(l), at));
+        let rect = egui::Rect::from_min_size(area.min + at, THUMB);
+        let sense = if editing {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let resp = ui.interact(rect, id_of(l), sense);
+        if let Some((_, _, to)) = lifted {
+            if resp.drag_stopped() {
+                dropped = Some((l, to));
+                // One more frame to start gliding into the slot.
+                ctx.request_repaint();
             }
         }
-    });
+        let selected = v.as_str() == l;
+        let name = layout_label(l);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, name)
+        });
+        let vis = ui.visuals();
+        let acc = accent(ui);
+        let edge = if selected || lifted.is_some() {
+            Stroke::new(2.0_f32, acc)
+        } else if resp.hovered() {
+            Stroke::new(1.0_f32, vis.strong_text_color())
+        } else {
+            vis.widgets.noninteractive.bg_stroke
+        };
+        let p = ui.painter();
+        if lifted.is_some() {
+            let shadow = egui::Shadow {
+                offset: [0, 5],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(90),
+            };
+            p.add(shadow.as_shape(rect, 8.0));
+        }
+        p.rect(
+            rect,
+            8.0,
+            vis.extreme_bg_color,
+            edge,
+            egui::StrokeKind::Inside,
+        );
+        let screen =
+            egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 10.0), egui::vec2(84.0, 52.0));
+        let tile = match (selected, vis.dark_mode) {
+            (true, _) => acc,
+            (false, true) => Color32::from_gray(92),
+            (false, false) => Color32::from_gray(196),
+        };
+        // Left out of the cycle: greyed.
+        let fade = if ticked { 1.0 } else { 0.4 };
+        let tile = tile.gamma_multiply(fade);
+        for t in layout_tiles(l) {
+            let r = egui::Rect::from_min_max(
+                screen.lerp_inside(egui::vec2(t[0], t[1])),
+                screen.lerp_inside(egui::vec2(t[2].min(1.0), t[3])),
+            );
+            p.rect_filled(r.shrink(1.5), 2.0, tile);
+        }
+        p.text(
+            egui::pos2(rect.center().x, rect.bottom() - 15.0),
+            egui::Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.0),
+            vis.text_color().gamma_multiply(fade),
+        );
+        let box_id = id_of(l).with("cycle");
+        if resp.on_hover_text(layout_help(l)).clicked() {
+            *v = l.to_string();
+        }
+        if editing && cycle_box(ui, rect, box_id, name, ticked) {
+            toggled = Some(l);
+        }
+    }
     if let Some(c) = cycle {
         if let Some(l) = toggled {
             toggle_cycle(c, l);
         }
-        if let Some((l, to)) = moved {
+        if let Some((l, to)) = dropped {
             move_cycle(c, l, to);
         }
     }
@@ -10762,6 +10862,65 @@ mod tests {
             }
         }
         out.shapes.iter().any(|c| walk(&c.shape))
+    }
+
+    #[test]
+    fn thumbnails_find_their_slot_and_glide_there() {
+        let step = egui::vec2(100.0, 80.0);
+        let at = |x, y| slot_at(egui::vec2(x, y), step, 3, 8);
+        assert_eq!(at(10.0, 10.0), 0);
+        assert_eq!(at(250.0, 90.0), 5);
+        assert_eq!(at(-500.0, -500.0), 0);
+        assert_eq!(at(900.0, 900.0), 7, "past the end: the last slot");
+        let (from, to) = (egui::Vec2::ZERO, egui::vec2(100.0, 0.0));
+        let mut p = glide(from, to, 1.0 / 60.0);
+        assert!(p.x > 0.0 && p.x < 100.0);
+        for _ in 0..60 {
+            p = glide(p, to, 1.0 / 60.0);
+        }
+        assert_eq!(p, to, "settles exactly, so repainting stops");
+    }
+
+    /// A real egui drag over the thumbnails: nothing changes until the drop.
+    #[test]
+    fn dragging_a_thumbnail_reorders_the_cycle_on_drop() {
+        let ctx = egui::Context::default();
+        let (mut layout, mut cycle) = (String::from("dwindle"), Vec::new());
+        let mut origin = egui::Pos2::ZERO;
+        let mut frame = |events: Vec<egui::Event>, cycle: &mut Vec<String>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    origin = ui.cursor().min;
+                    layout_picker(ui, &mut layout, Some(cycle));
+                });
+            });
+            origin + THUMB / 2.0
+        };
+        let first = frame(Vec::new(), &mut cycle);
+        let third = first + egui::vec2(2.0 * (THUMB.x + ctx.style().spacing.item_spacing.x), 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(first)], &mut cycle);
+        frame(vec![button(first, true)], &mut cycle);
+        frame(vec![egui::Event::PointerMoved(third)], &mut cycle);
+        frame(vec![egui::Event::PointerMoved(third)], &mut cycle);
+        assert!(cycle.is_empty(), "only a preview while held: {cycle:?}");
+        frame(vec![button(third, false)], &mut cycle);
+        frame(Vec::new(), &mut cycle);
+        assert_eq!(cycle[..3], ["master", "columns", "dwindle"]);
+        assert_eq!(layout, "dwindle", "a drag is not a click");
     }
 
     #[test]
