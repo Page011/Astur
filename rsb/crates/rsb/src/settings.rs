@@ -190,6 +190,13 @@ pub fn preview(args: &PreviewArgs, ctx: &Ctx, be: &dyn Backend) -> Reply {
         args.presets.clone()
     };
     for name in &names {
+        // There but unreadable is not "no preset": say what is wrong with the file.
+        if let Err(e) = crate::assets::user_preset_file(&ctx.config_dir, name, "toml") {
+            return Reply::Err(
+                SettingsError::new(ErrorCode::FileBroken, format!("presets\\{name}.toml: cannot read the file: {e}"))
+                    .with_next("fix the file or remove it, then ask again"),
+            );
+        }
         if !crate::preview::is_preset(&ctx.config_dir, name) {
             let hint = rsb_core::suggest::hint(name, every.iter().map(String::as_str));
             return Reply::Err(

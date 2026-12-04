@@ -12,9 +12,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use rsb_core::config::is_user_preset_name;
 use rsb_core::contract::{ConfigFile, FileHash};
 use rsb_core::msg::ScriptIn;
-use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, PRESETS_DIR, WIDGETS_DIR};
+use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, PRESETS_DIR, STYLE_CSS, WIDGETS_DIR};
 use rsb_core::wake::Wake;
 use rsb_services::watch::DirWatcher;
 
@@ -121,16 +122,17 @@ fn widget_files(dir: &Path) -> BTreeSet<String> {
     out
 }
 
-/// The version of every file a rebuild reads: `bar.toml`, each `.css` file
-/// under the folder (the style chain, its imports included) and each preset's
-/// `presets\*.toml`, found by name and in path order. A rebuild of the same
-/// bytes shows nothing new.
+/// The version of every file a rebuild reads: `bar.toml`, `style.css` and the
+/// files of the preset in use (`preset`, when it is the user's own) always,
+/// then each `.css` file under the folder (the style chain, its imports
+/// included) and each `presets\*.toml`, found by name and in path order. A
+/// rebuild of the same bytes shows nothing new.
 type Print = Vec<(String, FileHash)>;
 
 /// Most style files looked at, so a folder full of them stays cheap.
 const MAX_PRINT_FILES: usize = 32;
 
-fn fingerprint(dir: &Path) -> Print {
+fn fingerprint(dir: &Path, preset: &str) -> Print {
     fn walk(root: &Path, at: &Path, depth: u32, out: &mut Print) {
         let Ok(entries) = std::fs::read_dir(at) else { return };
         let mut names: Vec<_> = entries.filter_map(Result::ok).collect();
@@ -155,9 +157,16 @@ fn fingerprint(dir: &Path) -> Print {
             }
         }
     }
+    // In whatever else the folder holds: the walk below stops at MAX_PRINT_FILES.
+    let mut always = vec![BAR_TOML.to_string(), STYLE_CSS.to_string()];
+    if is_user_preset_name(preset) {
+        always.extend(["toml", "css"].map(|ext| format!("{PRESETS_DIR}/{preset}.{ext}")));
+    }
     let mut out = Print::new();
-    let toml = read_bytes_capped_hashed(&dir.join(BAR_TOML), MAX_SOURCE_BYTES).ok().flatten();
-    out.push((BAR_TOML.to_string(), toml.map_or(FileHash::Missing, |(_, h)| h)));
+    for rel in always {
+        let read = read_bytes_capped_hashed(&dir.join(rel.replace('/', "\\")), MAX_SOURCE_BYTES).ok().flatten();
+        out.push((rel, read.map_or(FileHash::Missing, |(_, h)| h)));
+    }
     walk(dir, dir, 0, &mut out);
     out
 }
@@ -250,7 +259,7 @@ impl Worker {
     fn rebuild(&mut self, kind: ReloadKind, notified: u64, skip_equal: bool) {
         // The versions are read before the build, so a file that changes
         // during it is read again on the notice that change brings.
-        let print = fingerprint(&self.dir);
+        let print = fingerprint(&self.dir, &self.preset);
         if skip_equal && self.print.as_ref() == Some(&print) {
             return;
         }
@@ -734,6 +743,22 @@ mod tests {
             r.worker.changed(b, 0);
         }
         assert!(config_updates(&r) <= 1, "{} batches reported", batches.len());
+    }
+
+    #[test]
+    fn the_print_always_holds_the_files_of_the_bar_and_its_preset() {
+        let dir = crate::testutil::TempDir::new("print");
+        std::fs::create_dir_all(dir.path().join("presets")).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.path().join(format!("a{i:02}.css")), "").unwrap();
+        }
+        std::fs::write(dir.path().join("presets\\zz.toml"), "[[bar]]\n").unwrap();
+        // Forty style files fill the walk; the preset in use and style.css are in anyway.
+        let print = fingerprint(dir.path(), "zz");
+        for name in ["bar.toml", "style.css", "presets/zz.toml", "presets/zz.css"] {
+            assert!(print.iter().any(|(n, _)| n == name), "{name}");
+        }
+        assert_eq!(print_hash(&print, "presets/zz.css"), Some(FileHash::Missing));
     }
 
     #[test]

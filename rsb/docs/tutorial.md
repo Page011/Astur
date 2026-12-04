@@ -184,8 +184,9 @@ ours too; delete `widgets\clock.luau` to get the built-in back.
 
 ## 6. Yours and ours
 
-- In Settings, **Apply** on the **Default** card gives our bar as shipped, and on
-  the **Custom** card yours. The Custom card's picture is your bar; it is drawn
+- In Settings, **Apply** on the **Default** card gives our bar as shipped (a
+  built-in widget you changed in step 5 still runs until you delete its copy),
+  and on the **Custom** card yours. The Custom card's picture is your bar; it is drawn
   again when you come back to Settings after an edit.
 - A mistake in your files: the bar keeps your last good version and shows the
   file and line, and the Custom card says what is wrong. Fix the line and save,

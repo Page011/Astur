@@ -290,7 +290,8 @@ fn a_preset_of_your_own_is_listed_picked_and_left_even_when_it_breaks() {
     write(&env, "presets/custom.toml", "[about]\ntitle = \"Custom\"\n\n[[bar]]\nheight = 44\n");
     let listed = ok(&env.settings(&["presets"]));
     let mine = listed["presets"].as_array().unwrap().iter().find(|p| p["name"] == "custom").expect("listed").clone();
-    assert_eq!((&mine["source"], &mine["title"], &mine["error"]), (&"user".into(), &"Custom".into(), &Value::Null));
+    // An [about] that is not complete is no reason to leave it out: it is titled by its name.
+    assert_eq!((&mine["source"], &mine["title"], &mine["error"]), (&"user".into(), &"custom".into(), &Value::Null));
     ok(&env.settings(&["set", "preset", "custom"]));
     assert_eq!(ok(&env.settings(&["get"]))["preset"]["value"], "custom");
 

@@ -7088,11 +7088,17 @@ fn rsb_make_own(ctx: &egui::Context, from: &str, dir: &str) {
             explorer_select(&file);
         }
         let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
-        if made {
-            s.edits.retain(|e| e.0 != "preset");
+        // Switch to it only while the preset copied is still the one in use:
+        // a card picked meanwhile wins.
+        let in_use = match s.edits.iter().rev().find(|e| e.0 == "preset") {
+            Some(e) => e.1.clone(),
+            None => (s.get.as_ref().and_then(|g| g.as_ref().ok()))
+                .and_then(|v| v["preset"]["value"].as_str().map(String::from)),
+        };
+        if made && in_use.as_deref().unwrap_or("default") == from {
             s.edits.push(("preset".into(), Some("custom".into())));
-            s.regallery = true;
         }
+        s.regallery |= made;
         s.said = Some(said);
         ctx.request_repaint();
     });
@@ -7180,20 +7186,15 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
     });
 }
 
-/// Whether the gallery is drawn again: none yet, or for another scheme or
-/// size; or, on a read (`reread`), any picture missing (a draw that failed
-/// or timed out), or a preset of the person's own, which may have been edited.
+/// Whether the gallery is drawn again: none yet, for another scheme or size,
+/// or on a read (`reread`): a preset of the person's own may have come, gone
+/// or changed meanwhile. RSB's cache keeps every picture that did not change.
 fn gallery_stale(
     gallery: Option<&(GalleryKey, Result<Gallery, String>)>,
     want: GalleryKey,
     reread: bool,
 ) -> bool {
-    gallery.is_none_or(|(key, g)| {
-        let redraw = g
-            .as_ref()
-            .map_or(true, |(p, _)| p.iter().any(|p| p.3.is_none() || p.4));
-        *key != want || (reread && redraw)
-    })
+    reread || gallery.is_none_or(|(key, _)| *key != want)
 }
 
 /// The versions the next change is checked against, after a call. Nothing
@@ -7270,7 +7271,16 @@ fn rsb_flush() -> Option<String> {
             // The next change is checked against this write's versions.
             Ok(reply) => s.expect = Some(reply["files"].clone()),
             // The rest was picked on files RSB no longer has, as in the page.
-            Err(_) => break,
+            Err(_) => {
+                match s.edits.len() {
+                    0 => {}
+                    1 => tell.push("The RSB change after it was not saved either.".into()),
+                    n => tell.push(format!(
+                        "The {n} RSB changes after it were not saved either."
+                    )),
+                }
+                break;
+            }
         }
     }
     (!tell.is_empty()).then(|| tell.join("\n"))
@@ -10744,44 +10754,24 @@ mod tests {
     }
 
     #[test]
-    fn the_gallery_is_drawn_again_for_a_new_size_a_missing_picture_or_a_preset_of_your_own() {
-        let ctx = egui::Context::default();
-        let picture = || {
-            let image = egui::ColorImage::new([1, 1], egui::Color32::WHITE);
-            Some(ctx.load_texture("t", image, egui::TextureOptions::LINEAR))
-        };
-        let preset =
-            |name: &str, picture, own| (name.into(), String::new(), String::new(), picture, own);
+    fn the_gallery_is_drawn_again_for_a_new_scheme_or_size_and_on_a_read() {
         let key = (false, 100);
-        let shipped = (
-            key,
-            Ok((vec![preset("default", picture(), false)], Vec::new())),
-        );
-        let mine = (
-            key,
-            Ok((
-                vec![
-                    preset("default", picture(), false),
-                    preset("custom", picture(), true),
-                ],
-                Vec::new(),
-            )),
-        );
-        let missing = (key, Ok((vec![preset("default", None, false)], Vec::new())));
+        let gallery: (GalleryKey, Result<Gallery, String>) = (key, Ok((Vec::new(), Vec::new())));
         assert!(gallery_stale(None, key, false), "none yet");
         assert!(
-            gallery_stale(Some(&shipped), (true, 100), false),
+            gallery_stale(Some(&gallery), (true, 100), false),
             "another scheme"
         );
         assert!(
-            !gallery_stale(Some(&shipped), key, true),
-            "complete and shipped: kept"
+            gallery_stale(Some(&gallery), (false, 125), false),
+            "another size"
         );
+        // A preset of your own may have come, gone or changed: every read draws again.
+        assert!(gallery_stale(Some(&gallery), key, true));
         assert!(
-            gallery_stale(Some(&missing), key, true) && !gallery_stale(Some(&missing), key, false)
+            !gallery_stale(Some(&gallery), key, false),
+            "not every frame"
         );
-        // Yours may have been edited: drawn again on a read, not every frame.
-        assert!(gallery_stale(Some(&mine), key, true) && !gallery_stale(Some(&mine), key, false));
     }
 
     #[test]

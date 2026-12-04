@@ -61,13 +61,14 @@ Every other key and option is in Settings, and commented in `astur.conf`.
 ## Build
 
 Needs Windows, [Rust stable](https://rustup.rs) (MSVC) and the Visual Studio C++
-Build Tools.
+Build Tools. Build in PowerShell: in Git Bash, its own `link` can shadow MSVC's.
 
-```bash
+```powershell
 git clone https://github.com/Page011/Astur
 cd Astur
-cargo build --release              # astur.exe and astur-settings.exe
-cd rsb && cargo build --release    # rsb.exe: copy it next to astur.exe
+cargo build --release    # astur.exe and astur-settings.exe
+cd rsb
+cargo build --release    # rsb.exe: copy it next to astur.exe
 ```
 
 Tests and checks: [CONTRIBUTING.md](CONTRIBUTING.md).
