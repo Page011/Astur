@@ -303,6 +303,8 @@ fn a_preset_of_your_own_is_listed_picked_and_left_even_when_it_breaks() {
     assert!(mine["error"].as_str().is_some_and(|e| e.starts_with("presets/custom.toml:1:")), "{mine}");
     let got = ok(&env.settings(&["get"]));
     assert!(got["bars"][0]["name"].is_string() && got["files"]["style.css"]["error"].is_null(), "{got}");
+    // Still the one bar.toml picks, so a page shows it in use and Default can be applied.
+    assert_eq!((&got["preset"]["value"], &listed["current"]), (&"custom".into(), &"custom".into()));
     ok(&env.settings(&["set", "preset", "default"]));
     // Picking it again says what is wrong, never "internal".
     let refused = env.settings(&["set", "preset", "custom"]).json();

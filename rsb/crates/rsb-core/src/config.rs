@@ -975,6 +975,8 @@ fn load_inner(
 
     // The preset layer.
     let wanted = user_layer.as_ref().and_then(|l| l.preset.clone()).filter(|_| preset_override.is_none());
+    // What bar.toml picks, even when it cannot be used: a page shows that one as in use.
+    let written = wanted.as_ref().map(|(n, _)| n.clone());
     let mut preset_name = match preset_override {
         Some(p) => p.to_string(),
         None => wanted.as_ref().map_or_else(|| DEFAULT_PRESET.to_string(), |(n, _)| n.clone()),
@@ -1170,7 +1172,9 @@ fn load_inner(
 
     diags.sort_by_key(|d| d.pos.as_ref().map(|p| (p.file.clone(), p.line, p.col)));
     let preset_source = match user_layer.as_ref().and_then(|l| l.preset_key.clone()) {
-        Some(at) => Sourced { value: preset_name.clone(), source: Source::User, at: Some(at) },
+        Some(at) => {
+            Sourced { value: written.unwrap_or_else(|| preset_name.clone()), source: Source::User, at: Some(at) }
+        }
         None => Sourced::default_of(preset_name.clone()),
     };
     (
