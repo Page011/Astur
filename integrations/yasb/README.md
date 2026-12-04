@@ -64,6 +64,9 @@ opens its own connection (`import QtWebSockets`).
 | workspace | `icon` | Its `workspace_icons` entry, `""` when it has none. `displayName` is unchanged. |
 | workspace | `windows`, `empty` | Number of shown windows, tiled and floating (a hidden scratchpad does not count), and whether that is zero. |
 
+Beside `monitors`, `layout_cycle` lists the layouts `next` / `previous` step
+through, in order, for a widget's own layout menu.
+
 The monitor's current layout is that of its child with `isDisplayed: true`.
 Send `sub -e workspace_updated`, then `query monitors` after the subscription
 reply and after every `event_subscription` message: any change to these fields
@@ -79,6 +82,7 @@ A widget changes a layout over the same connection:
 
 - `command layout next` / `command layout previous` step through `layout_cycle`
   (every layout when it is empty), on the focused monitor's shown workspace.
+- `command layout <name>` sets that layout, in the cycle or not.
 - Add `--workspace <name>` (the `name` from `query monitors`) to step that
   workspace instead, on any monitor, shown or hidden. Focus does not move and no
   workspace is switched.
@@ -91,7 +95,7 @@ status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 (shown wrapped), or `error layouts not ready` during startup.
 
 ```json
-{"tiling": true, "monitors": [
+{"tiling": true, "layout_cycle": ["scrolling", "mosaic"], "monitors": [
   {"monitor": 1, "handle": 65537, "x": 0, "y": 0, "width": 2560, "height": 1440,
    "focused": true, "active_workspace": 1, "layout": "scrolling", "empty": false,
    "workspaces": [

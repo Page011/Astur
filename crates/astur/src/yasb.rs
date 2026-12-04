@@ -30,12 +30,12 @@ pub(super) enum Focus {
         delta: i32,
         on_monitor: bool,
     },
-    /// Step the layout cycle (`delta` 1 or -1) of `target` (monitor handle,
-    /// workspace index), or of the focused monitor's active workspace. Moves
-    /// no focus and shows no workspace.
+    /// Set the layout of `target` (monitor handle, workspace index), or of the
+    /// focused monitor's active workspace: a name, `next` or `previous`
+    /// (config::layout_step). Moves no focus and shows no workspace.
     Layout {
         target: Option<(isize, usize)>,
-        delta: i8,
+        layout: String,
     },
 }
 
@@ -47,6 +47,7 @@ struct Snapshot {
     per_monitor: bool,
     labels: Vec<String>,
     icons: Vec<String>,
+    layout_cycle: Vec<String>,
     tiling: bool,
 }
 
@@ -76,6 +77,7 @@ impl Snapshot {
             && self.per_monitor == mgr.cfg.per_monitor
             && self.labels == mgr.cfg.workspace_names
             && self.icons == mgr.cfg.workspace_icons
+            && self.layout_cycle == mgr.cfg.layout_cycle
             && self.tiling == mgr.tiling
             && self.monitors.len() == mgr.monitors.len()
             && self
@@ -108,6 +110,7 @@ impl Snapshot {
             per_monitor: mgr.cfg.per_monitor,
             labels: mgr.cfg.workspace_names.clone(),
             icons: mgr.cfg.workspace_icons.clone(),
+            layout_cycle: mgr.cfg.layout_cycle.clone(),
             tiling: mgr.tiling,
             monitors: mgr
                 .monitors
@@ -169,6 +172,11 @@ impl Snapshot {
         self.icons.get(number - 1).map_or("", String::as_str)
     }
 
+    /// The layouts next / previous step through, in order.
+    fn cycle(&self) -> Vec<&'static str> {
+        super::config::cycle_list(&self.layout_cycle)
+    }
+
     /// The pipe's `layouts` reply: one line, `ok {json}`.
     fn layouts_line(&self) -> String {
         if self.monitors.is_empty() {
@@ -206,7 +214,7 @@ impl Snapshot {
             .collect();
         format!(
             "ok {}\n",
-            json!({"tiling": self.tiling, "monitors": monitors})
+            json!({"tiling": self.tiling, "layout_cycle": self.cycle(), "monitors": monitors})
         )
     }
 
@@ -253,7 +261,8 @@ impl Snapshot {
                 "tiling": self.tiling, "children": workspaces})
             })
             .collect();
-        json!({"monitors": monitors})
+        // Astur's own field, like the ones on monitors and workspaces.
+        json!({"monitors": monitors, "layout_cycle": self.cycle()})
     }
 }
 
@@ -304,7 +313,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         return;
     }
     let target = match focus {
-        Focus::Layout { target, delta } => return step_layout(mgr, target, delta),
+        Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
             .filter(|&mi| index < mgr.monitors[mi].workspaces.len())
@@ -326,7 +335,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     }
 }
 
-unsafe fn step_layout(mgr: &mut Manager, target: Option<(isize, usize)>, delta: i8) {
+unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layout: &str) {
     let at = match target {
         Some((monitor, index)) => mgr.mon_by_hmon(monitor).map(|mi| (mi, index)),
         None => mgr
@@ -335,8 +344,7 @@ unsafe fn step_layout(mgr: &mut Manager, target: Option<(isize, usize)>, delta: 
             .map(|m| (mgr.focused_mon, m.active)),
     };
     if let Some((mi, wi)) = at {
-        let step = if delta > 0 { "next" } else { "previous" };
-        super::set_layout_of(mgr, mi, wi, step);
+        super::set_layout_of(mgr, mi, wi, layout);
     }
 }
 
@@ -419,8 +427,10 @@ fn dispatch(
                 None => Err("unsupported focus command"),
             }
         }
-        ["command", "layout", step @ ("next" | "previous"), target @ ..] => {
-            let delta = if *step == "next" { 1 } else { -1 };
+        // A layout name, `next` or `previous`: what the pipe's `layout` takes.
+        ["command", "layout", layout, target @ ..]
+            if super::config::layout_step(&[], "", layout).is_some() =>
+        {
             let target = match target {
                 [] => Ok(None),
                 ["--workspace", name] => match snapshot.workspace(name) {
@@ -430,7 +440,8 @@ fn dispatch(
                 _ => Err("unsupported layout command"),
             };
             target.map(|target| {
-                enqueue(Focus::Layout { target, delta });
+                let layout = layout.to_string();
+                enqueue(Focus::Layout { target, layout });
                 json!({})
             })
         }
@@ -822,7 +833,7 @@ mod tests {
         };
         for bad in [
             "command layout",
-            "command layout grid",
+            "command layout nope",
             "command layout next --workspace",
             "command layout next --workspace 999",
             "command layout next --workspace 1 extra",
@@ -832,16 +843,21 @@ mod tests {
         }
         assert!(send("command layout next"));
         assert!(send("command layout previous --workspace 1"));
+        assert!(send("command layout mosaic --workspace 1"));
         assert_eq!(
             commands,
             vec![
                 Focus::Layout {
                     target: None,
-                    delta: 1
+                    layout: "next".into()
                 },
                 Focus::Layout {
                     target: Some((0x1001, 0)),
-                    delta: -1
+                    layout: "previous".into()
+                },
+                Focus::Layout {
+                    target: Some((0x1001, 0)),
+                    layout: "mosaic".into()
                 }
             ]
         );
@@ -857,13 +873,37 @@ mod tests {
         let hidden = (active + 1) % mgr.monitors[0].workspaces.len();
         let monitor = mgr.monitors[0].hmon;
         let target = Some((monitor, hidden));
-        unsafe { focus_workspace(&mut mgr, Focus::Layout { target, delta: 1 }) };
+        let send = |mgr: &mut Manager, layout: &str| {
+            let layout = layout.to_string();
+            unsafe { focus_workspace(mgr, Focus::Layout { target, layout }) };
+        };
+        send(&mut mgr, "next");
         assert_eq!(mgr.layout(0, hidden), "mosaic");
-        unsafe { focus_workspace(&mut mgr, Focus::Layout { target, delta: -1 }) };
+        send(&mut mgr, "previous");
         assert_eq!(mgr.layout(0, hidden), "grid");
+        send(&mut mgr, "columns");
+        assert_eq!(mgr.layout(0, hidden), "columns", "named: even if skipped");
         assert_eq!((mgr.focused_mon, mgr.monitors[0].active), (focused, active));
         assert_eq!(mgr.layout(0, active), "dwindle", "only the target");
         assert!(!before.matches(&mgr), "published: workspace_updated");
+    }
+
+    #[test]
+    fn the_layout_cycle_is_served_as_it_steps_and_published() {
+        let mut mgr = manager(false);
+        let before = Snapshot::from_manager(&mgr);
+        let all = json!(super::super::config::LAYOUTS);
+        assert_eq!(before.monitors_json()["layout_cycle"], all, "empty: all");
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "-grid".into(), "rows".into()];
+        assert!(!before.matches(&mgr));
+        let state = Snapshot::from_manager(&mgr);
+        assert_eq!(
+            state.monitors_json()["layout_cycle"],
+            json!(["mosaic", "rows"])
+        );
+        let line = state.layouts_line();
+        let data: Value = serde_json::from_str(line.strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(data["layout_cycle"], json!(["mosaic", "rows"]));
     }
 
     #[test]
