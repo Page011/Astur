@@ -150,10 +150,15 @@ fn fingerprint(dir: &Path, preset: &str) -> Print {
                     && name.ends_with(".toml")
                     && at.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PRESETS_DIR))))
                 && out.len() < MAX_PRINT_FILES
-                && let (Ok(rel), Ok(Some((_, hash)))) =
-                    (path.strip_prefix(root), read_bytes_capped_hashed(&path, MAX_SOURCE_BYTES))
+                && let Ok(rel) = path.strip_prefix(root)
             {
-                out.push((rel.to_string_lossy().replace('\\', "/"), hash));
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                // A file already in (one of `always`) keeps its one slot.
+                if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&rel))
+                    && let Ok(Some((_, hash))) = read_bytes_capped_hashed(&path, MAX_SOURCE_BYTES)
+                {
+                    out.push((rel, hash));
+                }
             }
         }
     }
@@ -759,6 +764,10 @@ mod tests {
             assert!(print.iter().any(|(n, _)| n == name), "{name}");
         }
         assert_eq!(print_hash(&print, "presets/zz.css"), Some(FileHash::Missing));
+        // Found again by the walk, they take no second slot.
+        std::fs::write(dir.path().join("style.css"), "").unwrap();
+        let print = fingerprint(dir.path(), "zz");
+        assert_eq!(print.iter().filter(|(n, _)| n == "style.css" || n == "presets/zz.toml").count(), 2);
     }
 
     #[test]
