@@ -1182,10 +1182,15 @@ fn last_sent_forget(h: isize) {
     }
 }
 
+/// The effective DPI of the screen `h` is on.
+unsafe fn screen_dpi(h: HWND) -> u32 {
+    monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
+}
+
 /// The effective DPI of the screen `h` is on and of the one `target` is on.
 unsafe fn dpi_across(h: HWND, target: &RECT) -> (u32, u32) {
     (
-        monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize),
+        screen_dpi(h),
         monitor_dpi(MonitorFromRect(target, MONITOR_DEFAULTTONEAREST).0 as isize),
     )
 }
@@ -5774,10 +5779,12 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
     // SetWindowPos can land between them (back-to-back retiles in an Add
     // burst, a drop's commit then its retile), and the "insets" are then the
     // move distance: the window would sit that far off its tile until the next
-    // retile. Such a pair is re-read once (the move has landed by then);
-    // still implausible, the target is used uncorrected, a few px off at worst.
+    // retile. Such a pair is re-read once (the move has landed by then), as is
+    // one whose window changed scale meanwhile; still unusable, the target is
+    // used uncorrected, a few px off at worst.
     let max = dpi_px(BORDER_INSET_MAX, border_dpi(hwnd));
     for _ in 0..2 {
+        let before = screen_dpi(hwnd);
         let mut wr = RECT::default();
         if GetWindowRect(hwnd, &mut wr).is_err() {
             return target;
@@ -5785,16 +5792,17 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         let Some(fr) = frame_bounds(hwnd) else {
             return target;
         };
-        if let Some((lp, tp, rp, bp)) = bounded_insets(
+        let insets = bounded_insets(
             fr.left - wr.left,
             fr.top - wr.top,
             wr.right - fr.right,
             wr.bottom - fr.bottom,
             max,
-        ) {
-            // The frame the window will have where it lands.
-            let (from, to) = dpi_across(hwnd, &target);
-            let (lp, tp, rp, bp) = rescaled_insets((lp, tp, rp, bp), from, to);
+        );
+        // The frame the window will have where it lands.
+        let (after, to) = dpi_across(hwnd, &target);
+        if let Some(insets) = insets_at_one_scale(insets, before, after) {
+            let (lp, tp, rp, bp) = rescaled_insets(insets, before, to);
             return RECT {
                 left: target.left - lp,
                 top: target.top - tp,
@@ -5818,7 +5826,7 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         };
         if first {
             log_debug!(
-                "border insets of {:#x} out of 0..={max} px; placed uncorrected",
+                "border insets of {:#x} unusable (0..={max} px, one scale); placed uncorrected",
                 hwnd.0 as isize
             );
         }
@@ -5855,6 +5863,17 @@ const BORDER_REJECTED_CAP: usize = 1024;
 unsafe fn border_dpi(hwnd: HWND) -> u32 {
     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
+}
+
+/// `insets`, if the window was on a screen of one scale (`before`, `after`)
+/// while they were read: a posted move landing in between leaves unknown which
+/// scale they are at.
+fn insets_at_one_scale(
+    insets: Option<(i32, i32, i32, i32)>,
+    before: u32,
+    after: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    insets.filter(|_| before == after)
 }
 
 /// Border insets measured at `from` DPI, as the same window draws them at
@@ -26748,6 +26767,14 @@ mod tests {
         assert_eq!(rescaled_insets((12, 0, 12, 12), 168, 96), (7, 0, 7, 7));
         assert_eq!(rescaled_insets((7, 0, 7, 7), 96, 168), (12, 0, 12, 12));
         assert_eq!(rescaled_insets((7, 1, 7, 7), 96, 96), (7, 1, 7, 7));
+    }
+
+    #[test]
+    fn insets_measured_across_a_scale_change_are_not_used() {
+        let seen = Some((12, 0, 12, 12));
+        assert_eq!(insets_at_one_scale(seen, 168, 168), seen);
+        assert_eq!(insets_at_one_scale(seen, 168, 96), None, "landed mid-read");
+        assert_eq!(insets_at_one_scale(None, 168, 168), None);
     }
 
     #[test]
