@@ -43,6 +43,9 @@ pub struct HotkeyDef {
     pub argument: String,
 }
 
+/// The shipped `focused_border`, #66AAFF (COLORREF).
+pub const DEFAULT_FOCUSED_BORDER: u32 = 0x00FF_AA66;
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -72,6 +75,7 @@ pub struct Config {
     pub unfocused_opacity: f32,    // 0.0-1.0 alpha for unfocused windows (1.0 = off)
     pub border_enabled: bool,      // draw coloured DWM borders (Windows 11)
     pub focused_border: u32,       // COLORREF for the focused window border
+    pub focused_border_accent: bool, // `focused_border = accent`: Windows' instead
     pub unfocused_border: u32,     // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
@@ -224,6 +228,7 @@ pub struct Config {
     pub key_consume_right: u32,  // Alt+<key> scrolling: consume/expel right (default ])
     pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
     pub theme: String,         // popup palette: dark | light | auto (follows Windows)
+    pub accent_windows: bool,  // accent_source = windows: colours left alone take it
     pub acrylic: bool,         // experimental acrylic blur behind the popups
     pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
     pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
@@ -1209,7 +1214,8 @@ impl Config {
             browser: String::new(),
             unfocused_opacity: 0.8,
             border_enabled: true,
-            focused_border: parse_color("#66AAFF", 0x00FFAA66),
+            focused_border: DEFAULT_FOCUSED_BORDER,
+            focused_border_accent: false,
             unfocused_border: parse_color("#223A5E", 0x005E3A22),
             cursor_follows_focus: true,
             focus_follows_mouse: false,
@@ -1355,6 +1361,7 @@ impl Config {
             key_cycle_layout: 0x59,   // Y
             main_key: MainKey::LAlt,
             theme: "dark".to_string(),
+            accent_windows: false,
             acrylic: false,
             bar_floating: false,
             bar_margin: 8,
@@ -1440,6 +1447,40 @@ impl Config {
             accent_fg: self.bar_accent_fg.unwrap_or(accent_fg),
             swatches: base.swatches,
         }
+    }
+
+    /// `r` with the Windows accent `sys` (None = unread) in place of the
+    /// palette's, for `accent_source = windows` or `palette = system`. A
+    /// pinned `accent` wins; the text on it is black or white by its
+    /// luminance unless `accent_fg` is pinned.
+    pub fn with_windows_accent(&self, mut r: BarRoles, sys: Option<u32>) -> BarRoles {
+        let Some(sys) = sys.filter(|_| self.accent_windows || self.bar_palette == "system") else {
+            return r;
+        };
+        if self.bar_accent.is_none() {
+            r.accent = sys;
+        }
+        if self.bar_accent_fg.is_none() {
+            r.accent_fg = text_on(r.accent);
+        }
+        r
+    }
+
+    /// The launcher's and menus' selection (fill, text) over the theme's
+    /// `fill` and `text`, with the Windows accent at `sys`.
+    pub fn popup_accent_pair(&self, fill: u32, text: u32, sys: Option<u32>) -> (u32, u32) {
+        let sys = sys.filter(|_| self.accent_windows && self.popup_accent.is_none());
+        (
+            self.popup_accent.or(sys).unwrap_or(fill),
+            self.popup_accent_fg.or(sys.map(text_on)).unwrap_or(text),
+        )
+    }
+
+    /// Does the focused window's border take the Windows accent? Asked for by
+    /// itself, or by `accent_source` while the border colour is the shipped one.
+    pub fn border_uses_accent(&self) -> bool {
+        self.focused_border_accent
+            || (self.accent_windows && self.focused_border == DEFAULT_FOCUSED_BORDER)
     }
 
     /// The capsule colour `widget_colors` gives `widget` under the roles `r`:
@@ -1790,6 +1831,13 @@ window_anim = glide
 # values: dark | light | auto
 theme = dark
 
+# Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
+# bar and the focused window's border. A colour you set yourself still wins.
+#   astur   = Astur's own blue (default)
+#   windows = the Windows accent colour
+# values: astur | windows
+accent_source = astur
+
 # EXPERIMENTAL: acrylic blur behind the launcher and system menu (frosted-glass
 # look). Uses an undocumented Windows API; if popups render oddly, turn it off.
 # bool
@@ -1819,7 +1867,8 @@ unfocused_opacity = 0.8
 
 # Coloured window borders. Requires Windows 11 (no effect on Windows 10).  bool
 border_enabled = true
-# Border colour of the focused window.    colour
+# Border colour of the focused window; `accent` follows the Windows accent
+# colour.                                 colour | accent
 focused_border = #66AAFF
 # Border colour of unfocused windows.     colour
 unfocused_border = #223A5E
@@ -3182,7 +3231,10 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "border_enabled" => c.border_enabled = parse_bool(v),
-            "focused_border" => c.focused_border = parse_color(v, c.focused_border),
+            "focused_border" => {
+                c.focused_border_accent = v.trim().eq_ignore_ascii_case("accent");
+                c.focused_border = parse_color(v, c.focused_border);
+            }
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
             "focus_follows_mouse" => c.focus_follows_mouse = parse_bool(v),
@@ -3536,6 +3588,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "show_cpu" | "bar_show_cpu" => c.bar_show_cpu = parse_bool(v),
             "show_mem" | "show_memory" | "bar_show_mem" => c.bar_show_mem = parse_bool(v),
             "show_battery" | "bar_show_battery" => c.bar_show_battery = parse_bool(v),
+            "accent_source" => match v.trim().to_ascii_lowercase().as_str() {
+                "windows" => c.accent_windows = true,
+                "astur" => c.accent_windows = false,
+                _ => {}
+            },
             "theme" => {
                 let m = v.trim().to_ascii_lowercase();
                 if matches!(m.as_str(), "dark" | "light" | "auto") {
@@ -3818,6 +3875,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         unfocused_opacity,
         border_enabled,
         focused_border,
+        focused_border_accent,
         unfocused_border,
         cursor_follows_focus,
         focus_follows_mouse,
@@ -3945,6 +4003,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         key_cycle_layout,
         main_key,
         theme,
+        accent_windows,
         acrylic,
         bar_floating,
         bar_margin,
@@ -4007,6 +4066,9 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // which screens reserve one at all.
     diff!(wm: bar_shape, bar_monitors);
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
+    diff!(style: focused_border_accent, accent_windows);
+    diff!(bar: accent_windows);
+    diff!(live: accent_windows);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
@@ -5734,6 +5796,7 @@ outer_gap = 4
             "home",
             "stack",
             "legacy",
+            "windows",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());
@@ -6286,6 +6349,62 @@ floating = true"
                 ("date", "pink")
             ]
         );
+    }
+
+    #[test]
+    fn focused_border_accepts_the_windows_accent() {
+        let c = parse_text("focused_border = Accent");
+        assert!(c.focused_border_accent);
+        // The colour underneath stays, for when the accent is switched off.
+        assert_eq!(c.focused_border, Config::defaults().focused_border);
+        let c = parse_text("focused_border = accent\nfocused_border = #112233");
+        assert!(!c.focused_border_accent);
+        assert_eq!(c.focused_border, 0x0033_2211);
+        assert!(!Config::defaults().focused_border_accent);
+        let mut on = Config::defaults();
+        on.focused_border_accent = true;
+        assert!(reload_groups(&Config::defaults(), &on).style);
+    }
+
+    #[test]
+    fn the_windows_accent_source_reaches_every_surface_left_alone() {
+        let sys = 0x00D4_7800;
+        let off = Config::defaults();
+        assert!(!off.accent_windows);
+        assert_eq!(off.popup_accent_pair(1, 2, Some(sys)), (1, 2));
+        assert_eq!(
+            off.with_windows_accent(off.bar_roles(false), Some(sys))
+                .accent,
+            off.bar_roles(false).accent
+        );
+        assert!(!off.border_uses_accent());
+
+        let on = parse_text("accent_source = Windows");
+        assert!(on.accent_windows);
+        assert_eq!(on.popup_accent_pair(1, 2, Some(sys)), (sys, text_on(sys)));
+        assert_eq!(on.popup_accent_pair(1, 2, None), (1, 2), "unread accent");
+        assert_eq!(
+            on.with_windows_accent(on.bar_roles(false), Some(sys))
+                .accent,
+            sys
+        );
+        assert!(on.border_uses_accent());
+
+        // A colour set by hand wins.
+        let own = parse_text(
+            "accent_source = windows\npopup_accent = #112233\naccent = #445566\nfocused_border = #778899",
+        );
+        assert_eq!(own.popup_accent_pair(1, 2, Some(sys)), (0x0033_2211, 2));
+        assert_eq!(
+            own.with_windows_accent(own.bar_roles(false), Some(sys))
+                .accent,
+            0x0066_5544
+        );
+        assert!(!own.border_uses_accent());
+
+        assert!(parse_text("accent_source = windows\naccent_source = pink").accent_windows);
+        let g = reload_groups(&off, &on);
+        assert!(g.bar && g.style);
     }
 
     #[test]

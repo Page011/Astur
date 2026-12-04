@@ -22,13 +22,14 @@ use astur_config::{
     set_conf_key, text_on, vk_to_key, workspace_label, Action, BarPreset, BarRoles, BindIssue,
     Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar, SystemAction, WindowRule,
     BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS,
-    BAR_WIDGETS, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN,
-    PALETTES, SWATCH_NAMES,
+    BAR_WIDGETS, DEFAULT_FOCUSED_BORDER, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER,
+    MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
     Stroke, Ui,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant, SystemTime};
@@ -81,14 +82,21 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([760.0, 480.0])
-            .with_title("Astur Settings"),
+            .with_title("Astur Settings")
+            // Empty, not absent: with none, eframe puts its own "e" on the
+            // window. The icons are ours to set (`sys::theme_window_icons`).
+            .with_icon(egui::IconData::default()),
         ..Default::default()
     };
     let run = eframe::run_native(
         "Astur Settings",
         options,
         Box::new(|cc| {
+            if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+                sys::theme_window_icons(h.hwnd.get());
+            }
             setup_look(&cc.egui_ctx);
+            sys::repaint_on_colour_change(cc.egui_ctx.clone());
             Ok(Box::new(App::load(paths)))
         }),
     );
@@ -880,11 +888,9 @@ impl App {
     }
 
     fn ui(&mut self, ctx: &egui::Context) {
-        ctx.set_theme(match self.cfg.theme.as_str() {
-            "light" => egui::ThemePreference::Light,
-            "auto" => egui::ThemePreference::System,
-            _ => egui::ThemePreference::Dark,
-        });
+        ctx.set_theme(window_theme(&self.cfg.theme, sys::apps_light()));
+        sys::set_window_light(ctx.theme() == egui::Theme::Light);
+        sync_accent(ctx, sys::accent().filter(|_| self.cfg.accent_windows));
         self.keys(ctx);
         self.tick_trial(ctx, Instant::now());
         self.find = Find {
@@ -1856,6 +1862,7 @@ impl App {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
         section(ui, f, "Theme");
         theme_row(ui, f, &mut c.theme, &d.theme);
+        accent_row(ui, f, &mut c.accent_windows, d.accent_windows);
         section(ui, f, "Windows");
         let cur = dim_pct(c.unfocused_opacity);
         let mut dim = cur;
@@ -1883,13 +1890,22 @@ impl App {
             d.border_enabled,
         );
         when(ui, f, c.border_enabled, |ui, f| {
-            color(
+            let mut v = (c.border_uses_accent(), c.focused_border);
+            row(
                 ui,
                 f,
                 ("Active window's border", "", "focused_border"),
-                &mut c.focused_border,
-                d.focused_border,
+                &mut v,
+                &(c.accent_windows, d.focused_border),
+                |ui, (accent, colour)| {
+                    if !*accent {
+                        color_button(ui, colour);
+                    }
+                    ui.checkbox(accent, "Windows accent")
+                        .on_hover_text("Follow the accent colour set in Windows");
+                },
             );
+            set_border_choice(c, v.0, v.1);
             color(
                 ui,
                 f,
@@ -2145,7 +2161,9 @@ impl App {
     }
 
     fn bar_body(&mut self, ui: &mut Ui) {
-        let roles = self.cfg.bar_roles(!ui.visuals().dark_mode);
+        let roles = self
+            .cfg
+            .with_windows_accent(self.cfg.bar_roles(!ui.visuals().dark_mode), sys::accent());
         let apply = if self.find.on() {
             None
         } else {
@@ -3556,6 +3574,36 @@ fn theme_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
         d,
         &[("dark", "Dark"), ("light", "Light"), ("auto", "System")],
     );
+}
+
+fn accent_row(ui: &mut Ui, f: &mut Find, v: &mut bool, d: bool) {
+    let name = |windows: bool| if windows { "windows" } else { "astur" }.to_string();
+    let mut s = name(*v);
+    seg_row(
+        ui,
+        f,
+        ("Accent colour", "For the launcher, menus, bar, this window and the active window's border. A colour you set yourself still wins.", "accent_source"),
+        &mut s,
+        &name(d),
+        &[("astur", "Astur"), ("windows", "Windows")],
+    );
+    *v = s == "windows";
+}
+
+/// The active border's row, as the user left it: follow the accent, or
+/// `colour`. Under `accent_source = windows` the shipped colour means "not
+/// chosen", so picking it by hand is pinned one step off.
+fn set_border_choice(c: &mut Config, accent: bool, colour: u32) {
+    if accent == c.border_uses_accent() && colour == c.focused_border {
+        return;
+    }
+    let shipped = colour == DEFAULT_FOCUSED_BORDER;
+    c.focused_border_accent = accent && !(c.accent_windows && shipped);
+    c.focused_border = if !accent && c.accent_windows {
+        pin_theme_color(colour, DEFAULT_FOCUSED_BORDER)
+    } else {
+        colour
+    };
 }
 
 fn layout_row(ui: &mut Ui, f: &mut Find, v: &mut String, d: &str) {
@@ -5342,8 +5390,35 @@ fn setup_look(ctx: &egui::Context) {
         s.visuals.menu_corner_radius = CornerRadius::same(8);
         s.visuals.slider_trailing_fill = true;
     });
-    ctx.style_mut_of(egui::Theme::Dark, |s| palette(&mut s.visuals, true));
-    ctx.style_mut_of(egui::Theme::Light, |s| palette(&mut s.visuals, false));
+    paint_looks(ctx, None);
+}
+
+/// This window's theme for `theme`, with Windows' apps mode at `apps_light`.
+/// Never `ThemePreference::System`: seen on Windows 11 26300, what winit
+/// reports lagged one switch behind (dark window under light Windows).
+fn window_theme(theme: &str, apps_light: bool) -> egui::ThemePreference {
+    match theme {
+        "light" => egui::ThemePreference::Light,
+        "auto" if apps_light => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::Dark,
+    }
+}
+
+/// Both themes' colours, with `accent` (COLORREF) in place of Astur's own.
+fn paint_looks(ctx: &egui::Context, accent: Option<u32>) {
+    ctx.style_mut_of(egui::Theme::Dark, |s| palette(&mut s.visuals, true, accent));
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        palette(&mut s.visuals, false, accent)
+    });
+}
+
+/// Repaint the looks when the accent to use changes.
+fn sync_accent(ctx: &egui::Context, accent: Option<u32>) {
+    let id = egui::Id::new("accent");
+    if ctx.data(|d| d.get_temp::<Option<u32>>(id)).flatten() != accent {
+        paint_looks(ctx, accent);
+        ctx.data_mut(|d| d.insert_temp(id, accent));
+    }
 }
 
 fn add_font(fonts: &mut egui::FontDefinitions, name: &str, data: Vec<u8>, family: FontFamily) {
@@ -5358,12 +5433,12 @@ fn add_font(fonts: &mut egui::FontDefinitions, name: &str, data: Vec<u8>, family
         .insert(0, name.to_owned());
 }
 
-/// Windows 11 settings colours over egui's defaults, with Astur's own theme
-/// accent so Settings matches the bar and popups. Text contrast is lifted:
+/// Windows 11 settings colours over egui's defaults, with `accent`, else
+/// Astur's own, so Settings matches the bar and popups. Text contrast is lifted:
 /// egui's dark default labels are ~gray(140) on near-black.
-fn palette(v: &mut egui::Visuals, dark: bool) {
+fn palette(v: &mut egui::Visuals, dark: bool, accent: Option<u32>) {
     let g = Color32::from_gray;
-    let accent = colorref(if dark { BAR_DARK[2] } else { BAR_LIGHT[2] });
+    let accent = colorref(accent.unwrap_or(if dark { BAR_DARK[2] } else { BAR_LIGHT[2] }));
     let [bg, card, edge, field, fg, button, hover] = if dark {
         [g(32), g(43), g(56), g(29), g(242), g(55), g(66)]
     } else {
@@ -6299,6 +6374,10 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("workspace_anim", c.workspace_anim.clone()),
         ("window_anim", c.window_anim.clone()),
         ("theme", c.theme.clone()),
+        (
+            "accent_source",
+            if c.accent_windows { "windows" } else { "astur" }.into(),
+        ),
         ("acrylic", b(c.acrylic)),
         ("popup_font_name", c.popup_font_name.clone()),
         ("popup_font_size", c.popup_font_size.to_string()),
@@ -6314,7 +6393,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("popup_border", opt_hex(c.popup_border)),
         ("unfocused_opacity", format!("{:.2}", c.unfocused_opacity)),
         ("border_enabled", b(c.border_enabled)),
-        ("focused_border", color_to_hex(c.focused_border)),
+        ("focused_border", border_text(c)),
         ("unfocused_border", color_to_hex(c.unfocused_border)),
         ("ignore_classes", c.ignore_classes.join(", ")),
         ("float_classes", c.float_classes.join(", ")),
@@ -6620,6 +6699,15 @@ fn layout_help(name: &str) -> &str {
         }
         "floating" => "Floating: Astur leaves this workspace's windows where you put them.",
         _ => name,
+    }
+}
+
+/// `focused_border` as conf text: its colour, or `accent`.
+fn border_text(c: &Config) -> String {
+    if c.focused_border_accent {
+        "accent".into()
+    } else {
+        color_to_hex(c.focused_border)
     }
 }
 
@@ -8961,7 +9049,7 @@ fn bar_preview(ui: &mut Ui, c: &Config, h: f32) {
     let draw = drawable(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
-    let r = c.bar_roles(light);
+    let r = c.with_windows_accent(c.bar_roles(light), sys::accent());
     let k = |v: i32| v as f32 * PREVIEW;
     let desk = if light {
         Color32::from_rgb(188, 200, 216)
@@ -10058,9 +10146,15 @@ fn scratch_class(command: &str) -> &'static str {
 mod sys {
     use super::{OpenWindow, Pick};
     use std::path::Path;
-    use windows::core::{HSTRING, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, COLORREF, HWND, LPARAM, SIZE};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::OnceLock;
+    use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM, SIZE, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetColorizationColor, DwmGetWindowAttribute, DWMWA_CLOAKED,
+    };
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DeleteDC, DeleteObject,
         EnumFontFamiliesExW, GdiFlush, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject,
@@ -10071,14 +10165,17 @@ mod sys {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
+        RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
@@ -10086,8 +10183,164 @@ mod sys {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, IsWindowVisible, LoadImageW, PostMessageW, GWL_EXSTYLE, GW_OWNER,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+        WS_EX_TOOLWINDOW,
     };
+
+    /// The icons in astur-settings.rc: the black bird (also the exe's icon)
+    /// and the white one.
+    const ICON_BLACK: u16 = 1;
+    const ICON_WHITE: u16 = 2;
+
+    static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static WINDOW_LIGHT: AtomicBool = AtomicBool::new(false);
+
+    /// (small, big) icon: the small one sits on this window's title bar, so it
+    /// follows the window's theme; the big one is the taskbar button and
+    /// Alt+Tab, so it follows the taskbar's. A light surface takes the black
+    /// bird.
+    pub fn icon_ids(window_light: bool, taskbar_light: bool) -> (u16, u16) {
+        let id = |light| if light { ICON_BLACK } else { ICON_WHITE };
+        (id(window_light), id(taskbar_light))
+    }
+
+    /// Give this window the Astur icons and keep them in step with Windows'
+    /// theme. The watcher is a thread of its own because a minimised window
+    /// draws no frames, and its taskbar button is what still shows.
+    pub fn theme_window_icons(hwnd: isize) {
+        WINDOW.store(hwnd, Ordering::Relaxed);
+        apply_window_icons();
+        std::thread::spawn(|| watch_user_key(PERSONALIZE, apply_window_icons));
+    }
+
+    /// Runs `changed` after every write to a value of `path` (under HKCU),
+    /// for good. Blocks: give it its own thread.
+    fn watch_user_key(path: PCWSTR, changed: impl Fn()) {
+        // SAFETY: a key of our own, waited on synchronously and then closed.
+        unsafe {
+            let mut key = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_NOTIFY, &mut key).is_err() {
+                return;
+            }
+            while RegNotifyChangeKeyValue(
+                key,
+                BOOL(0),
+                REG_NOTIFY_CHANGE_LAST_SET,
+                HANDLE::default(),
+                BOOL(0),
+            )
+            .is_ok()
+            {
+                changed();
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    /// The Windows accent colour (COLORREF), as the WM reads it.
+    pub fn accent() -> Option<u32> {
+        let mut argb = 0u32;
+        let mut opaque = BOOL(0);
+        // SAFETY: both out-params point at live locals.
+        unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) }.ok()?;
+        Some(((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF))
+    }
+
+    /// An idle window draws no frames: ask for one when Windows changes its
+    /// accent or its light / dark mode.
+    pub fn repaint_on_colour_change(ctx: eframe::egui::Context) {
+        let mode = ctx.clone();
+        std::thread::spawn(move || watch_user_key(PERSONALIZE, || mode.request_repaint()));
+        std::thread::spawn(move || {
+            watch_user_key(w!("Software\\Microsoft\\Windows\\DWM"), || {
+                ctx.request_repaint()
+            })
+        });
+    }
+
+    /// The window's own theme, told every frame; acts only on a change.
+    pub fn set_window_light(light: bool) {
+        if WINDOW_LIGHT.swap(light, Ordering::Relaxed) != light {
+            apply_window_icons();
+        }
+    }
+
+    const PERSONALIZE: PCWSTR =
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+    fn taskbar_light() -> bool {
+        light(w!("SystemUsesLightTheme"))
+    }
+
+    /// Windows' mode for app windows.
+    pub fn apps_light() -> bool {
+        light(w!("AppsUseLightTheme"))
+    }
+
+    fn light(value: PCWSTR) -> bool {
+        let mut data = 0u32;
+        let mut cb = 4u32;
+        // SAFETY: reads one DWORD into a DWORD. Missing = dark.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PERSONALIZE,
+                value,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut data as *mut u32).cast()),
+                Some(&mut cb),
+            )
+        };
+        read.is_ok() && data == 1
+    }
+
+    fn apply_window_icons() {
+        let hwnd = WINDOW.load(Ordering::Relaxed);
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        // Loaded once, for the window's first DPI, and kept for the process:
+        // [small black, small white, big black, big white].
+        static ICONS: OnceLock<[isize; 4]> = OnceLock::new();
+        // SAFETY: loads this exe's own icon resources and posts the handles,
+        // which live as long as the process.
+        unsafe {
+            let icons = ICONS.get_or_init(|| {
+                let module = GetModuleHandleW(None).unwrap_or_default();
+                let dpi = GetDpiForWindow(hwnd);
+                let load = |id: u16, metric| {
+                    let size = GetSystemMetricsForDpi(metric, dpi);
+                    LoadImageW(
+                        module,
+                        PCWSTR(id as usize as *const u16),
+                        IMAGE_ICON,
+                        size,
+                        size,
+                        LR_DEFAULTCOLOR,
+                    )
+                    .map_or(0, |h| h.0 as isize)
+                };
+                [
+                    load(ICON_BLACK, SM_CXSMICON),
+                    load(ICON_WHITE, SM_CXSMICON),
+                    load(ICON_BLACK, SM_CXICON),
+                    load(ICON_WHITE, SM_CXICON),
+                ]
+            });
+            let (small, big) = icon_ids(WINDOW_LIGHT.load(Ordering::Relaxed), taskbar_light());
+            for (kind, icon) in [
+                (ICON_SMALL, icons[usize::from(small - 1)]),
+                (ICON_BIG, icons[usize::from(big + 1)]),
+            ] {
+                if icon != 0 {
+                    let _ = PostMessageW(hwnd, WM_SETICON, WPARAM(kind as usize), LPARAM(icon));
+                }
+            }
+        }
+    }
 
     /// Astur's marker window, while the window manager runs.
     fn astur_marker() -> Option<HWND> {
@@ -10118,8 +10371,7 @@ mod sys {
     /// Ask the running Astur to restart, as its power menu's Restart Astur
     /// does (the WM's RESTART_MSG). True = asked.
     pub fn restart_astur() -> bool {
-        use windows::Win32::Foundation::WPARAM;
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
         let Some(h) = astur_marker() else {
             return false;
         };
@@ -10471,6 +10723,79 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use astur_config::parse_text;
+
+    #[test]
+    fn the_accent_border_is_written_as_the_word() {
+        let mut c = parse_text("focused_border = #112233");
+        assert_eq!(border_text(&c), "#112233");
+        c.focused_border_accent = true;
+        assert_eq!(border_text(&c), "accent");
+        assert!(parse_text(&format!("focused_border = {}", border_text(&c))).focused_border_accent);
+    }
+
+    #[test]
+    fn the_border_row_sticks_with_either_accent_source() {
+        for source in ["astur", "windows"] {
+            let mut c = parse_text(&format!("accent_source = {source}"));
+            let own = c.focused_border;
+            // Switching it off keeps a colour, even the shipped one.
+            set_border_choice(&mut c, true, own);
+            assert!(c.border_uses_accent(), "{source}");
+            set_border_choice(&mut c, false, own);
+            assert!(!c.border_uses_accent(), "{source}");
+            let text = format!(
+                "accent_source = {source}\nfocused_border = {}",
+                border_text(&c)
+            );
+            assert!(
+                !parse_text(&text).border_uses_accent(),
+                "{source}: after a reload"
+            );
+        }
+        // Reset under the Windows source follows it again.
+        let mut c = parse_text("accent_source = windows\nfocused_border = #112233");
+        let shipped = Config::defaults().focused_border;
+        set_border_choice(&mut c, true, shipped);
+        assert!(c.border_uses_accent() && !c.focused_border_accent);
+    }
+
+    #[test]
+    fn the_window_theme_is_read_from_windows_not_guessed() {
+        use egui::ThemePreference as P;
+        for apps_light in [false, true] {
+            assert_eq!(window_theme("light", apps_light), P::Light);
+            assert_eq!(window_theme("dark", apps_light), P::Dark);
+        }
+        assert_eq!(window_theme("auto", true), P::Light);
+        assert_eq!(window_theme("auto", false), P::Dark);
+    }
+
+    #[test]
+    fn window_icons_contrast_with_their_surface() {
+        // (title bar, taskbar and Alt+Tab): each follows its own surface.
+        assert_eq!(sys::icon_ids(false, false), (WHITE, WHITE));
+        assert_eq!(sys::icon_ids(true, true), (BLACK, BLACK));
+        assert_eq!(sys::icon_ids(true, false), (BLACK, WHITE));
+        assert_eq!(sys::icon_ids(false, true), (WHITE, BLACK));
+    }
+
+    const BLACK: u16 = 1;
+    const WHITE: u16 = 2;
+
+    /// (width, height) of each image in an .ico.
+    fn ico_sizes(ico: &[u8]) -> Vec<(u8, u8)> {
+        (0..ico[4] as usize)
+            .map(|i| (ico[6 + 16 * i], ico[7 + 16 * i]))
+            .collect()
+    }
+
+    #[test]
+    fn the_white_icon_has_every_size_of_the_black_one() {
+        let black = include_bytes!("../../astur/assets/astur.ico");
+        let white = include_bytes!("../../astur/assets/astur-white.ico");
+        assert_eq!(ico_sizes(black), ico_sizes(white));
+        assert_ne!(&black[..], &white[..]);
+    }
 
     /// Two config files in a fresh temp folder; never the user's real ones.
     fn temp_paths(name: &str, wm: &str, nav: &str) -> [PathBuf; 2] {
