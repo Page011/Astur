@@ -5282,6 +5282,7 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
         })
     });
     let pointer = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    let escaped = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     // Where a button is held down.
     let press = ctx.input(|i| i.pointer.press_origin());
     // The held thumbnail's corner (from the grid's) and the slot it is over.
@@ -5355,8 +5356,9 @@ fn layout_picker(ui: &mut Ui, v: &mut String, cycle: Option<&mut Vec<String>>) {
         };
         let resp = ui.interact(rect, id_of(l), sense);
         if let Some((_, _, to)) = lifted {
-            // Escape stops a drag too, with the button still down: no drop.
-            if resp.drag_stopped() && released.is_some() {
+            // Escape stops a drag too, with the button still down or coming
+            // up in the same frame: no drop.
+            if resp.drag_stopped() && released.is_some() && !escaped {
                 dropped = Some((l, to));
                 // One more frame to start gliding into the slot.
                 ctx.request_repaint();
@@ -11028,18 +11030,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn escape_cancels_a_drag() {
-        let mut p = Picker::new();
-        p.drag(0, 2);
-        p.frame(vec![egui::Event::Key {
+    fn escape() -> egui::Event {
+        egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: Default::default(),
-        }]);
+        }
+    }
+
+    #[test]
+    fn escape_cancels_a_drag() {
+        let mut p = Picker::new();
+        p.drag(0, 2);
+        p.frame(vec![escape()]);
         p.frame(vec![button(p.slot(2), false)]);
+        p.frame(Vec::new());
+        assert!(p.cycle.is_empty(), "{:?}", p.cycle);
+    }
+
+    /// Escape and the release can arrive together; egui still says the drag
+    /// stopped.
+    #[test]
+    fn escape_in_the_release_frame_cancels_too() {
+        let mut p = Picker::new();
+        p.drag(0, 2);
+        p.frame(vec![escape(), button(p.slot(2), false)]);
         p.frame(Vec::new());
         assert!(p.cycle.is_empty(), "{:?}", p.cycle);
     }

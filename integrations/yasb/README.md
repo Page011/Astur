@@ -87,8 +87,9 @@ A widget changes a layout over the same connection:
   workspace instead, on any monitor, shown or hidden. Focus does not move and no
   workspace is switched.
 
-The reply has `"success": false` for an unknown workspace or anything else, and
-the change itself arrives as `workspace_updated`.
+The reply has `"success": false` for an unknown workspace or anything else.
+`"success": true` means the command was queued, not that the layout changed (a
+screen may leave in between): the change itself arrives as `workspace_updated`.
 
 Scripts can ask the named pipe instead (`ipc_enabled = true`, whatever the
 status bar is): send `layouts`, read one line, `ok ` followed by this JSON
