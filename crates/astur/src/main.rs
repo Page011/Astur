@@ -1182,6 +1182,31 @@ fn last_sent_forget(h: isize) {
     }
 }
 
+/// The effective DPI of the screen `h` is on.
+unsafe fn screen_dpi(h: HWND) -> u32 {
+    monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
+}
+
+/// The effective DPI of the screen `h` is on and of the one `target` is on.
+unsafe fn dpi_across(h: HWND, target: &RECT) -> (u32, u32) {
+    (
+        screen_dpi(h),
+        monitor_dpi(MonitorFromRect(target, MONITOR_DEFAULTTONEAREST).0 as isize),
+    )
+}
+
+/// How many times a placement is sent. A window that crosses to a screen of
+/// another scale gets WM_DPICHANGED while it moves there, and applies its own
+/// rescaled size over the one asked: it lands in place at the wrong size. A
+/// second, identical request, queued behind the first, finds it there.
+fn placement_sends(from_dpi: u32, to_dpi: u32) -> usize {
+    if from_dpi == to_dpi {
+        1
+    } else {
+        2
+    }
+}
+
 /// Move a window with no activation/zorder side effects (instant tile placement
 /// and the workspace-slide reveal). Posted when async placement is on. Skipped
 /// when the window is already at `r` (placement_unchanged): each move wakes
@@ -1208,19 +1233,22 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
         // the live half keeps the next placement from being skipped.
         sent.insert(h, r);
     }
-    SWP_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _ = SetWindowPos(
-        hwnd_from(h),
-        None,
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        foreign_swp_flags(
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-            ASYNC_WINDOW_POS.load(Ordering::Relaxed),
-        ),
-    );
+    let (from, to) = dpi_across(hwnd_from(h), &r);
+    for _ in 0..placement_sends(from, to) {
+        SWP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let _ = SetWindowPos(
+            hwnd_from(h),
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            foreign_swp_flags(
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
+        );
+    }
 }
 
 // Set by the keyboard hook while the reserved main key (MAIN_VK: Left Alt or
@@ -5751,10 +5779,12 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
     // SetWindowPos can land between them (back-to-back retiles in an Add
     // burst, a drop's commit then its retile), and the "insets" are then the
     // move distance: the window would sit that far off its tile until the next
-    // retile. Such a pair is re-read once (the move has landed by then);
-    // still implausible, the target is used uncorrected, a few px off at worst.
+    // retile. Such a pair is re-read once (the move has landed by then), as is
+    // one whose window changed scale meanwhile; still unusable, the target is
+    // used uncorrected, a few px off at worst.
     let max = dpi_px(BORDER_INSET_MAX, border_dpi(hwnd));
     for _ in 0..2 {
+        let before = screen_dpi(hwnd);
         let mut wr = RECT::default();
         if GetWindowRect(hwnd, &mut wr).is_err() {
             return target;
@@ -5762,13 +5792,17 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         let Some(fr) = frame_bounds(hwnd) else {
             return target;
         };
-        if let Some((lp, tp, rp, bp)) = bounded_insets(
+        let insets = bounded_insets(
             fr.left - wr.left,
             fr.top - wr.top,
             wr.right - fr.right,
             wr.bottom - fr.bottom,
             max,
-        ) {
+        );
+        // The frame the window will have where it lands.
+        let (after, to) = dpi_across(hwnd, &target);
+        if let Some(insets) = insets_at_one_scale(insets, before, after) {
+            let (lp, tp, rp, bp) = rescaled_insets(insets, before, to);
             return RECT {
                 left: target.left - lp,
                 top: target.top - tp,
@@ -5792,7 +5826,7 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         };
         if first {
             log_debug!(
-                "border insets of {:#x} out of 0..={max} px; placed uncorrected",
+                "border insets of {:#x} unusable (0..={max} px, one scale); placed uncorrected",
                 hwnd.0 as isize
             );
         }
@@ -5829,6 +5863,25 @@ const BORDER_REJECTED_CAP: usize = 1024;
 unsafe fn border_dpi(hwnd: HWND) -> u32 {
     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
+}
+
+/// `insets`, if the window was on a screen of one scale (`before`, `after`)
+/// while they were read: a posted move landing in between leaves unknown which
+/// scale they are at.
+fn insets_at_one_scale(
+    insets: Option<(i32, i32, i32, i32)>,
+    before: u32,
+    after: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    insets.filter(|_| before == after)
+}
+
+/// Border insets measured at `from` DPI, as the same window draws them at
+/// `to`, rounded to the nearest pixel.
+fn rescaled_insets(insets: (i32, i32, i32, i32), from: u32, to: u32) -> (i32, i32, i32, i32) {
+    let (from, to) = (from.max(1) as i32, to as i32);
+    let at = |v: i32| (v * to + from / 2) / from;
+    (at(insets.0), at(insets.1), at(insets.2), at(insets.3))
 }
 
 /// The border insets (left, top, right, bottom) when every one is a plausible
@@ -26700,6 +26753,28 @@ mod tests {
             foreign_swp_flags(park, true).0 & !SWP_ASYNCWINDOWPOS.0,
             park.0
         );
+    }
+
+    #[test]
+    fn a_placement_onto_another_scale_is_sent_twice() {
+        assert_eq!(placement_sends(168, 96), 2, "the app rescales on the way");
+        assert_eq!(placement_sends(96, 168), 2);
+        assert_eq!(placement_sends(168, 168), 1);
+    }
+
+    #[test]
+    fn border_insets_follow_a_window_to_its_new_scale() {
+        assert_eq!(rescaled_insets((12, 0, 12, 12), 168, 96), (7, 0, 7, 7));
+        assert_eq!(rescaled_insets((7, 0, 7, 7), 96, 168), (12, 0, 12, 12));
+        assert_eq!(rescaled_insets((7, 1, 7, 7), 96, 96), (7, 1, 7, 7));
+    }
+
+    #[test]
+    fn insets_measured_across_a_scale_change_are_not_used() {
+        let seen = Some((12, 0, 12, 12));
+        assert_eq!(insets_at_one_scale(seen, 168, 168), seen);
+        assert_eq!(insets_at_one_scale(seen, 168, 96), None, "landed mid-read");
+        assert_eq!(insets_at_one_scale(None, 168, 168), None);
     }
 
     #[test]
