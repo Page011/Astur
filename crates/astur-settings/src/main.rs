@@ -889,7 +889,9 @@ impl App {
 
     fn ui(&mut self, ctx: &egui::Context) {
         ctx.set_theme(window_theme(&self.cfg.theme, sys::apps_light()));
-        sys::set_window_light(ctx.theme() == egui::Theme::Light);
+        let light = ctx.theme() == egui::Theme::Light;
+        sys::set_window_light(light);
+        theme_title_bar(ctx, light);
         sync_accent(ctx, sys::accent().filter(|_| self.cfg.accent_windows));
         self.keys(ctx);
         self.tick_trial(ctx, Instant::now());
@@ -5681,6 +5683,20 @@ fn window_theme(theme: &str, apps_light: bool) -> egui::ThemePreference {
     }
 }
 
+/// Have the native title bar match the window's theme, which is what the small
+/// icon on it is chosen by; left alone it follows Windows. Sent on a change.
+fn theme_title_bar(ctx: &egui::Context, light: bool) {
+    let id = egui::Id::new("title_bar_light");
+    if ctx.data(|d| d.get_temp::<bool>(id)) != Some(light) {
+        ctx.data_mut(|d| d.insert_temp(id, light));
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light {
+            egui::SystemTheme::Light
+        } else {
+            egui::SystemTheme::Dark
+        }));
+    }
+}
+
 /// Both themes' colours, with `accent` (COLORREF) in place of Astur's own.
 fn paint_looks(ctx: &egui::Context, accent: Option<u32>) {
     ctx.style_mut_of(egui::Theme::Dark, |s| palette(&mut s.visuals, true, accent));
@@ -10425,7 +10441,7 @@ mod sys {
     use super::{OpenWindow, Pick};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::{w, HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, BOOL, COLORREF, HANDLE, HWND, LPARAM, SIZE, WPARAM,
@@ -10580,6 +10596,10 @@ mod sys {
             return;
         }
         let hwnd = HWND(hwnd as *mut _);
+        // The UI thread and the registry watcher both come here: one at a time
+        // from reading the theme to posting, or the older icons can land last.
+        static APPLYING: Mutex<()> = Mutex::new(());
+        let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
         // Loaded once, for the window's first DPI, and kept for the process:
         // [small black, small white, big black, big white].
         static ICONS: OnceLock<[isize; 4]> = OnceLock::new();
@@ -11718,6 +11738,34 @@ mod tests {
         assert!(write_atomic(&dir, "x").is_err());
         assert!(!dir.with_file_name("sub.tmp").exists());
         assert!(dir.is_dir());
+    }
+
+    /// The native title bar, where the small icon sits, must be told the
+    /// theme too: left alone it follows Windows.
+    #[test]
+    fn the_title_bar_takes_the_window_theme() {
+        let paths = temp_paths(
+            "caption",
+            "theme = light
+",
+            "",
+        );
+        let mut app = App::load(paths);
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        let told = |app: &mut App| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+            let root = &out.viewport_output[&egui::ViewportId::ROOT];
+            let themes = root.commands.iter().filter_map(|c| match c {
+                egui::ViewportCommand::SetTheme(t) => Some(*t),
+                _ => None,
+            });
+            themes.collect::<Vec<_>>()
+        };
+        assert_eq!(told(&mut app), [egui::SystemTheme::Light]);
+        assert_eq!(told(&mut app), [], "once");
+        app.cfg.theme = "dark".into();
+        assert_eq!(told(&mut app), [egui::SystemTheme::Dark]);
     }
 
     #[test]

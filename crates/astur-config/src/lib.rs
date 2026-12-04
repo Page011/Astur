@@ -1862,7 +1862,8 @@ window_anim = glide
 theme = dark
 
 # Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
-# bar and the focused window's border. A colour you set yourself still wins.
+# bar and the focused window's border. A colour you set yourself still wins; for
+# the border that is any colour but the shipped #66AAFF.
 #   astur   = Astur's own blue (default)
 #   windows = the Windows accent colour
 # values: astur | windows
@@ -2917,16 +2918,20 @@ pub fn pin_theme_color(c: u32, legacy_default: u32) -> u32 {
 /// Parse a #RRGGBB hex string into a Win32 COLORREF (0x00BBGGRR). Falls back to
 /// `fallback` on any malformed input.
 fn parse_color(v: &str, fallback: u32) -> u32 {
+    parse_hex(v).unwrap_or(fallback)
+}
+
+/// A #RRGGBB hex string as a COLORREF; None on any malformed input.
+fn parse_hex(v: &str) -> Option<u32> {
     let s = v.trim().trim_start_matches('#');
-    if s.len() == 6 {
-        if let Ok(rgb) = u32::from_str_radix(s, 16) {
-            let r = (rgb >> 16) & 0xFF;
-            let g = (rgb >> 8) & 0xFF;
-            let b = rgb & 0xFF;
-            return (b << 16) | (g << 8) | r;
-        }
+    if s.len() != 6 {
+        return None;
     }
-    fallback
+    let rgb = u32::from_str_radix(s, 16).ok()?;
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    Some((b << 16) | (g << 8) | r)
 }
 
 /// Resolve a config file path: the `env` override, else <Astur folder>\<name>.
@@ -3281,8 +3286,12 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             }
             "border_enabled" => c.border_enabled = parse_bool(v),
             "focused_border" => {
-                c.focused_border_accent = v.trim().eq_ignore_ascii_case("accent");
-                c.focused_border = parse_color(v, c.focused_border);
+                if v.trim().eq_ignore_ascii_case("accent") {
+                    c.focused_border_accent = true;
+                } else if let Some(colour) = parse_hex(v) {
+                    c.focused_border_accent = false;
+                    c.focused_border = colour;
+                }
             }
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
@@ -6465,6 +6474,21 @@ floating = true"
         let mut on = Config::defaults();
         on.focused_border_accent = true;
         assert!(reload_groups(&Config::defaults(), &on).style);
+    }
+
+    #[test]
+    fn a_malformed_focused_border_keeps_the_last_choice() {
+        let c = parse_text(
+            "focused_border = accent
+focused_border = #xyz",
+        );
+        assert!(c.focused_border_accent);
+        let c = parse_text(
+            "focused_border = #112233
+focused_border = #xyz",
+        );
+        assert!(!c.focused_border_accent);
+        assert_eq!(c.focused_border, 0x0033_2211);
     }
 
     #[test]
