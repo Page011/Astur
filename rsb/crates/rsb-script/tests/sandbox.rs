@@ -105,6 +105,22 @@ fn chunk_names_never_hold_a_host_path() {
 }
 
 #[test]
+fn a_built_in_loaded_again_keeps_its_lines_and_errors() {
+    // The second instance loads the bytecode the first one compiled.
+    let mut h = Harness::new();
+    h.builtin("widgets/bi.luau", &widget("error('nope')"));
+    h.builtin("widgets/syn.luau", "local x = (\n");
+    h.start(&[(1, "bi"), (2, "bi"), (3, "syn")]);
+    for id in [1, 2] {
+        assert_eq!(plate_of(&h, id), "RSB ERROR - builtin/bi.luau:5 nope; restarting - check its settings in bar.toml");
+    }
+    assert_eq!(
+        plate_of(&h, 3),
+        "RSB ERROR - builtin/syn.luau:2 Expected identifier when parsing expression, got <eof>; restarting - check its settings in bar.toml"
+    );
+}
+
+#[test]
 fn require_inside_the_folder_works_and_outside_is_refused() {
     let mut h = Harness::new();
     h.user("widgets/my/lib/x.luau", "return { v = 41 }");
@@ -122,6 +138,20 @@ fn require_inside_the_folder_works_and_outside_is_refused() {
     assert!(plate_of(&h, 3).contains("use \"@rsb\" or a path starting with"), "{}", plate_of(&h, 3));
     assert!(plate_of(&h, 4).contains("use \"@rsb\""), "{}", plate_of(&h, 4));
     assert!(plate_of(&h, 5).contains("cycle"), "{}", plate_of(&h, 5));
+}
+
+#[test]
+fn a_user_file_is_only_ever_loaded_as_source() {
+    // Luau does not check bytecode, so a user file that is bytecode never reaches it, as a widget or a module.
+    let bc = String::from_utf8(mlua::prelude::LuaCompiler::new().compile("return 1").unwrap()).unwrap();
+    let mut h = Harness::new();
+    h.user("widgets/bc.luau", &bc);
+    h.user("widgets/my/bc.luau", &bc);
+    h.user("widgets/my/w.luau", &widget("local x = require('./bc') return nil"));
+    h.start(&[(1, "bc"), (2, "my/w")]);
+    for id in [1, 2] {
+        assert!(plate_of(&h, id).contains("binary chunk"), "{}", plate_of(&h, id));
+    }
 }
 
 #[test]
@@ -367,12 +397,12 @@ fn memory_in_a_vm_is_bounded_by_the_total() {
 }
 
 #[test]
-fn setup_has_its_own_fifty_ms_budget() {
+fn setup_has_its_own_hundred_ms_budget() {
     let mut h = Harness::new();
     let took =
         timed(&mut h, 1, "slowsetup", &widget("local t = os.clock() while os.clock() - t < 0.2 do end return nil"));
-    assert_eq!(plate_of(&h, 1), "STOPPED - slowsetup ran over 50 ms while loading; fix it and save");
-    assert!(took < Duration::from_millis(80), "{took:?}");
+    assert_eq!(plate_of(&h, 1), "STOPPED - slowsetup ran over 100 ms while loading; fix it and save");
+    assert!(took < Duration::from_millis(130), "{took:?}");
 }
 
 #[test]

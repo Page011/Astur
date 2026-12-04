@@ -75,6 +75,7 @@ pub fn main_with(args: Vec<String>) -> ExitCode {
         args::Cmd::Send(command) => cli::send(command),
         args::Cmd::Status { json } => cli::status(*json),
         args::Cmd::Eject(widget) => cli::eject(&paths::config_dir(parsed.config_dir.as_deref()), widget),
+        args::Cmd::EjectPreset(preset) => cli::eject_preset(&paths::config_dir(parsed.config_dir.as_deref()), preset),
         args::Cmd::Types => cli::types(&paths::config_dir(parsed.config_dir.as_deref())),
         args::Cmd::Render(opts) => render_cmd::run(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), opts),
         args::Cmd::Timeline(opts) => timeline_run::run(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), opts),

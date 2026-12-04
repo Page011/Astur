@@ -1387,7 +1387,7 @@ fn require(
     let Some((chunk, src)) = found else {
         return Err(rt(format!("module '{spec}' not found")));
     };
-    let f = lua.load(src.as_str()).set_name(format!("={chunk}")).into_function()?;
+    let f = sh.load_chunk(lua, &src, format!("={chunk}"), chunk.starts_with("builtin/"))?;
     let loader = load.borrow().clone().ok_or_else(|| rt("the runtime is not ready"))?;
     if let Some(i) = sh.st.borrow_mut().instances.get_mut(&inst) {
         i.loading.push(resolved.clone());

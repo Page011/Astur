@@ -1,6 +1,6 @@
 [package]
 name = "astur-settings"
-version = "2.5.0"
+version = "3.0.0"
 edition = "2021"
 description = "Astur settings GUI — friendly editor for astur.conf / navbar.conf"
 license = "Apache-2.0"
@@ -16,6 +16,8 @@ embed-resource = "2"
 [dependencies]
 astur-config = { path = "../astur-config" }
 eframe = "0.31"
+# The WM's version: reads the replies of `rsb settings`.
+serde_json = "1"
 
 # The WM's version, so nothing new is downloaded. Only what the pickers need:
 # installed fonts, browsers and App Paths, the open windows, a font sample,

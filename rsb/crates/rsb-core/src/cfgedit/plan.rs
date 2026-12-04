@@ -27,7 +27,7 @@ pub type Derive<'a> = &'a dyn Fn(Color, &AccentSurfaces) -> AccentSet;
 /// A checked change.
 #[derive(Clone, Debug)]
 enum Norm {
-    Preset(&'static str),
+    Preset(String),
     UnsetPreset,
     Position { bar: String, value: &'static str },
     Height { bar: String, value: u32 },
@@ -494,7 +494,7 @@ impl<'a> Run<'a> {
                 self.live_notice(&edit);
                 self.bar_what.push(format!("preset {} -> {name}", eff.cfg.preset));
                 self.preset_changed = true;
-                self.preset_expect = Some((*name).to_string());
+                self.preset_expect = Some(name.clone());
             }
             Norm::UnsetPreset => {
                 let eff = self.eff()?;
@@ -809,10 +809,10 @@ fn norm_from(f: &Option<FromRef>) -> Result<Option<FromSel>, SettingsError> {
     })
 }
 
-fn norm_op(op: &Op, bar_names: &[String]) -> Result<Norm, SettingsError> {
+fn norm_op(op: &Op, bar_names: &[String], ctx: &PlanContext<'_>) -> Result<Norm, SettingsError> {
     match op {
         Op::Set { key, value } => match validate::parse_key(key, bar_names)? {
-            Key::Preset => Ok(Norm::Preset(validate::preset(key, value)?)),
+            Key::Preset => Ok(Norm::Preset(validate::preset(key, value, &|n| (ctx.preset_toml)(n).is_some())?)),
             Key::Accent => Ok(Norm::Accent(validate::accent(key, value)?)),
             Key::Bar { bar, key: BarKey::Position } => {
                 Ok(Norm::Position { bar, value: validate::position(key, value)? })
@@ -897,7 +897,7 @@ pub(crate) fn plan(
     let css_start = css_orig.clone().unwrap_or_else(|| template(ConfigFile::StyleCss));
     let names: Vec<String> =
         load_eff(&bar_start, ctx).map(|e| e.cfg.bars.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
-    let norms: Vec<Norm> = ops.iter().map(|o| norm_op(o, &names)).collect::<Result<_, _>>()?;
+    let norms: Vec<Norm> = ops.iter().map(|o| norm_op(o, &names, ctx)).collect::<Result<_, _>>()?;
     if ctx.reset && !norms.iter().any(|n| matches!(n, Norm::Preset(_))) {
         return Err(SettingsError::new(ErrorCode::BadUsage, "reset goes with setting a preset")
             .with_next("use set preset <name> with reset"));
@@ -937,7 +937,7 @@ pub(crate) fn plan(
         zone_or_float_touched: false,
         before,
     };
-    let preset_wanted = norms.iter().rev().find_map(|n| if let Norm::Preset(p) = n { Some(*p) } else { None });
+    let preset_wanted = norms.iter().rev().find_map(|n| if let Norm::Preset(p) = n { Some(p.clone()) } else { None });
     for n in &norms {
         run.apply(n)?;
         if ctx.reset && matches!(n, Norm::Preset(_)) {
@@ -947,7 +947,7 @@ pub(crate) fn plan(
     finish(run, preset_wanted, norms)
 }
 
-fn finish(mut run: Run<'_>, preset_wanted: Option<&'static str>, norms: Vec<Norm>) -> Result<Plan, SettingsError> {
+fn finish(mut run: Run<'_>, preset_wanted: Option<String>, norms: Vec<Norm>) -> Result<Plan, SettingsError> {
     let ctx = run.ctx;
     let before = run.before.take();
     let mut files: Vec<FilePlan> = Vec::new();
@@ -961,7 +961,7 @@ fn finish(mut run: Run<'_>, preset_wanted: Option<&'static str>, norms: Vec<Norm
         })?;
         if let Some(before) = before.as_ref() {
             verify_bar(before, &after, &run)?;
-            if let Some(to) = preset_wanted {
+            if let Some(to) = preset_wanted.as_deref() {
                 preset_switch = Some(switch_report(before, &after, to, &run, ctx));
             }
         }

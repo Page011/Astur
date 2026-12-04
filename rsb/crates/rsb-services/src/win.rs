@@ -2,15 +2,20 @@
 //! strings, user and session identity.
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// A kernel handle closed on drop. Kernel handles are process-wide, so
 /// moving one to another thread is sound.
@@ -126,6 +131,38 @@ pub(crate) fn current_sid_string() -> Result<String, String> {
     token_sid_string(&Owned(token))
 }
 
+/// The DACL of `sddl` as Windows writes it back, through the same text conversion
+/// as a live object's DACL. A SID with an SDDL alias comes back as the alias (the
+/// built-in Administrator, RID 500, as `LA`), so tests compare like with like.
+#[doc(hidden)]
+pub fn canonical_dacl(sddl: &str) -> Result<String, String> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: a valid string in; the descriptor is LocalAlloc'd and freed below.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None)
+    }
+    .map_err(|e| format!("parse {sddl}: {e}"))?;
+    let mut text = PWSTR::null();
+    // SAFETY: `sd` is live; `text` receives a LocalAlloc'd string.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )
+    };
+    // SAFETY: frees the descriptor allocated above, once.
+    unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    converted.map_err(|e| format!("print {sddl}: {e}"))?;
+    // SAFETY: `text` is a valid NUL-terminated string until freed below.
+    let out = unsafe { text.to_string() }.map_err(|e| e.to_string());
+    // SAFETY: frees the string allocated by the conversion, once.
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    out
+}
+
 /// How a process relates to us.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Peer {
@@ -186,6 +223,29 @@ mod tests {
     fn the_user_sid_has_the_usual_shape() {
         let sid = current_sid_string().expect("a SID");
         assert!(sid.starts_with("S-1-5-"), "{}", sid.len());
+    }
+
+    #[test]
+    fn a_dacl_for_the_built_in_administrator_compares_as_windows_prints_it() {
+        // What a RID-500 runner reads back from its own pipe, on any machine.
+        use windows::Win32::Security::{Authorization::ConvertStringSidToSidW, PSID};
+        let mut sid = PSID::default();
+        // SAFETY: a valid string in; `sid` is LocalAlloc'd and freed below.
+        unsafe { ConvertStringSidToSidW(&HSTRING::from("LA"), &mut sid) }.unwrap();
+        let mut text = PWSTR::null();
+        // SAFETY: `sid` is live; `text` is LocalAlloc'd and freed below.
+        unsafe { ConvertSidToStringSidW(sid, &mut text) }.unwrap();
+        // SAFETY: `text` is a valid NUL-terminated string until freed below.
+        let numeric = unsafe { text.to_string() }.unwrap();
+        // SAFETY: both were allocated above and are freed once.
+        unsafe {
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(sid.0)));
+        }
+        assert!(numeric.ends_with("-500"), "{numeric}");
+        assert_eq!(canonical_dacl(&format!("D:P(A;;FA;;;{numeric})")).unwrap(), "D:P(A;;FA;;;LA)");
+        let plain = "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)";
+        assert_eq!(canonical_dacl(plain).unwrap(), plain);
     }
 
     #[test]

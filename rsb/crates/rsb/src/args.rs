@@ -21,7 +21,9 @@ usage:
                                open, close or toggle the popup with that name on the monitor
                                under the pointer (toggle when left out)
   rsb eject <widget>           copy a built-in widget into widgets\\ so you can change it
-  rsb types                    write types\\rsb.d.luau for luau-lsp
+  rsb eject --preset <preset>  copy a built-in preset into presets\\custom.toml and .css to
+                               change everything about it (then: preset = \"custom\")
+  rsb types                   write types\\rsb.d.luau for luau-lsp
   rsb render --out <file.png> [--width N] [--scale S] [--theme dark|light]
              [--preset NAME] [--live] [--wait-ms N]
                                draw the bar to a PNG without a window (sample data;
@@ -70,6 +72,8 @@ pub enum Cmd {
         json: bool,
     },
     Eject(String),
+    /// `eject --preset`: a built-in preset copied as the user's own.
+    EjectPreset(String),
     Types,
     Render(RenderOpts),
     /// `render --timeline`: a scripted run with no window, captured to pictures.
@@ -140,6 +144,9 @@ pub struct RunOpts {
     pub probe_ui: bool,
     pub fake_services: bool,
     pub fake_glazewm: bool,
+    /// `--wm-port <port>`: the port of the window manager's GlazeWM WebSocket, when not 6123. Astur passes its
+    /// own when it starts the bar. A normal run: it gates nothing.
+    pub wm_port: Option<u16>,
     pub service_storm: Option<(f64, f64)>,
     pub simulate_taskbar_created: Vec<u64>,
     pub simulate_dpi: Vec<(u64, u32)>,
@@ -259,6 +266,11 @@ fn parse_run_flag(opts: &mut RunOpts, flag: &str, next: &mut dyn FnMut() -> Opti
         "--probe-ui" => opts.probe_ui = true,
         "--fake-services" => opts.fake_services = true,
         "--fake-glazewm" => opts.fake_glazewm = true,
+        "--wm-port" => {
+            let v = value(flag)?;
+            let port = v.parse::<u16>().ok().filter(|p| *p != 0);
+            opts.wm_port = Some(port.ok_or_else(|| format!("{flag}: '{v}' is not a port (1 to 65535)"))?);
+        }
         "--service-storm" => {
             let v = value(flag)?;
             let (hz, secs) = v.split_once(':').ok_or_else(|| format!("{flag}: use <hz>:<secs>"))?;
@@ -565,8 +577,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             done(Cmd::Send(cmd))
         }
         Some("eject") => match &rest[1..] {
+            [flag, preset] if flag == "--preset" => done(Cmd::EjectPreset(preset.clone())),
             [name] => done(Cmd::Eject(name.clone())),
-            _ => Err("usage: rsb eject <widget>".into()),
+            _ => Err("usage: rsb eject <widget> | rsb eject --preset <preset>".into()),
         },
         Some("types") if rest.len() == 1 => done(Cmd::Types),
         Some("types") => Err("usage: rsb types".into()),
@@ -747,6 +760,7 @@ mod tests {
         assert_eq!(p(&["eject", "clock"]).unwrap().cmd, Cmd::Eject("clock".into()));
         assert!(p(&["eject"]).is_err());
         assert!(p(&["eject", "a", "b"]).is_err());
+        assert_eq!(p(&["eject", "--preset", "glass"]).unwrap().cmd, Cmd::EjectPreset("glass".into()));
         assert_eq!(p(&["types"]).unwrap().cmd, Cmd::Types);
         assert!(p(&["types", "x"]).is_err());
         assert!(p(&["frobnicate"]).unwrap_err().contains("unknown command 'frobnicate'"));
@@ -858,6 +872,18 @@ mod tests {
         assert!(p(&["--simulate-theme", "100:grey"]).is_err());
         assert!(p(&["--service-storm", "20:5"]).unwrap_err().contains("--fake-services"));
         assert!(p(&["--test-script-stall", "nocolon"]).is_err());
+    }
+
+    #[test]
+    fn wm_port_is_a_normal_run_on_another_port() {
+        let o = run(&["--wm-port", "7000"]);
+        assert_eq!(o.wm_port, Some(7000));
+        assert!(!o.gated, "the real services stay real");
+        assert_eq!(run(&[]).wm_port, None);
+        for bad in ["0", "65536", "x", "-1"] {
+            assert!(p(&["--wm-port", bad]).unwrap_err().contains("1 to 65535"), "{bad}");
+        }
+        assert!(p(&["--wm-port"]).unwrap_err().contains("needs a value"));
     }
 
     #[test]

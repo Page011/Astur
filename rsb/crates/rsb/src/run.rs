@@ -241,7 +241,10 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             MonitorInfo { index: 0, handle: 0, device: String::new(), primary: false, rect, work: rect, dpi }
         })
         .collect();
-    let mut ui = match Ui::new(UiOptions { probe: opts.probe_ui, extra_monitors }) {
+    // The port this bar looks for the window manager on (6123 is the
+    // workspaces service's default), where Astur can read it.
+    let hidden_title = opts.wm_port.unwrap_or(6123).to_string();
+    let mut ui = match Ui::new(UiOptions { probe: opts.probe_ui, extra_monitors, hidden_title }) {
         Ok(ui) => ui,
         Err(e) => {
             log::error!("cannot create the UI: {e}");
@@ -270,11 +273,13 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             config_dir: config_dir.clone(),
             dark,
             world: world.clone(),
-            glaze_url: glaze.as_ref().map(FakeGlazeServer::url),
+            glaze_url: (glaze.as_ref().map(FakeGlazeServer::url))
+                .or_else(|| opts.wm_port.map(|p| format!("ws://127.0.0.1:{p}"))),
             test_stall: opts.test_script_stall.as_ref().map(|(w, _)| w.clone()),
             gate: selection.map(|s| Gate::new(s, Arc::clone(&stats))),
             images: Some(engine::ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),
             observe: None,
+            offline: false,
         },
         Box::new(UiSink { tx: ui_tx.clone(), waker: waker.clone() }),
     );

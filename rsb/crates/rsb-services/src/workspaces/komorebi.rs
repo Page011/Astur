@@ -472,6 +472,6 @@ mod tests {
         let sddl = pipe_dacl(&pipe);
         let sid = current_sid_string().unwrap();
         // Protected (no inherited entries), one allow entry, our user; Windows writes GENERIC_ALL as FA.
-        assert_eq!(sddl, format!("D:P(A;;FA;;;{sid})"));
+        assert_eq!(sddl, crate::canonical_dacl(&format!("D:P(A;;FA;;;{sid})")).unwrap());
     }
 }

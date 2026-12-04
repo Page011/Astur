@@ -256,7 +256,7 @@ fn conflicts(sheet: &Stylesheet, first_line: u32, last_line: u32) -> Conflicts {
             let own = &*pos.file == "style.css";
             if own && pos.line >= first_line && pos.line <= last_line {
                 block_spec = Some(rule.spec);
-            } else if own || !(&*pos.file == crate::css::BASE_SHEET || &*pos.file == crate::css::PRESET_SHEET) {
+            } else if own || !(&*pos.file == crate::css::BASE_SHEET || crate::css::is_preset_sheet(&pos.file)) {
                 // A file that style.css imports comes before the whole of style.css.
                 let earlier = !own || pos.line < first_line;
                 let at = format!("{}:{}:{}", pos.file, pos.line, pos.col);

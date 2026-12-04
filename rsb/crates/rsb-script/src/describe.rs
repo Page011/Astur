@@ -105,7 +105,9 @@ fn load(source: &str) -> Result<LoadedSpec, String> {
             Ok(VmState::Continue)
         }
     });
-    let chunk = lua.load(source).set_name("=widget").into_function().map_err(fail)?;
+    // Text only: Luau does not check bytecode.
+    let chunk =
+        lua.load(source).set_name("=widget").set_mode(mlua::chunk::ChunkMode::Text).into_function().map_err(fail)?;
     let thread = lua.create_thread(chunk).map_err(fail)?;
     thread.sandbox().map_err(fail)?;
     let returned: MultiValue = thread.resume(()).map_err(fail)?;
@@ -493,6 +495,13 @@ mod tests {
             assert!(err.contains(why), "{src}: {err}");
             assert!(!err.contains('\n'), "{err}");
         }
+    }
+
+    #[test]
+    fn bytecode_is_refused() {
+        let bc = String::from_utf8(mlua::prelude::LuaCompiler::new().compile("return 1").unwrap()).unwrap();
+        let err = widget("x", &bc).unwrap_err();
+        assert!(err.contains("binary chunk"), "{err}");
     }
 
     #[test]

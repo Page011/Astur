@@ -20,9 +20,10 @@ use astur_config::{
     key_to_vk, layout_step, parse_chord, parse_gaps, parse_hotkeys, parse_into,
     parse_launcher_entries, parse_pair, parse_system_actions, parse_window_rules, pin_theme_color,
     set_conf_key, text_on, vk_to_key, workspace_label, Action, BarPreset, BarRoles, BindIssue,
-    Config, HotkeyDef, LauncherEntry, Level, MainKey, SystemAction, WindowRule, BAR_ACTIONS,
-    BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS, BAR_WIDGETS, LAYOUTS,
-    MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
+    Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar, SystemAction, WindowRule,
+    BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS,
+    BAR_WIDGETS, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN,
+    PALETTES, SWATCH_NAMES,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
@@ -83,14 +84,22 @@ fn main() -> eframe::Result {
             .with_title("Astur Settings"),
         ..Default::default()
     };
-    eframe::run_native(
+    let run = eframe::run_native(
         "Astur Settings",
         options,
         Box::new(|cc| {
             setup_look(&cc.egui_ctx);
             Ok(Box::new(App::load(paths)))
         }),
-    )
+    );
+    // The window is gone: RSB changes still queued go out now, and what the
+    // page would have said about them is told in a box. Astur's own files are
+    // written, so the lock goes first: a new Settings may open meanwhile.
+    drop(lock);
+    if let Some(said) = rsb_flush() {
+        sys::tell(&said);
+    }
+    run
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -755,7 +764,8 @@ impl App {
     }
 
     /// Stamp a bar preset's keys into the config as one undoable change, and
-    /// show Astur's bar (Home's Quick setup offers a style with the bar off).
+    /// pick Astur's own bar (Home's Quick setup offers a style while another
+    /// bar, or none, is picked).
     /// The first time each session navbar.conf is copied to navbar.conf.bak
     /// first, so the bar as it was before stays one file copy away.
     fn apply_preset(&mut self, p: &BarPreset) {
@@ -780,7 +790,7 @@ impl App {
             self.backed_up = true;
         }
         self.cfg = stamp(&self.cfg, p);
-        self.cfg.bar_enabled = true;
+        self.cfg.status_bar = Some(StatusBar::Legacy);
         self.commit();
     }
 
@@ -928,8 +938,11 @@ impl App {
             if self.read_error.is_none() && !(wm.is_empty() && nav.is_empty()) {
                 self.write();
             }
-        } else if let Some(wait) = self.settle(Instant::now(), busy) {
-            ctx.request_repaint_after(wait);
+        } else {
+            if let Some(wait) = self.settle(Instant::now(), busy) {
+                ctx.request_repaint_after(wait);
+            }
+            rsb_next(ctx, busy);
         }
     }
 
@@ -991,6 +1004,9 @@ impl App {
                     self.query.clear();
                     // A key chip left listening would wake up on return.
                     ui.ctx().data_mut(|d| d.remove::<egui::Id>(capture_id()));
+                    // Nor may a popup of the page left (egui closes one only
+                    // when its widget runs), or busy() holds every write.
+                    ui.memory_mut(|m| m.close_popup());
                 }
             }
             ui.add_space(12.0);
@@ -1031,7 +1047,7 @@ impl App {
                 if self.applied != self.session
                     && ui
                         .button("Undo all")
-                        .on_hover_text("Undo all changes from this session")
+                        .on_hover_text("Undo all changes to Astur's settings from this session")
                         .clicked()
                 {
                     self.undo_all();
@@ -1238,13 +1254,13 @@ impl App {
         if review {
             self.page = Page::Troubleshooting;
         }
-        // The bar preset in use, if the bar is one exactly ("" = its own).
-        let bar_now = if self.cfg.bar_enabled {
-            (BAR_PRESETS.iter())
+        // With Astur's own bar, its preset if it is one exactly ("" = its
+        // own style); else the status_bar value.
+        let bar_now = match self.cfg.bar_choice() {
+            StatusBar::Legacy => (BAR_PRESETS.iter())
                 .find(|p| preset_diff(&self.cfg, &stamp(&self.cfg, p)).is_empty())
-                .map_or("", |p| p.name)
-        } else {
-            "off"
+                .map_or("", |p| p.name),
+            other => other.name(),
         };
         let (mut preset, mut all_keys) = (None, false);
         let launcher = format!("App launcher ({}Space)", mk(&self.cfg));
@@ -1257,7 +1273,7 @@ impl App {
             note(ui, "The basics, one click each. Every change applies at once, and Undo (Ctrl+Z) takes it back.");
             theme_row(ui, f, &mut c.theme, &d.theme);
             layout_row(ui, f, &mut c.layout, &d.layout);
-            preset = bar_style_row(ui, f, bar_now, &mut c.bar_enabled);
+            preset = bar_style_row(ui, f, bar_now, &mut c.status_bar);
             toggle(
                 ui,
                 f,
@@ -1290,7 +1306,6 @@ impl App {
             section(ui, f, "Quick switches");
             for (meta, v, dv) in [
                 ((TILE_LABEL, tile.as_str(), "start_tiled"), &mut c.start_tiled, d.start_tiled),
-                (("Status bar", "Workspaces, the window title and system stats on your screens (which ones: Status bar page).", "enabled"), &mut c.bar_enabled, d.bar_enabled),
                 ((launcher.as_str(), "Search apps, files, sums and the web.", "launcher_enabled"), &mut c.launcher_enabled, d.launcher_enabled),
                 (("Focus follows mouse", "Pointing at a window makes it the active one, no click needed.", "focus_follows_mouse"), &mut c.focus_follows_mouse, d.focus_follows_mouse),
             ] {
@@ -2083,35 +2098,30 @@ impl App {
     fn bar(&mut self, ui: &mut Ui) {
         let (c, f) = (&mut self.cfg, &mut self.find);
         section(ui, f, "Bar");
-        let now = match (c.bar_enabled, c.yasb_enabled) {
-            (true, _) => "astur",
-            (false, true) => "yasb",
-            _ => "none",
-        };
+        // Writes status_bar only: 2.5 still finds its bar in the old keys.
+        let now = c.bar_choice().name();
         let mut which = now.to_string();
         seg_row(
             ui,
             f,
             (
                 "Status bar",
-                "Astur's own bar, YASB showing Astur's workspaces, or no bar.",
-                "enabled, yasb_enabled",
+                "RSB, Astur's own bar from 2.5 (Legacy), YASB showing Astur's workspaces, or no bar.",
+                "status_bar",
             ),
             &mut which,
-            "astur",
-            &[("astur", "Astur bar"), ("yasb", "YASB"), ("none", "No bar")],
+            StatusBar::Rsb.name(), // a new install's
+            &[("legacy", "Legacy"), ("rsb", "RSB"), ("yasb", "YASB"), ("none", "No bar")],
         );
         if which != now {
-            c.bar_enabled = which == "astur";
-            if which != "astur" {
-                c.yasb_enabled = which == "yasb";
-            }
+            c.status_bar = StatusBar::from_name(&which);
         }
+        let choice = c.bar_choice();
         let mut go_yasb = false;
         if !f.on() {
-            if c.bar_enabled {
+            if choice == StatusBar::Legacy {
                 card(ui, |ui| bar_preview(ui, c, 40.0));
-            } else if c.yasb_enabled {
+            } else if choice == StatusBar::Yasb {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("YASB shows Astur's workspaces once it is set up under")
@@ -2124,12 +2134,13 @@ impl App {
         if go_yasb {
             self.page = Page::Integrations;
         }
-        // The rest is Astur's own bar: greyed while another is chosen. Not
-        // while searching (a hit's page heading must stay clickable).
-        if self.cfg.bar_enabled || self.find.on() {
+        if choice == StatusBar::Rsb {
+            rsb_section(ui, &mut self.find);
+        }
+        // The rest is Astur's own bar: only while it is picked, and to a
+        // search (its settings stay findable).
+        if choice == StatusBar::Legacy || self.find.on() {
             self.bar_body(ui);
-        } else {
-            ui.add_enabled_ui(false, |ui| self.bar_body(ui));
         }
     }
 
@@ -2984,13 +2995,16 @@ impl App {
             &mut c.yasb_enabled,
             d.yasb_enabled,
         );
-        when(ui, f, c.yasb_enabled, |ui, f| {
+        // Also with RSB or YASB as the status bar, which turn the server on
+        // whatever the switch says (RSB follows the port by itself).
+        let serving = c.workspace_server();
+        when(ui, f, serving, |ui, f| {
             row(
                 ui,
                 f,
                 (
                     "Port",
-                    "Default 6123. Choose a free port and use the same one in YASB.",
+                    "Default 6123. Choose a free port and use the same one in YASB; RSB follows it by itself.",
                     "yasb_port",
                 ),
                 &mut c.yasb_port,
@@ -3035,7 +3049,7 @@ impl App {
                     });
                 ui.label("3. Add astur_workspaces to your bar's widgets.left list. In that bar's window_flags, set windows_app_bar: true to reserve space for YASB.");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("4. Reload YASB, then turn off Astur's own bar on the");
+                    ui.label("4. Reload YASB, then pick YASB on the");
                     go_bar = ui.link("Status bar").clicked();
                     ui.label("page.");
                 });
@@ -3790,17 +3804,19 @@ fn scratch_window_row(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config) {
     }
 }
 
-/// Home's bar style: a preset by name (`now`: the one the bar is, "" for its
-/// own, "off" for no bar), or no bar. Returns the preset to apply, which
-/// also turns the bar on.
+/// Home's bar: RSB, a preset of Astur's own bar, or no bar. `now` is the
+/// preset Astur's own bar is ("" for its own style), else the status_bar
+/// value. Returns the preset to apply, which also picks Astur's own bar.
 fn bar_style_row(
     ui: &mut Ui,
     f: &mut Find,
     now: &str,
-    bar_on: &mut bool,
+    bar: &mut Option<StatusBar>,
 ) -> Option<&'static BarPreset> {
     let shown = match now {
-        "off" => "No bar",
+        "rsb" => "RSB",
+        "yasb" => "YASB",
+        "none" => "No bar",
         "" => "Your own style",
         n => BAR_PRESETS
             .iter()
@@ -3810,14 +3826,19 @@ fn bar_style_row(
     let mut apply = None;
     let meta = (
         "Status bar style",
-        "The bar with your workspaces, the clock and more. The Status bar page has previews, which screens show it and every detail.",
-        "enabled, palette, shape",
+        "The bar with your workspaces, the clock and more: RSB, a style of Astur's own bar from 2.5 (Legacy), or none. The Status bar page has every detail.",
+        "status_bar, palette, shape",
     );
-    if row_core(ui, f, meta, now != BAR_PRESETS[0].name, false, |ui| {
+    if row_core(ui, f, meta, now != "rsb", false, |ui| {
         egui::ComboBox::from_id_salt("home-bar-style")
             .selected_text(shown)
             .width(ui.available_width().min(300.0))
             .show_ui(ui, |ui| {
+                if ui.selectable_label(now == "rsb", "RSB").clicked() {
+                    *bar = Some(StatusBar::Rsb);
+                }
+                ui.separator();
+                ui.label(RichText::new("Legacy").color(sub(ui)));
                 for p in BAR_PRESETS {
                     if ui
                         .selectable_label(now == p.name, p.label)
@@ -3828,12 +3849,12 @@ fn bar_style_row(
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(now == "off", "No bar").clicked() {
-                    *bar_on = false;
+                if ui.selectable_label(now == "none", "No bar").clicked() {
+                    *bar = Some(StatusBar::Off);
                 }
             });
     }) {
-        apply = BAR_PRESETS.first();
+        *bar = Some(StatusBar::Rsb);
     }
     apply
 }
@@ -6349,6 +6370,12 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("ipc_allow_launch", b(c.ipc_allow_launch)),
         ("yasb_enabled", b(c.yasb_enabled)),
         ("yasb_port", c.yasb_port.to_string()),
+        // Empty (Undo back to a file without one) reads as no line: the old
+        // keys decide, as in a file from before 3.0.
+        (
+            "status_bar",
+            c.status_bar.map_or("", StatusBar::name).to_string(),
+        ),
         ("foreground_lock_disable", b(c.foreground_lock_disable)),
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
@@ -6371,7 +6398,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("key_consume_right", vk_to_key(c.key_consume_right)),
     ];
     let mut nav_updates: Vec<(&str, String)> = vec![
-        ("enabled", b(c.bar_enabled)),
+        // Not `enabled`: status_bar picks the bar, and 2.5's switch stays as
+        // it was so going back to 2.5 finds its bar.
         ("height", c.bar_height.to_string()),
         ("bottom", b(c.bar_bottom)),
         ("padding", c.bar_padding.to_string()),
@@ -6667,6 +6695,706 @@ fn slider<N: egui::emath::Numeric>(
     range: std::ops::RangeInclusive<N>,
 ) -> egui::Slider<'_> {
     egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits)
+}
+
+// ---- RSB -----------------------------------------------------------------------
+
+/// What the RSB section and its worker share: the last `rsb settings get`
+/// reply (or why there is none), whether to read again, changes not sent yet
+/// (`None`: back to the preset's), whether a call runs, what the last change
+/// said, the pass the section was last drawn in, and the gallery: drawn for
+/// a (light scheme, scale in %), and the one wanted now.
+struct Rsb {
+    get: Option<Result<serde_json::Value, String>>,
+    reread: bool,
+    edits: Vec<(String, Option<String>)>,
+    running: bool,
+    said: Option<String>,
+    drawn: u64,
+    gallery: Option<(GalleryKey, Result<Gallery, String>)>,
+    want: GalleryKey,
+    /// The file versions (a reply's `files`) the queued changes were picked
+    /// on, sent as their `--expect` (`rsb_next_expect`).
+    expect: Option<serde_json::Value>,
+    /// The window had the focus last frame: coming back to it reads again,
+    /// as the person may have edited RSB's files meanwhile.
+    focused: bool,
+    /// Draw the gallery again (a preset of the person's own was just made).
+    regallery: bool,
+}
+
+type GalleryKey = (bool, u32);
+
+/// What the section shows that does not change while it is open: the
+/// presets with their pictures, and the built-in widgets (name, title).
+type Gallery = (Vec<Preset>, Vec<(String, String)>);
+
+/// A preset of `rsb settings presets`: name, title, description, picture,
+/// and whether it is the person's own (`presets\<name>.toml`).
+type Preset = (String, String, String, Option<egui::TextureHandle>, bool);
+
+/// rsb.exe is a console program: started with this, no console flashes.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
+    get: None,
+    reread: false,
+    edits: Vec::new(),
+    running: false,
+    said: None,
+    drawn: 0,
+    gallery: None,
+    want: (false, 100),
+    expect: None,
+    focused: false,
+    regallery: false,
+});
+
+/// RSB's own settings, read and changed through `rsb settings` (RSB's
+/// docs/settings.md). ponytail: the first bar only, as every preset has one;
+/// a file with more bars changes the others by hand.
+fn rsb_section(ui: &mut Ui, f: &mut Find) {
+    section(ui, f, "RSB");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut guard = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    let s = &mut *guard;
+    // Back on the page, or back in the window: read again, the files may
+    // have changed meanwhile.
+    let focused = ui.ctx().input(|i| i.focused);
+    s.reread |= s.drawn.wrapping_add(1) != pass || (focused && !s.focused);
+    (s.drawn, s.focused) = (pass, focused);
+    // The scheme the bar shows now (it follows Windows), and the scale that
+    // draws a 1280 px bar at the width of a card here: sharp pictures.
+    let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
+    let fit = ((ui.available_width() - 24.0) / 1280.0).min(1.0);
+    let scale = (ui.ctx().pixels_per_point() * fit).clamp(0.5, 4.0);
+    s.want = (light, (scale * 20.0).round() as u32 * 5);
+    let pending = |key: &str| {
+        (s.edits.iter().rev())
+            .find(|e| e.0 == key)
+            .and_then(|e| e.1.clone())
+    };
+    let (hits, mut changes) = (f.hits, Vec::new());
+    match &s.get {
+        None if !f.on() => note(ui, "Reading RSB's settings\u{2026}"),
+        Some(Err(e)) if !f.on() => warn_note(ui, e),
+        Some(Ok(v)) => {
+            // The preset in use, as the cards show it: a change not sent yet counts.
+            let now = pending("preset").or_else(|| v["preset"]["value"].as_str().map(Into::into));
+            if !f.on() {
+                if let Some(name) = rsb_presets_ui(ui, &s.gallery, now.as_deref()) {
+                    changes.push(("preset".to_string(), Some(name)));
+                }
+            }
+            let bar = &v["bars"][0];
+            // A file that does not parse gives no values: say so, never guess.
+            match bar["name"].as_str() {
+                None if !f.on() => warn_note(ui, &rsb_broken(v, "bar.toml")),
+                None => {}
+                Some(name) => {
+                    let user = |k: &str| bar[k]["source"] == "user";
+                    let key = format!("bar.{name}.position");
+                    let rsb = bar["position"]["value"].as_str().unwrap_or("top");
+                    let mut pos = pending(&key).unwrap_or_else(|| rsb.to_string());
+                    let was = pos.clone();
+                    let meta = ("Position", "The edge of the screen RSB sits on.", "");
+                    let opts = [("top", "Top"), ("bottom", "Bottom")];
+                    if row_core(ui, f, meta, user("position"), false, |ui| {
+                        seg(ui, &mut pos, &opts)
+                    }) {
+                        changes.push((key, None));
+                    } else if pos != was {
+                        changes.push((key, Some(pos)));
+                    }
+                    let key = format!("bar.{name}.height");
+                    let rsb = bar["height"]["value"].as_i64().unwrap_or(36);
+                    let mut h = pending(&key).and_then(|v| v.parse().ok()).unwrap_or(rsb);
+                    let was = h;
+                    let meta = ("Height", "In pixels at 100% scaling.", "");
+                    if row_core(ui, f, meta, user("height"), false, |ui| {
+                        ui.add(slider(&mut h, 16..=128).suffix(" px"));
+                    }) {
+                        changes.push((key, None));
+                    } else if h != was {
+                        changes.push((key, Some(h.to_string())));
+                    }
+                }
+            }
+            // The scheme the bar shows now. One accent is set for both: RSB
+            // derives each scheme's shades.
+            let accent = &v["colors"]["accent"][if light { "light" } else { "dark" }];
+            if v["colors"].is_null() {
+                if !f.on() {
+                    warn_note(ui, &rsb_broken(v, "style.css"));
+                }
+            } else if let Some(rsb) = accent["value"].as_str() {
+                let key = "color.accent".to_string();
+                let shown = pending(&key);
+                let shown = shown.as_deref().unwrap_or(rsb);
+                // A see-through #rrggbbaa shows as its colour.
+                let mut c = hex_colorref(shown.get(..7).unwrap_or(shown)).unwrap_or(0);
+                let was = c;
+                let meta = (
+                    "Accent colour",
+                    "RSB works out readable shades of it for dark and light.",
+                    "",
+                );
+                if row_core(ui, f, meta, accent["source"] == "user", false, |ui| {
+                    color_button(ui, &mut c)
+                }) {
+                    changes.push((key, None));
+                } else if c != was {
+                    changes.push((key, Some(color_to_hex(c))));
+                }
+            }
+            if let (Some(dir), Some((_, Ok((_, widgets))))) = (v["config_dir"].as_str(), &s.gallery)
+            {
+                let meta = (
+                    "Customise a widget",
+                    "Copies a built-in widget's file into RSB's folder for you to edit; the bar picks up each save, and deleting the copy goes back to the built-in.",
+                    "",
+                );
+                row_core(ui, f, meta, false, false, |ui| {
+                    egui::ComboBox::from_id_salt("rsb-eject")
+                        .selected_text("Choose a widget")
+                        .width(ui.available_width().min(300.0))
+                        .show_ui(ui, |ui| {
+                            for (name, title) in widgets {
+                                if ui.selectable_label(false, title).clicked() {
+                                    rsb_eject(ui.ctx(), name, dir);
+                                }
+                            }
+                        });
+                });
+            }
+            if let (Some(dir), Some((_, Ok((presets, _))))) = (v["config_dir"].as_str(), &s.gallery)
+            {
+                // One preset of the person's own: made from the one in use,
+                // or opened once it is there (custom first, a broken one too).
+                let mut own: Vec<&String> = presets.iter().filter(|p| p.4).map(|p| &p.0).collect();
+                own.sort_by_key(|n| *n != "custom");
+                let own = own.first().map(|n| n.to_string());
+                let meta = (
+                    "Your own preset",
+                    "Copies the preset in use into RSB's folder as Custom: every colour, gap and shape of it, for you to change. The bar picks up each save; the other presets stay as shipped.",
+                    "",
+                );
+                row_core(ui, f, meta, false, false, |ui| match &own {
+                    Some(name) => {
+                        if ui.button("Open its files").clicked() {
+                            let file = Path::new(dir).join("presets").join(format!("{name}.toml"));
+                            explorer_select(&file);
+                        }
+                    }
+                    None => {
+                        if ui.button("Make my own").clicked() {
+                            rsb_make_own(ui.ctx(), now.as_deref().unwrap_or("default"), dir);
+                        }
+                    }
+                });
+            }
+            // To a search too, when it found one of these rows.
+            if let Some(said) = s.said.as_ref().filter(|_| !f.on() || f.hits > hits) {
+                warn_note(ui, said);
+            }
+            if !f.on() {
+                note(
+                    ui,
+                    "Undo covers Astur's own settings, not RSB's: a row's reset arrow puts back the preset's value.",
+                );
+                if let Some(dir) = v["config_dir"].as_str() {
+                    ui.add_space(4.0);
+                    if ui.button("Open RSB folder").clicked() {
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for (key, value) in changes {
+        s.edits.retain(|e| e.0 != key);
+        s.edits.push((key, value));
+    }
+}
+
+/// Why RSB gives no values from `file` (it does not parse), for the page.
+fn rsb_broken(get: &serde_json::Value, file: &str) -> String {
+    let e = &get["files"][file]["error"];
+    match (e["at"].as_str(), e["message"].as_str()) {
+        (Some(at), Some(message)) => format!(
+            "{at}: {message}. Fix it there (Open RSB folder) to change these settings here."
+        ),
+        _ => format!("RSB could not read {file}."),
+    }
+}
+
+/// RSB's presets, a card a row as the Legacy ones, each with RSB's own
+/// picture of it (`now`: the one in use). Returns the preset to switch to.
+fn rsb_presets_ui(
+    ui: &mut Ui,
+    gallery: &Option<(GalleryKey, Result<Gallery, String>)>,
+    now: Option<&str>,
+) -> Option<String> {
+    let presets = match gallery {
+        None => return None,
+        Some((_, Err(e))) => {
+            warn_note(ui, e);
+            return None;
+        }
+        Some((_, Ok((presets, _)))) => presets,
+    };
+    let mut apply = None;
+    for (name, title, description, picture, _) in presets {
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            if let Some(t) = picture {
+                let size = t.size_vec2() / ui.ctx().pixels_per_point();
+                ui.add(egui::Image::new((t.id(), size)).max_width(ui.available_width()));
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 100.0;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(w);
+                        ui.label(RichText::new(title).family(semibold()));
+                        ui.label(RichText::new(description).small().color(sub(ui)));
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if now == Some(name.as_str()) {
+                        ui.label(RichText::new("In use").color(sub(ui)));
+                    } else if ui.button("Apply").clicked() {
+                        apply = Some(name.clone());
+                    }
+                });
+            });
+        });
+    }
+    ui.add_space(6.0);
+    apply
+}
+
+/// `rsb settings presets`, a picture of each as a texture (`preview` draws
+/// them; RSB keeps them in its cache), and the built-in widgets of `rsb
+/// settings widgets`. Worker threads only.
+fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Gallery, String> {
+    let presets = rsb_settings(&["presets".into()])?;
+    let theme = if light { "light" } else { "dark" };
+    // `--width` is in pixels and `--scale` enlarges the bar inside it, so a
+    // bar 1280 px wide drawn at `scale` takes 1280 * scale pixels.
+    let scale = scale as f32 / 100.0;
+    let width = (1280.0 * scale).round().to_string();
+    let words = ["preview", "--all", "--theme", theme, "--width", &width];
+    let mut args: Vec<String> = words.map(String::from).to_vec();
+    args.extend(["--scale".into(), scale.to_string()]);
+    // No pictures (a draw failed, a timeout) still leaves the cards to pick.
+    let previews = rsb_settings(&args).unwrap_or_default();
+    let picture = |name: &str| {
+        let all = previews["previews"].as_array()?;
+        let path = all.iter().find(|p| p["name"] == name)?["path"].as_str()?;
+        let png = eframe::icon_data::from_png_bytes(&std::fs::read(path).ok()?).ok()?;
+        let size = [png.width as usize, png.height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &png.rgba);
+        let options = egui::TextureOptions::LINEAR;
+        Some(ctx.load_texture(format!("rsb preset {name}"), image, options))
+    };
+    let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
+    let all = presets["presets"].as_array().into_iter().flatten();
+    let presets = all
+        .map(|p| {
+            let name = text(p, "name");
+            let picture = picture(&name);
+            let own = p["source"] == "user";
+            let description = match p["error"].as_str() {
+                Some(e) => format!("Not working: {e}"),
+                None => text(p, "description"),
+            };
+            (name, text(p, "title"), description, picture, own)
+        })
+        .collect();
+    // No list (an old rsb.exe, say) only leaves "Customise a widget" empty.
+    let widgets = rsb_settings(&["widgets".into()]).unwrap_or_default();
+    let builtin = (widgets["widgets"].as_array().into_iter().flatten())
+        .filter(|w| w["source"] == "builtin")
+        .map(|w| (text(w, "name"), text(w, "title")))
+        .collect();
+    Ok((presets, builtin))
+}
+
+/// "Customise a widget": `rsb eject <widget>` copies a built-in widget, and
+/// the helpers it uses, into the widgets folder, never over a file there.
+/// Then Explorer shows the copy (this one, or one made before), and RSB's
+/// own words go under the rows. On a worker.
+fn rsb_eject(ctx: &egui::Context, widget: &str, dir: &str) {
+    let (ctx, widget) = (ctx.clone(), widget.to_string());
+    let file = Path::new(dir)
+        .join("widgets")
+        .join(format!("{widget}.luau"));
+    std::thread::spawn(move || {
+        let (_, said) = rsb_run(&["eject", &widget]);
+        if file.exists() {
+            explorer_select(&file);
+        }
+        RSB.lock().unwrap_or_else(PoisonError::into_inner).said = Some(said);
+        ctx.request_repaint();
+    });
+}
+
+/// Runs `rsb.exe <args>` (beside this exe, no console) and gives whether it
+/// did it and what it said: its output, or why it refused, without the
+/// "rsb: " in front.
+fn rsb_run(args: &[&str]) -> (bool, String) {
+    use std::os::windows::process::CommandExt;
+    let out = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe.with_file_name("rsb.exe"))
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    });
+    match out {
+        Ok(o) => {
+            let ok = o.status.success();
+            let text = if ok { o.stdout } else { o.stderr };
+            let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
+            (ok, text.trim().trim_start_matches("rsb: ").to_string())
+        }
+        Err(e) => (false, format!("RSB could not be started: {e}")),
+    }
+}
+
+/// Explorer with `file` selected.
+fn explorer_select(file: &Path) {
+    use std::os::windows::process::CommandExt;
+    let select = format!("/select,\"{}\"", file.display());
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(select)
+        .spawn();
+}
+
+/// "Make my own": `rsb eject --preset <from>` copies the preset in use into
+/// `presets\custom.toml` and `custom.css`, never over a file there. Then the
+/// bar switches to it, the gallery is drawn again with its card, Explorer
+/// shows the sheet, and RSB's own words go under the rows. On a worker.
+fn rsb_make_own(ctx: &egui::Context, from: &str, dir: &str) {
+    let (ctx, from) = (ctx.clone(), from.to_string());
+    let file = Path::new(dir).join("presets").join("custom.css");
+    std::thread::spawn(move || {
+        let (made, said) = rsb_run(&["eject", "--preset", &from]);
+        if made {
+            explorer_select(&file);
+        }
+        let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+        // Switch to it only while the preset copied is still the one in use:
+        // a card picked meanwhile wins.
+        let in_use = match s.edits.iter().rev().find(|e| e.0 == "preset") {
+            Some(e) => e.1.clone(),
+            None => (s.get.as_ref().and_then(|g| g.as_ref().ok()))
+                .and_then(|v| v["preset"]["value"].as_str().map(String::from)),
+        };
+        if made && in_use.as_deref().unwrap_or("default") == from {
+            s.edits.push(("preset".into(), Some("custom".into())));
+        }
+        s.regallery |= made;
+        s.said = Some(said);
+        ctx.request_repaint();
+    });
+}
+
+/// Starts the next `rsb settings` call on a worker, one at a time: the oldest
+/// change not sent yet once no gesture is on (a drag, a held key, the colour
+/// picker open), else a `get` while the section is on screen and needs one.
+/// Every frame, so a change still goes out after the page is left.
+fn rsb_next(ctx: &egui::Context, busy: bool) {
+    let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    if s.running {
+        return;
+    }
+    let edit = if busy {
+        if !s.edits.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        None
+    } else {
+        s.edits.first().cloned()
+    };
+    let stale = s.regallery || gallery_stale(s.gallery.as_ref(), s.want, s.reread);
+    let args = match &edit {
+        Some(edit) => rsb_args(&s, edit),
+        None if (s.get.is_none() || s.reread || stale) && s.drawn == ctx.cumulative_pass_nr() => {
+            vec!["get".into()]
+        }
+        None => return,
+    };
+    let gallery = (edit.is_none() && stale).then_some(s.want);
+    s.regallery &= gallery.is_none();
+    s.running = true;
+    s.reread = false;
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let gallery = gallery.map(|key| (key, rsb_gallery(&ctx, key)));
+        let reply = rsb_settings(&args);
+        // After a change, read again: the page shows what RSB has now.
+        let get = match edit {
+            Some(_) => rsb_settings(&["get".into()]),
+            None => reply.clone(),
+        };
+        let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(edit) = &edit {
+            if s.edits.first() == Some(edit) {
+                s.edits.remove(0);
+            }
+            s.said = rsb_said(&reply);
+            // `unset color.accent` removes only the colours block: an accent
+            // of the person's own in style.css stays, so say where it is.
+            let kept = (reply.as_ref()).is_ok_and(|r| r["files"]["style.css"]["written"] == false);
+            if edit.0 == "color.accent" && edit.1.is_none() && kept {
+                s.said = Some(
+                    "Your own line in style.css sets the accent: change it there (Open RSB folder)."
+                        .into(),
+                );
+            }
+            if let Some(kept) = reply.as_ref().ok().and_then(rsb_kept) {
+                s.said = Some(
+                    s.said
+                        .take()
+                        .map_or(kept.clone(), |said| format!("{kept}\n{said}")),
+                );
+            }
+        }
+        if let Some(gallery) = gallery {
+            s.gallery = Some(gallery);
+        }
+        // Refused, or no fresh read: what is still queued was picked against
+        // files RSB no longer has, so it goes, and the page shows RSB's values.
+        if reply.is_err() || get.is_err() {
+            s.edits.clear();
+        }
+        let wrote = edit.as_ref().and(reply.as_ref().ok());
+        s.expect = rsb_next_expect(
+            s.expect.take(),
+            !s.edits.is_empty(),
+            wrote,
+            get.as_ref().ok(),
+        );
+        s.get = Some(get);
+        s.running = false;
+        ctx.request_repaint();
+    });
+}
+
+/// Whether the gallery is drawn again: none yet, for another scheme or size,
+/// or on a read (`reread`): a preset of the person's own may have come, gone
+/// or changed meanwhile. RSB's cache keeps every picture that did not change.
+fn gallery_stale(
+    gallery: Option<&(GalleryKey, Result<Gallery, String>)>,
+    want: GalleryKey,
+    reread: bool,
+) -> bool {
+    reread || gallery.is_none_or(|(key, _)| *key != want)
+}
+
+/// The versions the next change is checked against, after a call. Nothing
+/// queued: those of the fresh read (none if it failed). After a write: that
+/// write's own. Else, a read that came while changes waited: unchanged, as
+/// they were picked on the page before it, and a hand edit since must be
+/// refused, not overwritten.
+fn rsb_next_expect(
+    was: Option<serde_json::Value>,
+    queued: bool,
+    wrote: Option<&serde_json::Value>,
+    read: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (queued, wrote) {
+        (false, _) => read.map(|r| r["files"].clone()),
+        (true, Some(w)) => Some(w["files"].clone()),
+        (true, None) => was,
+    }
+}
+
+/// The words for one change, with the file versions it was picked on as
+/// `--expect`: a hand edit made since is refused, not overwritten.
+fn rsb_args(s: &Rsb, (key, value): &(String, Option<String>)) -> Vec<String> {
+    let mut args = match value {
+        Some(v) => vec!["set".into(), key.clone(), v.clone()],
+        None => vec!["unset".into(), key.clone()],
+    };
+    if let Some(files) = &s.expect {
+        for file in ["bar.toml", "style.css"] {
+            if let Some(hash) = files[file]["hash"].as_str() {
+                args.extend(["--expect".into(), format!("{file}={hash}")]);
+            }
+        }
+    }
+    args
+}
+
+/// After the window has gone: what is still queued goes out now, once the
+/// call running (if any) has ended, without waiting for the bar to show it.
+/// Returns what the page would have said about these last changes.
+fn rsb_flush() -> Option<String> {
+    let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    let (said, read) = {
+        let s = lock();
+        if s.edits.is_empty() {
+            return None;
+        }
+        (s.said.clone(), matches!(s.get, Some(Ok(_))))
+    };
+    // The running call is bounded by its own 5 s limits; the cap is only for
+    // a worker that died. Never ahead of it: it may hold the head change.
+    let start = Instant::now();
+    while lock().running && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut s = lock();
+    let mut tell: Vec<String> = s
+        .said
+        .clone()
+        .filter(|now| Some(now) != said.as_ref())
+        .into_iter()
+        .collect();
+    // A read that failed meanwhile dropped the queue, as in the page.
+    if let (true, Some(Err(e))) = (read, &s.get) {
+        tell.push(format!("RSB's last changes were not saved: {e}"));
+    }
+    while let Some(edit) = s.edits.first().cloned() {
+        let mut args = rsb_args(&s, &edit);
+        args.push("--no-wait".into());
+        s.edits.remove(0);
+        let reply = rsb_settings(&args);
+        tell.extend(rsb_said(&reply));
+        match reply {
+            // The next change is checked against this write's versions.
+            Ok(reply) => s.expect = Some(reply["files"].clone()),
+            // The rest was picked on files RSB no longer has, as in the page.
+            Err(_) => {
+                match s.edits.len() {
+                    0 => {}
+                    1 => tell.push("The RSB change after it was not saved either.".into()),
+                    n => tell.push(format!(
+                        "The {n} RSB changes after it were not saved either."
+                    )),
+                }
+                break;
+            }
+        }
+    }
+    (!tell.is_empty()).then(|| tell.join("\n"))
+}
+
+/// `rsb.exe settings <args>`: the reply, or what to tell the person. The
+/// rsb.exe beside this exe, with no console window and 5 s to answer (RSB's
+/// docs/settings.md, "Calling from a settings page"). Worker threads only.
+fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("rsb.exe");
+    if !exe.exists() {
+        return Err("rsb.exe is not in Astur's folder, so RSB's settings cannot be shown.".into());
+    }
+    let mut child = Command::new(&exe)
+        .arg("settings")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("RSB could not be started: {e}"))?;
+    // Read while it runs: a full pipe would stall it.
+    let mut out = child.stdout.take().expect("stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        text
+    });
+    let start = Instant::now();
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("RSB did not answer within 5 seconds.".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = reader.join().unwrap_or_default();
+    let reply: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|_| format!("RSB's answer was not understood: {}", text.trim()))?;
+    if reply["ok"] == true {
+        Ok(reply)
+    } else if reply["error"]["code"] == "elevated" {
+        // RSB's own words blame the bar, which runs without admin rights:
+        // it is this window, opened by an Astur running as administrator.
+        Err("Astur Settings runs as administrator here (it was opened by Astur running as administrator), and RSB takes no changes from an administrator. Change them in RSB's files (Open RSB folder), or run Astur without administrator rights.".into())
+    } else {
+        let message = reply["error"]["message"].as_str();
+        Err(message.unwrap_or("RSB refused the change.").to_string())
+    }
+}
+
+/// What a change said that a person should see: a refusal, or the notices
+/// RSB's docs/settings.md lists for a page (others belong in a log).
+fn rsb_said(reply: &Result<serde_json::Value, String>) -> Option<String> {
+    const SHOWN: [&str; 11] = [
+        "hand_edit_kept",
+        "now_yours",
+        "unpinned",
+        "popup_unreachable",
+        "shadowed",
+        "replaces_yours",
+        "block_edit_replaced",
+        "already_placed",
+        "not_confirmed",
+        "bar_uses_other_folder",
+        "bar_unreachable",
+    ];
+    match reply {
+        Err(e) => Some(e.clone()),
+        Ok(v) => {
+            let said: Vec<&str> = (v["notices"].as_array().into_iter().flatten())
+                .filter(|n| SHOWN.contains(&n["code"].as_str().unwrap_or("")))
+                .filter_map(|n| n["message"].as_str())
+                .collect();
+            // A line each: RSB's messages end without a full stop.
+            (!said.is_empty()).then(|| said.join("\n"))
+        }
+    }
+}
+
+/// After a preset switch: the person's own values that stay over the new
+/// preset's (where they differ), for the page.
+fn rsb_kept(reply: &serde_json::Value) -> Option<String> {
+    let switch = &reply["preset_switch"];
+    let mut kept: Vec<&str> = Vec::new();
+    for k in switch["kept"].as_array().into_iter().flatten() {
+        let what = match k["key"].as_str() {
+            Some("left" | "center" | "right") => "widget layout",
+            Some(key) => key,
+            None => continue,
+        };
+        if k["same"] == false && !kept.contains(&what) {
+            kept.push(what);
+        }
+    }
+    if !switch["accent_kept"].is_null() {
+        kept.push("accent colour");
+    }
+    let last = kept.pop()?;
+    let list = if kept.is_empty() {
+        last.to_string()
+    } else {
+        format!("{} and {last}", kept.join(", "))
+    };
+    Some(format!(
+        "Your own {list} stayed; a row's reset arrow puts back the preset's."
+    ))
 }
 
 // ---- status bar ----------------------------------------------------------------
@@ -9373,6 +10101,20 @@ mod sys {
         astur_marker().is_some()
     }
 
+    /// A message box of its own, for after the window has gone.
+    pub fn tell(text: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        // SAFETY: two strings and no owner window.
+        unsafe {
+            MessageBoxW(
+                HWND::default(),
+                &HSTRING::from(text),
+                windows::core::w!("Astur Settings"),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
+    }
+
     /// Ask the running Astur to restart, as its power menu's Restart Astur
     /// does (the WM's RESTART_MSG). True = asked.
     pub fn restart_astur() -> bool {
@@ -9938,6 +10680,120 @@ mod tests {
         assert!(read().contains("layout = grid"));
         // The navbar file was never touched.
         assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "height = 30\n");
+    }
+
+    #[test]
+    fn rsb_tells_refusals_and_page_notices_only() {
+        let notices = serde_json::json!({"ok": true, "notices": [
+            {"code": "file_created", "message": "For the log."},
+            {"code": "not_confirmed", "message": "Saved; the bar has not shown it yet."},
+            {"code": "shadowed", "message": "A rule of yours wins."},
+        ]});
+        assert_eq!(
+            rsb_said(&Ok(notices)).as_deref(),
+            Some("Saved; the bar has not shown it yet.\nA rule of yours wins.")
+        );
+        // A preset switch: only what differs from the new preset is named.
+        let switch = serde_json::json!({"preset_switch": {"accent_kept": "#e5a50a", "kept": [
+            {"key": "position", "same": true},
+            {"key": "height", "same": false},
+            {"key": "left", "same": false},
+            {"key": "right", "same": false},
+        ]}});
+        assert_eq!(
+            rsb_kept(&switch).as_deref(),
+            Some("Your own height, widget layout and accent colour stayed; a row's reset arrow puts back the preset's.")
+        );
+        let same = serde_json::json!({"preset_switch": {"accent_kept": null, "kept": [
+            {"key": "position", "same": true}]}});
+        assert_eq!(rsb_kept(&same), None);
+        assert_eq!(rsb_kept(&serde_json::json!({"preset_switch": null})), None);
+        assert_eq!(rsb_said(&Ok(serde_json::json!({"ok": true}))), None);
+        assert_eq!(rsb_said(&Err("No.".into())).as_deref(), Some("No."));
+        // A file that does not parse: RSB's own words (a real reply's), where.
+        let get = serde_json::json!({"files": {"bar.toml": {"error": {
+            "at": "bar.toml:2:10",
+            "message": "string values must be quoted, expected literal string"}}}});
+        assert_eq!(
+            rsb_broken(&get, "bar.toml"),
+            "bar.toml:2:10: string values must be quoted, expected literal string. Fix it there (Open RSB folder) to change these settings here."
+        );
+        assert_eq!(
+            rsb_broken(&get, "style.css"),
+            "RSB could not read style.css."
+        );
+    }
+
+    #[test]
+    fn a_queued_rsb_change_is_checked_against_the_files_it_was_picked_on() {
+        let files = |h: &str| serde_json::json!({"files": {"bar.toml": {"hash": h}}});
+        let (seen, hand, wrote) = (files("seen"), files("hand-edited"), files("written"));
+        let hash = |e: Option<serde_json::Value>| e.map(|f| f["bar.toml"]["hash"].clone());
+        // Nothing queued: a fresh read's versions, or none if it failed.
+        assert_eq!(
+            hash(rsb_next_expect(None, false, None, Some(&seen))),
+            Some("seen".into())
+        );
+        assert_eq!(
+            rsb_next_expect(Some(seen["files"].clone()), false, None, None),
+            None
+        );
+        // A read that came while a change waited (a hand edit since, say):
+        // the change keeps the versions it was picked on, so RSB refuses it.
+        let was = Some(seen["files"].clone());
+        assert_eq!(
+            hash(rsb_next_expect(was, true, None, Some(&hand))),
+            Some("seen".into())
+        );
+        // After a write, the next queued change goes on from what it wrote.
+        let was = Some(seen["files"].clone());
+        assert_eq!(
+            hash(rsb_next_expect(was, true, Some(&wrote), Some(&hand))),
+            Some("written".into())
+        );
+    }
+
+    #[test]
+    fn the_gallery_is_drawn_again_for_a_new_scheme_or_size_and_on_a_read() {
+        let key = (false, 100);
+        let gallery: (GalleryKey, Result<Gallery, String>) = (key, Ok((Vec::new(), Vec::new())));
+        assert!(gallery_stale(None, key, false), "none yet");
+        assert!(
+            gallery_stale(Some(&gallery), (true, 100), false),
+            "another scheme"
+        );
+        assert!(
+            gallery_stale(Some(&gallery), (false, 125), false),
+            "another size"
+        );
+        // A preset of your own may have come, gone or changed: every read draws again.
+        assert!(gallery_stale(Some(&gallery), key, true));
+        assert!(
+            !gallery_stale(Some(&gallery), key, false),
+            "not every frame"
+        );
+    }
+
+    #[test]
+    fn picking_a_bar_writes_status_bar_only() {
+        // A 2.5 file running YASB: picking a bar writes status_bar and leaves
+        // 2.5's keys as they were; Undo gives the old keys the say again.
+        let paths = temp_paths("bar", "yasb_enabled = true\n", "enabled = false\n");
+        let mut app = App::load(paths.clone());
+        assert_eq!(app.cfg.bar_choice(), StatusBar::Yasb);
+        for (bar, line) in [
+            (StatusBar::Rsb, "status_bar = rsb"),
+            (StatusBar::Legacy, "status_bar = legacy"),
+        ] {
+            app.cfg.status_bar = Some(bar);
+            app.commit();
+            let wm = std::fs::read_to_string(&paths[0]).unwrap();
+            assert_eq!(wm, format!("yasb_enabled = true\n{line}\n"));
+        }
+        app.undo_all();
+        let read = |i: usize| std::fs::read_to_string(&paths[i]).unwrap();
+        assert_eq!(parse_pair(&read(0), &read(1)).bar_choice(), StatusBar::Yasb);
+        assert_eq!(read(1), "enabled = false\n");
     }
 
     #[test]

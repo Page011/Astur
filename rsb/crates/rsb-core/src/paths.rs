@@ -4,6 +4,7 @@
 //! <config>\bar.toml          bars, zones, widget options
 //! <config>\style.css         user CSS, above the preset's
 //! <config>\widgets\          user widgets; widgets\clock.luau overrides the built-in clock
+//! <config>\presets\          presets of the user's own: <name>.toml and <name>.css
 //! <config>\types\rsb.d.luau  types for luau-lsp (rewritten by `rsb types`)
 //! <config>\.luaurc           alias @rsb -> types/rsb.d
 //! <config>\.vscode\settings.json
@@ -14,6 +15,7 @@ use crate::config::WidgetRef;
 pub const BAR_TOML: &str = "bar.toml";
 pub const STYLE_CSS: &str = "style.css";
 pub const WIDGETS_DIR: &str = "widgets";
+pub const PRESETS_DIR: &str = "presets";
 pub const TYPES_DIR: &str = "types";
 pub const TYPES_FILE: &str = "types/rsb.d.luau";
 pub const LUAURC: &str = ".luaurc";

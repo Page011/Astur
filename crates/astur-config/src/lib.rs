@@ -136,6 +136,8 @@ pub struct Config {
     /// GlazeWM-compatible workspace API for YASB, bound to IPv4 loopback only.
     pub yasb_enabled: bool,
     pub yasb_port: u16,
+    /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
+    pub status_bar: Option<StatusBar>,
     /// Allow the IPC `launch` verb to run arbitrary commands. Off by default:
     /// scripting a window manager rarely needs arbitrary exec, and leaving it on
     /// makes Astur a convenient parent process for something else already
@@ -1285,6 +1287,7 @@ impl Config {
             ipc_pipe: "astur".to_string(),
             yasb_enabled: false,
             yasb_port: 6123,
+            status_bar: None,
             ipc_allow_launch: false,
             foreground_lock_disable: true,
             async_window_pos: true,
@@ -1502,6 +1505,24 @@ impl Config {
             .find(|(w, _)| *w == widget)
             .and_then(|(_, a)| a.get(button))
             .map_or(("none", ""), |a| (a, ""))
+    }
+
+    /// The bar in use: `status_bar`, or in a file from before 3.0 the bar its
+    /// old keys gave. Those keys are never rewritten, so 2.5 still reads them.
+    pub fn bar_choice(&self) -> StatusBar {
+        self.status_bar.unwrap_or(if self.bar_enabled {
+            StatusBar::Legacy
+        } else if self.yasb_enabled {
+            StatusBar::Yasb
+        } else {
+            StatusBar::Off
+        })
+    }
+
+    /// Is the WebSocket workspace server on: for RSB or YASB, or `yasb_enabled`
+    /// as before 3.0 (with Astur's bar too).
+    pub fn workspace_server(&self) -> bool {
+        self.yasb_enabled || matches!(self.bar_choice(), StatusBar::Rsb | StatusBar::Yasb)
     }
 
     /// `monitors` as a mask for `bar_on`: bit i = screen i + 1 (left to
@@ -1924,11 +1945,17 @@ ipc_pipe = astur
 # administrator takes only elevated clients and launches unelevated.
 ipc_allow_launch = false
 
+# The status bar: legacy (Astur's own, set up in navbar.conf), rsb, yasb
+# (which you run yourself) or none. rsb and yasb turn on the server below. A
+# file from before 3.0 has no such line and keeps the bar it had: navbar.conf's
+# `enabled` gives legacy, else yasb_enabled gives yasb. Hot-reloaded.
+status_bar = rsb
+
 # YASB workspace integration. Uses YASB's existing GlazeWM workspace widget.
 # WebSocket server on 127.0.0.1 only; independent of the named-pipe API above.
 # Local processes can read workspace/window handles and switch workspaces.
 # Browser origins and arbitrary launch commands are rejected. Hot-reloaded.
-# Disable Astur's bar in navbar.conf when replacing it with YASB.
+# On with status_bar = rsb or yasb whatever this says.
 yasb_enabled = false
 yasb_port = 6123
 
@@ -2019,8 +2046,7 @@ main_key = lalt
 #   Alt + right-drag     side edge = column width, top/bottom = window height
 # On scrolling_vertical a column is a full-width row and the axes swap:
 #   Alt+Up / Down = row above / below, Alt+Left / Right = inside the row,
-#   right-drag bottom edge = row height, side edge = share of the row
-#   (README, Vertical scrolling).
+#   right-drag bottom edge = row height, side edge = share of the row.
 #
 # The letter keys above (J K H L M T F W Y, and R C [ ] for scrolling) are
 # rebindable. Each takes a single key name (see the 'keys' type at the top of
@@ -2071,7 +2097,9 @@ const DEFAULT_NAVBAR: &str = "\
 # 42 px at 150%, correctly on each screen of a mixed-scale setup.
 # ============================================================================
 
-# Show the bars.  bool   (set false to disable entirely)
+# Show the bars.  bool. Read only when astur.conf has no status_bar line (a
+# file from before 3.0); otherwise status_bar picks the bar, and
+# status_bar = none hides it.
 enabled = true
 # Bar thickness in pixels.  int 0 - 200  (0 also disables it)
 height = 28
@@ -3329,6 +3357,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.yasb_port = port;
                 }
             }
+            "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
             "ipc_pipe" => {
                 if !v.is_empty() {
                     c.ipc_pipe = v.to_string()
@@ -3852,6 +3881,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         ipc_pipe,
         yasb_enabled,
         yasb_port,
+        status_bar,
         ipc_allow_launch,
         foreground_lock_disable,
         async_window_pos,
@@ -3972,6 +4002,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(wm: scroll_height_presets, scroll_center, scroll_peek, tab_bar_height);
     diff!(live: scroll_move);
     diff!(wm: bar_enabled, bar_height, bar_bottom, bar_floating, bar_margin, bar_autohide);
+    diff!(wm: status_bar);
     // `shape` decides floating, which changes the reserved height; `monitors`
     // which screens reserve one at all.
     diff!(wm: bar_shape, bar_monitors);
@@ -3982,6 +4013,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // would reach it through the manager's next bar update anyway; statics
     // read at paint (padding, cell width, gap, radius, fonts) need the rebuild.
     diff!(bar: bar_enabled, bar_height, bar_bottom, bar_font_size, bar_font_name, bar_padding);
+    diff!(bar: status_bar);
     diff!(bar: bar_floating, bar_margin, bar_radius, bar_autohide, bar_wheel_ws);
     diff!(bar: bar_show_title, bar_show_clock, bar_clock_24h, bar_show_layout, bar_show_date);
     diff!(bar: bar_show_cpu, bar_show_mem, bar_show_battery, bar_show_net, bar_show_volume);
@@ -4072,6 +4104,38 @@ pub const MOD_ALT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
 /// The reserved Caps Lock (`main_key = capslock`), which no app sees.
 pub const MOD_HYPER: u8 = 16;
+
+/// `status_bar`: which status bar runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StatusBar {
+    /// Astur's own bar (navbar.conf).
+    Legacy,
+    Rsb,
+    Yasb,
+    /// `none`.
+    Off,
+}
+
+impl StatusBar {
+    const ALL: [Self; 4] = [Self::Legacy, Self::Rsb, Self::Yasb, Self::Off];
+
+    /// Its `status_bar` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Rsb => "rsb",
+            Self::Yasb => "yasb",
+            Self::Off => "none",
+        }
+    }
+
+    /// The choice a `status_bar` value names, in any case.
+    pub fn from_name(v: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.name().eq_ignore_ascii_case(v.trim()))
+    }
+}
 
 /// The main key: held for every built-in hotkey, the workspace keys, mouse
 /// move / resize and Alt+wheel, and spelled `MOD` in extra_hotkeys.
@@ -5669,6 +5733,7 @@ outer_gap = 4
             "dot",
             "home",
             "stack",
+            "legacy",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());
@@ -5725,7 +5790,52 @@ outer_gap = 4
                 assert_eq!(r.accent_fg, old[0], "active label in the bg colour");
             }
         }
-        assert!(reload_groups(&Config::defaults(), &default_config()).is_empty());
+        // All but the bar choice (D31): a new install starts on RSB, a file
+        // without the key keeps its bar (`status_bar_old_files_keep_their_bar`).
+        let fresh = Config {
+            status_bar: Some(StatusBar::Rsb),
+            ..Config::defaults()
+        };
+        assert!(reload_groups(&fresh, &default_config()).is_empty());
+    }
+
+    #[test]
+    fn status_bar_old_files_keep_their_bar() {
+        use StatusBar::*;
+        // A new install's file picks RSB, with the server on and nothing written
+        // to the old keys, so 2.5 still finds its bar there.
+        let c = default_config();
+        assert_eq!(c.bar_choice(), Rsb);
+        assert!(c.workspace_server() && c.bar_enabled && !c.yasb_enabled);
+        // A 2.5 file has no status_bar: its old keys decide.
+        for (wm, nav, bar, server) in [
+            ("", "", Legacy, false),
+            ("yasb_enabled = true", "", Legacy, true),
+            ("yasb_enabled = true", "enabled = false", Yasb, true),
+            ("", "enabled = false", Off, false),
+        ] {
+            let c = parse_pair(wm, nav);
+            assert_eq!(
+                (c.bar_choice(), c.workspace_server()),
+                (bar, server),
+                "{wm} | {nav}"
+            );
+        }
+        // The key wins over the old ones; a bad value is ignored.
+        for (v, bar, server) in [
+            ("legacy", Legacy, false),
+            (" RSB ", Rsb, true),
+            ("yasb", Yasb, true),
+            ("none", Off, false),
+            ("polybar", Legacy, false),
+        ] {
+            let c = parse_pair(&format!("status_bar = {v}"), "");
+            assert_eq!((c.bar_choice(), c.workspace_server()), (bar, server), "{v}");
+        }
+        // What Settings writes reads back as the same choice.
+        for s in StatusBar::ALL {
+            assert_eq!(StatusBar::from_name(s.name()), Some(s));
+        }
     }
 
     #[test]

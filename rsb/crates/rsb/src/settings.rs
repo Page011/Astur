@@ -181,11 +181,24 @@ fn round2(v: f32) -> f64 {
 
 /// `rsb settings preview`: the command line only.
 pub fn preview(args: &PreviewArgs, ctx: &Ctx, be: &dyn Backend) -> Reply {
-    let names: Vec<String> =
-        if args.all { BUILTIN_PRESETS.iter().map(|s| (*s).to_string()).collect() } else { args.presets.clone() };
+    let every: Vec<String> =
+        BUILTIN_PRESETS.iter().map(|s| (*s).to_string()).chain(crate::assets::user_presets(&ctx.config_dir)).collect();
+    // `--all` leaves out a listed preset of the user's that cannot be read; a name asked for is checked.
+    let names: Vec<String> = if args.all {
+        every.iter().filter(|n| crate::preview::is_preset(&ctx.config_dir, n)).cloned().collect()
+    } else {
+        args.presets.clone()
+    };
     for name in &names {
-        if !BUILTIN_PRESETS.contains(&name.as_str()) {
-            let hint = rsb_core::suggest::hint(name, BUILTIN_PRESETS.iter().copied());
+        // There but unreadable is not "no preset": say what is wrong with the file.
+        if let Err(e) = crate::assets::user_preset_file(&ctx.config_dir, name, "toml") {
+            return Reply::Err(
+                SettingsError::new(ErrorCode::FileBroken, format!("presets\\{name}.toml: cannot read the file: {e}"))
+                    .with_next("fix the file or remove it, then ask again"),
+            );
+        }
+        if !crate::preview::is_preset(&ctx.config_dir, name) {
+            let hint = rsb_core::suggest::hint(name, every.iter().map(String::as_str));
             return Reply::Err(
                 SettingsError::new(ErrorCode::UnknownPreset, format!("no preset '{name}'{hint}"))
                     .with_next("rsb settings presets lists them"),

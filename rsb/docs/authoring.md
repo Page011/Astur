@@ -191,6 +191,26 @@ preset has no separate shade for one of them it is `var(--accent)`, so setting
 
 If the colours block made by rsb settings is at the end of your style.css, change the accent there.
 
+### Your own preset
+
+To change everything about a preset, its bar layout and every rule of its
+sheet, copy it: `rsb eject --preset default` (or **Make my own** in Astur's
+Settings) writes `presets\custom.toml` and `presets\custom.css` into the config
+folder, and `preset = "custom"` in `bar.toml` picks it. Both files are yours: the
+TOML is a preset's `bar.toml` (its `[[bar]]` tables, zones and widget options),
+the CSS its whole sheet. Save either and the bar changes at once; a mistake shows
+on the bar with the file and line, and the last good version stays. The built-in
+presets stay as shipped, so picking `default` again gives ours, and `custom`
+yours.
+
+- Your `bar.toml` and `style.css` still sit on top of it, as on any preset. A
+  value that seems to do nothing in `custom.toml` is set in `bar.toml`, by you or
+  by a settings page: remove it there (a page's reset arrow does).
+- Any `presets\<name>.toml` is a preset (lower-case letters, digits and `-`, not
+  a built-in name), with an optional `<name>.css` beside it. Its `[about]` is
+  optional too; without one a gallery titles it by its name.
+- A changed built-in widget in `widgets\` applies to every preset, ours too.
+
 ### Preset metadata: `[about]`
 
 Each preset's TOML ends with an `[about]` table: its name for a gallery, the
@@ -1794,7 +1814,7 @@ a grant names.
 |---|---|---|
 | CPU time per call into a widget (handler, timer, effect, function prop, task resume) | 10 ms | the widget stops: `STOPPED - my/weather ran over 10 ms; fix it and save` |
 | Wall time per call, whatever the CPU | 250 ms | same |
-| Loading a file and `setup` | 50 ms | `ran over 50 ms while loading` |
+| Loading a file and `setup` | 100 ms | `ran over 100 ms while loading` |
 | CPU per widget in any second | 250 ms | `used too much CPU` |
 | Effect and computed re-runs in one turn | 1000 | `is in an update loop (an effect changes what it reads)` |
 | Events a widget emits | 50 a second | dropped and counted |
@@ -1865,6 +1885,7 @@ rsb popup <name> [open|close|toggle]  open a popup by name on the monitor under 
 rsb status [--json]       widgets (state, calls, errors, memory), services, bars, memory as a table; --json is one line for scripts
 rsb trigger <event> [json]  send an event to rsb.events.on(<event>)
 rsb eject <widget>        copy a built-in widget into widgets\ to change it
+rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .css
 rsb types                 write types\rsb.d.luau (and .luaurc, .vscode\settings.json when missing)
 rsb render --out <png> [--width N] [--scale S] [--theme dark|light] [--preset P] [--live] [--wait-ms N]
 rsb --help | --version
@@ -1878,17 +1899,21 @@ session; a second start does nothing.
 
 ## Start, stop, logs, reset
 
-- **Start.** Run `rsb.exe`. To start it with Windows, put a shortcut to it in the
-  Startup folder (`shell:startup`). A second start does nothing.
+- **Start.** With Astur (`status_bar = rsb`), Astur starts it, and starts it
+  again if it crashes. On its own, run `rsb.exe`; to start it with Windows, put
+  a shortcut to it in the Startup folder (`shell:startup`). A second start does
+  nothing.
 - **Stop.** `rsb quit`, or the bar's right-click menu. The screen space comes
-  back even when RSB has to exit on a fault.
+  back even when RSB has to exit on a fault. With Astur, a bar you quit stays
+  off until you pick another bar and then RSB again in Astur's Settings >
+  Status bar, or Astur restarts.
 - **Folders.** The config folder is `%APPDATA%\rsb`, or the folder given with
   `--config-dir` or the `RSB_CONFIG_DIR` environment variable. Logs are in
   `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`): `rsb.log` and two older files of
   up to 5 MiB. Log times are local, with their UTC offset (`+10:00`).
 - **Reset.** Quit RSB, delete `bar.toml` and `style.css` (or the whole config
-  folder) and start it again: the next start writes fresh commented copies.
-  Your `widgets\` folder is never touched.
+  folder) and start it again (with Astur: pick another bar, then RSB): the next
+  start writes fresh commented copies. Your `widgets\` folder is never touched.
 
 ## Editor setup (VS Code and luau-lsp)
 

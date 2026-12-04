@@ -188,6 +188,7 @@ fn preset_json(p: &PresetView) -> Value {
     let contrast = serde_json::to_value(&p.contrast).unwrap_or(Value::Null);
     json!({
         "name": p.name,
+        "source": p.source,
         "title": p.title,
         "description": p.description,
         "schemes": p.schemes.iter().map(|s| s.name()).collect::<Vec<_>>(),
@@ -195,6 +196,7 @@ fn preset_json(p: &PresetView) -> Value {
         "bar": {"position": p.position, "height": p.height, "floating": p.floating},
         "tune": p.tune.iter().map(tune_json).collect::<Vec<_>>(),
         "contrast": contrast,
+        "error": p.error,
     })
 }
 

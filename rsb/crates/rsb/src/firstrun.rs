@@ -8,7 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use rsb_core::paths::{LUAURC, TYPES_FILE, VSCODE_SETTINGS, WIDGETS_DIR};
+use rsb_core::config::BUILTIN_PRESETS;
+use rsb_core::paths::{LUAURC, PRESETS_DIR, TYPES_FILE, VSCODE_SETTINGS, WIDGETS_DIR};
 use rsb_script::types;
 
 use crate::assets;
@@ -110,6 +111,10 @@ pub struct Ejected {
 pub enum EjectError {
     /// Not a built-in widget name; carries the list for the message.
     Unknown(String, Vec<String>),
+    /// Not a built-in preset name.
+    UnknownPreset(String),
+    /// `presets\custom.toml` or `custom.css` is already there.
+    PresetExists,
     /// `widgets\<name>.luau` is already there.
     Exists(String),
     Io(String),
@@ -120,6 +125,13 @@ impl std::fmt::Display for EjectError {
         match self {
             EjectError::Unknown(name, list) => {
                 write!(f, "'{name}' is not a built-in widget (built-in widgets: {})", list.join(", "))
+            }
+            EjectError::PresetExists => write!(
+                f,
+                "presets\\custom.toml or custom.css is already there: edit them, or delete both to start again"
+            ),
+            EjectError::UnknownPreset(name) => {
+                write!(f, "'{name}' is not a built-in preset (built-in presets: {})", BUILTIN_PRESETS.join(", "))
             }
             EjectError::Exists(path) => write!(f, "{path} already exists: edit it, or delete it to start again"),
             EjectError::Io(e) => write!(f, "{e}"),
@@ -151,6 +163,63 @@ pub fn eject(dir: &Path, widget: &str) -> Result<Ejected, EjectError> {
         }
     }
     Ok(out)
+}
+
+/// The preset `rsb eject --preset` makes: `presets\custom.toml` and `.css`.
+pub const CUSTOM_PRESET: &str = "custom";
+
+/// Copies a built-in preset into `presets\custom.toml` and `custom.css`, to
+/// change everything about it; its `[about]` title becomes "Custom". The name
+/// must be exactly a built-in one, and nothing is overwritten.
+pub fn eject_preset(dir: &Path, preset: &str) -> Result<Ejected, EjectError> {
+    let (Some(toml), Some(css), Ok(about)) =
+        (assets::preset_toml(preset), assets::preset_css(preset), assets::preset_about(preset))
+    else {
+        return Err(EjectError::UnknownPreset(preset.to_string()));
+    };
+    let io = |e: std::io::Error| EjectError::Io(format!("cannot write into the presets folder: {e}"));
+    let from = about.title;
+    let toml = format!(
+        "# Your own preset, a copy of {from}: change anything in this file and in\n\
+         # custom.css, save, and the bar changes at once. {from} itself stays as shipped.\n\n{}",
+        own_about(toml, &from)
+    );
+    let css = format!("/* Your own preset's look, a copy of {from}'s. */\n\n{css}");
+    let (rel_toml, rel_css) =
+        (format!("{PRESETS_DIR}/{CUSTOM_PRESET}.toml"), format!("{PRESETS_DIR}/{CUSTOM_PRESET}.css"));
+    // A copy is the pair: one file left from an earlier copy would mix two presets.
+    if dir.join(&rel_toml).exists() || dir.join(&rel_css).exists() {
+        return Err(EjectError::PresetExists);
+    }
+    if !create_new(&dir.join(&rel_toml), &toml).map_err(io)? {
+        return Err(EjectError::PresetExists);
+    }
+    let mut out = Ejected { copied: vec![rel_toml], kept: Vec::new() };
+    if create_new(&dir.join(&rel_css), &css).map_err(io)? {
+        out.copied.push(rel_css);
+    } else {
+        out.kept.push(rel_css);
+    }
+    Ok(out)
+}
+
+/// A preset's TOML with the title and description of its `[about]` made the copy's own.
+fn own_about(toml: &str, from: &str) -> String {
+    let mut in_about = false;
+    let mut out = String::new();
+    for line in toml.lines() {
+        if line.starts_with('[') {
+            in_about = line.trim() == "[about]";
+        }
+        let line = match line {
+            l if in_about && l.starts_with("title = ") => "title = \"Custom\"".to_string(),
+            l if in_about && l.starts_with("description = ") => format!("description = \"Your own copy of {from}.\""),
+            l => l.to_string(),
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -262,5 +331,47 @@ mod tests {
         assert!(!root.path().join("widgets").exists(), "a refused name writes nothing");
         let msg = eject(root.path(), "x").unwrap_err().to_string();
         assert!(msg.contains("built-in widgets: ") && msg.contains("clock"), "{msg}");
+    }
+
+    #[test]
+    fn a_preset_is_copied_as_custom_loads_as_it_and_is_never_overwritten() {
+        for preset in BUILTIN_PRESETS {
+            let root = TempDir::new("eject-preset");
+            let done = eject_preset(root.path(), preset).unwrap();
+            assert_eq!(done.copied, ["presets/custom.toml", "presets/custom.css"]);
+            let toml = assets::preset_toml_in(root.path(), CUSTOM_PRESET).unwrap();
+            let about = rsb_core::preset::parse_about(&toml, "presets/custom.toml").unwrap();
+            assert_eq!(about.title, "Custom", "{preset}");
+            // Picked, it draws as the preset it came from: same bars, no warning.
+            std::fs::write(root.path().join("bar.toml"), "preset = \"custom\"\n").unwrap();
+            let built = crate::cfgload::build(root.path(), None, "default");
+            let (mine, shipped) = (built.config.unwrap(), crate::cfgload::build(root.path(), Some(preset), "default"));
+            let look = |c: &rsb_core::config::Config| -> Vec<_> {
+                let names = |z: &[rsb_core::config::ZoneItem]| -> Vec<String> {
+                    z.iter().map(|i| format!("{:?}", i.widget)).collect()
+                };
+                c.bars
+                    .iter()
+                    .map(|b| (b.height, b.floating, names(&b.left), names(&b.center), names(&b.right)))
+                    .collect()
+            };
+            assert_eq!(mine.preset, "custom");
+            assert_eq!(look(&mine), look(&shipped.config.unwrap()), "{preset}");
+            assert!(built.diagnostics.is_empty(), "{preset}: {:?}", built.diagnostics);
+            // A second copy refuses and leaves the first alone.
+            std::fs::write(root.path().join("presets/custom.css"), "mine").unwrap();
+            assert_eq!(eject_preset(root.path(), "glass"), Err(EjectError::PresetExists));
+            assert_eq!(std::fs::read_to_string(root.path().join("presets/custom.css")).unwrap(), "mine");
+            // Half of an earlier copy left: still refused, never mixed with a new one.
+            std::fs::remove_file(root.path().join("presets/custom.toml")).unwrap();
+            assert_eq!(eject_preset(root.path(), "glass"), Err(EjectError::PresetExists));
+            assert!(!root.path().join("presets/custom.toml").exists());
+        }
+        let root = TempDir::new("eject-preset-names");
+        for bad in ["", "nope", "Glass", "../glass", "glass.toml", "custom"] {
+            assert_eq!(eject_preset(root.path(), bad), Err(EjectError::UnknownPreset(bad.into())), "{bad:?}");
+        }
+        assert!(!root.path().join("presets").exists(), "a refused name writes nothing");
+        assert!(eject_preset(root.path(), "x").unwrap_err().to_string().contains("built-in presets: default"));
     }
 }

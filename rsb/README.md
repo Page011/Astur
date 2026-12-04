@@ -16,7 +16,11 @@ A status bar for Windows 10 and 11, written in Rust.
 
 ## Status
 
-Early development. Not ready for daily use.
+The status bar of [Astur](https://github.com/Page011/Astur) 3.0 (`status_bar = rsb`
+in Astur's config). Astur's installer puts `rsb.exe` beside `Astur.exe` (with the
+portable Astur, download `rsb.exe` into the same folder). Astur starts it, and
+starts it again if it crashes; after 3 crashes in a minute it shows its own bar
+until Astur restarts. RSB also runs on its own, with or without a window manager.
 
 ## The default bar
 
@@ -40,7 +44,8 @@ The `volume` and `network` widgets, which are not in the default bar, bring
 panels of their own. Everything above is a Luau widget file written against
 the public API, so `rsb eject <widget>` copies any of them for you to change.
 Other presets (`fluent`, `glass`, `astur-classic`) are selected with
-`preset = "<name>"` in `bar.toml`.
+`preset = "<name>"` in `bar.toml`, and `rsb eject --preset <name>` copies one as
+`custom`, your own preset to change everything about.
 
 ## Build
 
@@ -76,6 +81,7 @@ rsb status [--json]       widgets, services, bars and memory as a table (--json:
 rsb trigger <event> [json]  send an event to rsb.events.on(<event>)
 rsb popup <name> [open|close|toggle]  open, close or toggle a popup (for a hotkey tool)
 rsb eject <widget>        copy a built-in widget into widgets\ to change it
+rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .css
 rsb types                 write types\rsb.d.luau for luau-lsp autocomplete
 rsb render --out bar.png  draw the bar to a PNG without a window
 rsb settings <verb>       read or change the preset, bar, zones and accent colour (JSON)
@@ -86,8 +92,9 @@ rsb --help
 A start creates `%APPDATA%\rsb` (or the folder in `--config-dir` or
 `RSB_CONFIG_DIR`) if needed, and writes whatever is missing from a commented
 `bar.toml`, an empty `style.css`, an empty `widgets\` folder and the Luau types.
-Logs go to `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`). To start the bar with Windows, put a shortcut to `rsb.exe`
-in the Startup folder.
+Logs go to `%LOCALAPPDATA%\rsb\logs` (or `--log-dir`). With Astur, Astur starts
+the bar. On its own, put a shortcut to `rsb.exe` in the Startup folder to start it
+with Windows.
 
 Fonts: JetBrains Mono is built in. To add another, put the file in the `fonts`
 folder of the config folder and name it in `style.css`:

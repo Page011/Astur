@@ -5,7 +5,9 @@
 
 use serde_json::Value;
 
-use crate::config::{BAR_KEYS, BAR_SPECS, BUILTIN_PRESETS, KeyKind, WidgetRef, bar_spec, is_valid_bar_name};
+use crate::config::{
+    BAR_KEYS, BAR_SPECS, BUILTIN_PRESETS, KeyKind, WidgetRef, bar_spec, is_user_preset_name, is_valid_bar_name,
+};
 use crate::contract::{ErrorCode, SettingsError, Zone};
 use crate::suggest;
 
@@ -131,12 +133,14 @@ pub(crate) fn bar_token(token: &str) -> Result<(), SettingsError> {
     }
 }
 
-pub(crate) fn preset(key: &str, v: &Value) -> Result<&'static str, SettingsError> {
+/// A built-in preset, or one of the user's own that `exists` (its
+/// `presets\<name>.toml` is there).
+pub(crate) fn preset(key: &str, v: &Value, exists: &dyn Fn(&str) -> bool) -> Result<String, SettingsError> {
     let Some(name) = v.as_str() else {
         return Err(bad(format!("'{key}' must be a preset name")));
     };
-    if let Some(p) = BUILTIN_PRESETS.iter().find(|p| **p == name) {
-        return Ok(p);
+    if BUILTIN_PRESETS.contains(&name) || (is_user_preset_name(name) && exists(name)) {
+        return Ok(name.to_string());
     }
     let plausible =
         !name.is_empty() && name.len() <= 32 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -145,10 +149,15 @@ pub(crate) fn preset(key: &str, v: &Value) -> Result<&'static str, SettingsError
     }
     // Names are lower case: 'Glass' is a preset that does not exist, and the hint says which one was meant.
     let lower = name.to_ascii_lowercase();
-    let hint = if BUILTIN_PRESETS.contains(&lower.as_str()) {
+    let hint = if BUILTIN_PRESETS.contains(&lower.as_str()) || (is_user_preset_name(&lower) && exists(&lower)) {
         format!("; did you mean '{lower}'?")
     } else {
-        suggest::hint(&lower, BUILTIN_PRESETS.iter().copied())
+        match suggest::hint(&lower, BUILTIN_PRESETS.iter().copied()) {
+            h if h.is_empty() && is_user_preset_name(name) => {
+                format!(": presets\\{name}.toml is not there or does not load (the bar shows where)")
+            }
+            h => h,
+        }
     };
     Err(SettingsError::new(ErrorCode::UnknownPreset, format!("no preset '{name}'{hint}"))
         .with_next("rsb settings presets lists them"))
@@ -285,9 +294,21 @@ mod tests {
         for bad in ["#12", "#12345", "#1234567", "e5a50a", "#e5a50g", "#fff */ x", "red", "#fff;"] {
             assert_eq!(accent("k", &json!(bad)).unwrap_err().code, ErrorCode::BadValue, "{bad}");
         }
-        assert_eq!(preset("k", &json!("glass")), Ok("glass"));
-        assert_eq!(preset("k", &json!("glas")).unwrap_err().code, ErrorCode::UnknownPreset);
-        assert_eq!(preset("k", &json!("glass\"\n[[bar]]")).unwrap_err().code, ErrorCode::BadValue);
+        let none = |_: &str| false;
+        assert_eq!(preset("k", &json!("glass"), &none), Ok("glass".into()));
+        assert_eq!(preset("k", &json!("glas"), &none).unwrap_err().code, ErrorCode::UnknownPreset);
+        assert_eq!(preset("k", &json!("glass\"\n[[bar]]"), &none).unwrap_err().code, ErrorCode::BadValue);
+        // A preset of the user's own: only when its file is there, only in lower case.
+        let mine = |n: &str| n.eq_ignore_ascii_case("custom");
+        assert_eq!(preset("k", &json!("custom"), &mine), Ok("custom".into()));
+        let e = preset("k", &json!("custom"), &none).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnknownPreset);
+        assert!(e.message.contains("presets\\custom.toml is not there or does not load"), "{}", e.message);
+        let e = preset("k", &json!("Custom"), &mine).unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::UnknownPreset, "no preset 'Custom'; did you mean 'custom'?")
+        );
         assert!(zone_list("k", &json!(["clock", "clock#utc", "my/weather"])).is_ok());
         assert!(zone_list("k", &json!(vec!["clock"; 65])).is_err());
         assert!(zone_list("k", &json!(["clock", 3])).is_err());
@@ -296,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_message_never_echoes_text_that_is_not_plain() {
-        let e = preset("k", &json!("x\u{202e}\ny")).unwrap_err();
+        let e = preset("k", &json!("x\u{202e}\ny"), &|_| true).unwrap_err();
         assert!(!e.message.contains('\n') && !e.message.contains('\u{202e}'), "{}", e.message);
         assert_eq!(shown("ok-1"), "'ok-1'");
         assert!(shown("a'b").starts_with("text with"));

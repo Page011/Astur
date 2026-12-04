@@ -330,6 +330,8 @@ pub(crate) struct State {
     pub pending_flush: BTreeSet<InstanceId>,
     pub svc: HashMap<ServiceId, ServiceEvent>,
     pub user_src: HashMap<String, Option<String>>,
+    /// Built-in files compiled so far, by chunk name: the source and its bytecode (`Shared::load_chunk`).
+    pub builtin_code: HashMap<String, (String, Rc<[u8]>)>,
     /// User files already reported as replacing a built-in widget.
     pub replaced_reported: HashSet<String>,
     pub cur: Option<Cur>,
@@ -502,6 +504,31 @@ impl Shared {
 
     pub(crate) fn mono(&self) -> Instant {
         self.env.clock.mono()
+    }
+
+    /// A widget file or module as a function, loaded from source: Luau does not check bytecode. A built-in
+    /// one is compiled once per runtime and loaded from our own bytecode after that. `Compiler::new()` has the
+    /// options `lua.load` compiles source with, so line numbers and errors stay the same, and a file that does
+    /// not compile takes the source path for its usual error.
+    pub(crate) fn load_chunk(&self, lua: &Lua, src: &str, name: String, builtin: bool) -> mlua::Result<Function> {
+        use mlua::chunk::ChunkMode;
+        let from_source = |name: String| lua.load(src).set_name(name).set_mode(ChunkMode::Text).into_function();
+        if !builtin {
+            return from_source(name);
+        }
+        let cached = self.st.borrow().builtin_code.get(&name).filter(|(s, _)| s == src).map(|(_, c)| c.clone());
+        let code = match cached {
+            Some(c) => c,
+            None => match mlua::prelude::LuaCompiler::new().compile(src) {
+                Ok(c) => {
+                    let c: Rc<[u8]> = c.into();
+                    self.st.borrow_mut().builtin_code.insert(name.clone(), (src.to_string(), c.clone()));
+                    c
+                }
+                Err(_) => return from_source(name),
+            },
+        };
+        lua.load(&code[..]).set_name(name).set_mode(ChunkMode::Binary).into_function()
     }
 
     /// Raises in a native once an instance has been told to stop, so a

@@ -1,14 +1,21 @@
 //! Changing the power mode (best power efficiency, balanced, best
 //! performance). Windows has no documented call for it: this uses
 //! `PowerSetActiveOverlayScheme` and `PowerGetEffectiveOverlayScheme`,
-//! exported by powrprof.dll, loaded at run time. When either is missing or
-//! fails, the power service reports `mode_available = false` instead of
-//! failing.
+//! exported by powrprof.dll, loaded at run time. Windows only has power
+//! modes on the Balanced plan and plans made from it: on the others its
+//! Settings hides them and an overlay changes nothing. When an export is
+//! missing or fails, or the active plan has no modes, the power service
+//! reports `mode_available = false` instead of failing.
 
 use std::sync::OnceLock;
 
 use rsb_core::services::PowerMode;
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Power::{PowerGetActiveScheme, PowerReadACValue};
+use windows::Win32::System::SystemServices::{
+    GUID_POWERSCHEME_PERSONALITY, GUID_TYPICAL_POWER_SAVINGS, NO_SUBGROUP_GUID,
+};
 use windows::core::{GUID, s, w};
 
 /// Best power efficiency.
@@ -53,34 +60,77 @@ pub(crate) fn mode_of(guid: &GUID) -> Option<PowerMode> {
     [PowerMode::Efficiency, PowerMode::Balanced, PowerMode::Performance].into_iter().find(|m| guid_of(*m) == *guid)
 }
 
-/// What a mode change is refused with when the export is missing (the fake says the same).
+/// What a mode change is refused with when the export is missing or the
+/// active plan has no power modes (the fake says the same).
 pub(crate) const UNAVAILABLE: &str = "changing the power mode is not available on this Windows";
 
-/// Sets the overlay scheme for `mode`. Err when the export is missing or
-/// the call fails.
+/// Whether `plan` is Balanced or made from it (its personality is Balanced).
+pub(crate) fn plan_has_modes(plan: &GUID) -> bool {
+    let mut personality = GUID::zeroed();
+    let mut size = size_of::<GUID>() as u32;
+    // SAFETY: reads one GUID-sized setting into a live GUID of that size.
+    let read = unsafe {
+        PowerReadACValue(
+            None,
+            Some(plan),
+            Some(&NO_SUBGROUP_GUID),
+            Some(&GUID_POWERSCHEME_PERSONALITY),
+            None,
+            Some((&raw mut personality).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && personality == GUID_TYPICAL_POWER_SAVINGS
+}
+
+/// Whether the active plan has power modes.
+fn active_plan_has_modes() -> bool {
+    let mut plan: *mut GUID = std::ptr::null_mut();
+    // SAFETY: Windows allocates the plan's GUID; it is read, then freed once.
+    unsafe {
+        if PowerGetActiveScheme(None, &mut plan).is_err() {
+            return false;
+        }
+        let has = plan_has_modes(&*plan);
+        LocalFree(Some(HLOCAL(plan.cast())));
+        has
+    }
+}
+
+/// Sets the overlay scheme for `mode`. Err when the export is missing, the
+/// active plan has no power modes, or the call fails.
 pub(crate) fn set_mode(mode: PowerMode) -> Result<(), String> {
     let (set, _) = exports().ok_or(UNAVAILABLE)?;
+    if !active_plan_has_modes() {
+        return Err(UNAVAILABLE.into());
+    }
     // SAFETY: the export takes the scheme GUID by value and has no other preconditions.
     let code = unsafe { set(guid_of(mode)) };
     if code == 0 { Ok(()) } else { Err(format!("changing the power mode failed (code {code})")) }
 }
 
 /// The overlay scheme in effect now: Some(mode), or None when it is not
-/// one of the three or the call failed. Reads only.
+/// one of the three, the active plan has no power modes, or the call
+/// failed. Reads only.
 pub(crate) fn current() -> Option<PowerMode> {
     let (_, get) = exports()?;
+    if !active_plan_has_modes() {
+        return None;
+    }
     let mut guid = GUID::zeroed();
     // SAFETY: the export writes one GUID to the pointer it is given.
     let code = unsafe { get(&mut guid) };
     if code == 0 { mode_of(&guid) } else { None }
 }
 
-/// Whether the exports exist on this Windows and the read works.
+/// Whether the exports exist on this Windows, the read works and the
+/// active plan has power modes.
 pub(crate) fn available() -> bool {
     let Some((_, get)) = exports() else { return false };
     let mut guid = GUID::zeroed();
     // SAFETY: the export writes one GUID to the pointer it is given.
-    unsafe { get(&mut guid) == 0 }
+    let read = unsafe { get(&mut guid) == 0 };
+    read && active_plan_has_modes()
 }
 
 #[cfg(test)]
@@ -100,5 +150,14 @@ mod tests {
             None,
             "another overlay is unknown"
         );
+    }
+
+    #[test]
+    fn only_balanced_and_plans_made_from_it_have_power_modes() {
+        use windows::Win32::System::SystemServices::{GUID_MAX_POWER_SAVINGS, GUID_MIN_POWER_SAVINGS};
+        assert!(plan_has_modes(&GUID_TYPICAL_POWER_SAVINGS), "Balanced");
+        assert!(!plan_has_modes(&GUID_MIN_POWER_SAVINGS), "High performance");
+        assert!(!plan_has_modes(&GUID_MAX_POWER_SAVINGS), "Power saver");
+        assert!(!plan_has_modes(&GUID::from_u128(1)), "a plan that does not exist");
     }
 }

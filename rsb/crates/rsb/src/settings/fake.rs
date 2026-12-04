@@ -184,6 +184,7 @@ pub fn preset_view(name: &str) -> PresetView {
     };
     PresetView {
         name: name.into(),
+        source: "builtin",
         title: "Default".into(),
         description: "Chevron segments along the top edge.".into(),
         schemes: vec![Scheme::Dark, Scheme::Light],
@@ -199,6 +200,7 @@ pub fn preset_view(name: &str) -> PresetView {
             light: Some("#81cbea".into()),
         }],
         contrast: PresetContrast { dark: Some(scheme(4.67, 3.02)), light: Some(scheme(4.59, 3.46)) },
+        error: None,
     }
 }
 

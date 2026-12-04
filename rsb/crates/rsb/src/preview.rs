@@ -7,8 +7,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use rsb_core::config::BUILTIN_PRESETS;
+use rsb_core::config::{BUILTIN_PRESETS, is_user_preset_name};
 use rsb_core::contract::{ConfigFile, ErrorCode, FileHash, SettingsError, fixes};
+use rsb_core::diag::Severity;
 use rsb_core::fnv::Fnv1a64;
 use rsb_core::paths::{MAX_SOURCE_BYTES, WIDGETS_DIR};
 use rsb_core::preset::Scheme;
@@ -74,7 +75,7 @@ pub fn default_cache_dir() -> PathBuf {
 /// on that its file name does not already say. `user_files` (the files the
 /// user's folder contributed, with their versions) is None for the preset as
 /// shipped.
-pub fn cache_key(preset: &str, user_files: Option<&[(String, FileHash)]>) -> Option<u64> {
+pub fn cache_key(dir: &Path, preset: &str, user_files: Option<&[(String, FileHash)]>) -> Option<u64> {
     let mut h = Fnv1a64::default();
     let mut piece = |bytes: &[u8]| {
         h.write(&(bytes.len() as u64).to_le_bytes());
@@ -82,8 +83,8 @@ pub fn cache_key(preset: &str, user_files: Option<&[(String, FileHash)]>) -> Opt
     };
     piece(env!("CARGO_PKG_VERSION").as_bytes());
     piece(assets::base_css().as_bytes());
-    piece(assets::preset_toml(preset)?.as_bytes());
-    piece(assets::preset_css(preset)?.as_bytes());
+    piece(assets::preset_toml_in(dir, preset)?.as_bytes());
+    piece(assets::preset_css_in(dir, preset)?.as_bytes());
     match user_files {
         None => piece(b"shipped"),
         Some(files) => {
@@ -156,11 +157,15 @@ fn broken_file(dir: &Path, d: &rsb_core::diag::Diagnostic) -> SettingsError {
     e
 }
 
+/// Whether `render` can draw `name`: a built-in preset, or one of the user's own in `dir`.
+pub fn is_preset(dir: &Path, name: &str) -> bool {
+    BUILTIN_PRESETS.contains(&name) || assets::preset_toml_in(dir, name).is_some()
+}
+
 /// The user's build with each bar's zone lists taken from the preset's own bars.
-fn with_preset_zones(built: &mut Built, preset: &str) {
+fn with_preset_zones(built: &mut Built, preset: &str, dir: &Path) {
     let text = format!("preset = \"{preset}\"\n");
-    let shipped =
-        rsb_core::config::load_config(Some((&text, "bar.toml")), &|n| assets::preset_toml(n).map(str::to_string));
+    let shipped = rsb_core::config::load_config(Some((&text, "bar.toml")), &|n| assets::preset_toml_in(dir, n));
     let (Some(config), Some(own)) = (built.config.as_mut(), shipped.config) else { return };
     for (bar, theirs) in config.bars.iter_mut().zip(own.bars) {
         bar.left = theirs.left;
@@ -251,9 +256,11 @@ struct Job {
     path: PathBuf,
     prefix: String,
     built: std::sync::Arc<Built>,
+    /// Where the widgets are read from: the user's folder, or none of theirs.
+    widget_dir: PathBuf,
 }
 
-fn draw_job(job: &Job, opts: &PreviewOpts, widget_dir: &Path) -> Result<(u32, u32), SettingsError> {
+fn draw_job(job: &Job, opts: &PreviewOpts) -> Result<(u32, u32), SettingsError> {
     let render_opts = RenderOpts {
         out: PathBuf::new(),
         width: opts.width,
@@ -268,7 +275,7 @@ fn draw_job(job: &Job, opts: &PreviewOpts, widget_dir: &Path) -> Result<(u32, u3
         SettingsError::new(ErrorCode::RenderFailed, format!("could not draw the {} preview: {why}", job.name))
             .with_next(format!("run: rsb render --preset {} --out preview.png", job.name))
     };
-    let drawn = render_cmd::draw(widget_dir, &job.built, &render_opts).map_err(failed)?;
+    let drawn = render_cmd::draw(&job.widget_dir, &job.built, &render_opts).map_err(failed)?;
     let dir = job.path.parent().unwrap_or(Path::new("."));
     write_atomically(&job.path, &drawn.png).map_err(|e| failed(format!("the picture could not be saved: {e}")))?;
     let file = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -282,7 +289,7 @@ fn draw_job(job: &Job, opts: &PreviewOpts, widget_dir: &Path) -> Result<(u32, u3
 /// after a new one is written. Errors: `unknown_preset`, `render_failed`.
 pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, SettingsError> {
     for p in presets {
-        if !BUILTIN_PRESETS.contains(&p.as_str()) {
+        if !is_preset(&opts.config_dir, p) {
             return Err(SettingsError::new(
                 ErrorCode::UnknownPreset,
                 format!("unknown preset '{p}' (presets: {})", BUILTIN_PRESETS.join(", ")),
@@ -303,26 +310,39 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
     let mut found: Vec<Option<Preview>> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
     for name in presets {
+        // A preset of the user's own is drawn from their folder, with their widgets.
+        let users = is_user_preset_name(name);
         let mut built = if opts.mine {
             cfgload::build_as(&opts.config_dir, name)
         } else {
-            cfgload::build(&widget_dir, Some(name), "default")
+            cfgload::build(if users { &opts.config_dir } else { &widget_dir }, Some(name), "default")
         };
+        if users
+            && !opts.mine
+            && let Some(d) = built.diagnostics.iter().find(|d| d.severity == Severity::Error)
+        {
+            // Broken, it is left out of a batch (the bar shows what is wrong); asked alone, refused.
+            if presets.len() > 1 {
+                continue;
+            }
+            return Err(broken_file(&opts.config_dir, d));
+        }
         if opts.mine {
             // A broken file would be drawn as an error plate with the preset's own colours.
-            if let Some(d) = built.diagnostics.iter().find(|d| d.severity == rsb_core::diag::Severity::Error) {
+            if let Some(d) = built.diagnostics.iter().find(|d| d.severity == Severity::Error) {
                 return Err(broken_file(&opts.config_dir, d));
             }
             if opts.zones_from_preset {
-                with_preset_zones(&mut built, name);
+                with_preset_zones(&mut built, name, &opts.config_dir);
             }
         }
         let built = std::sync::Arc::new(built);
-        let mut mine = opts.mine.then(|| mine_files(&opts.config_dir, &built));
+        // The user's own preset as shipped still draws with their widgets.
+        let mut mine = (opts.mine || users).then(|| mine_files(&opts.config_dir, &built));
         if let (Some(files), true) = (mine.as_mut(), opts.zones_from_preset) {
             files.push(("zones=preset".to_string(), FileHash::Fnv(1)));
         }
-        let key = cache_key(name, mine.as_deref())
+        let key = cache_key(&opts.config_dir, name, mine.as_deref())
             .ok_or_else(|| SettingsError::new(ErrorCode::Internal, "a built-in preset has no files"))?;
         for theme in &opts.themes {
             let prefix = file_prefix(name, *theme, opts.mine, opts.zones_from_preset, opts.width, opts.scale);
@@ -350,6 +370,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
                         path,
                         prefix,
                         built: built.clone(),
+                        widget_dir: if users { opts.config_dir.clone() } else { widget_dir.clone() },
                     });
                 }
             }
@@ -358,7 +379,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
     }
     for batch in jobs.chunks(MAX_PARALLEL) {
         let sizes: Vec<Result<(u32, u32), SettingsError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch.iter().map(|job| scope.spawn(|| draw_job(job, opts, &widget_dir))).collect();
+            let handles: Vec<_> = batch.iter().map(|job| scope.spawn(|| draw_job(job, opts))).collect();
             handles
                 .into_iter()
                 .zip(batch)
@@ -393,7 +414,7 @@ mod tests {
 
     fn key_of(dir: &TempDir, preset: &str) -> u64 {
         let built = cfgload::build_as(dir.path(), preset);
-        cache_key(preset, Some(&mine_files(dir.path(), &built))).unwrap()
+        cache_key(dir.path(), preset, Some(&mine_files(dir.path(), &built))).unwrap()
     }
 
     #[test]
@@ -461,16 +482,28 @@ mod tests {
     #[test]
     fn the_shipped_key_ignores_the_users_files() {
         let dir = TempDir::new("pv");
-        let shipped = cache_key("glass", None).unwrap();
+        let shipped = cache_key(dir.path(), "glass", None).unwrap();
         write(&dir, "style.css", ":root { --accent: #e5a50a; }\n");
-        assert_eq!(shipped, cache_key("glass", None).unwrap());
+        assert_eq!(shipped, cache_key(dir.path(), "glass", None).unwrap());
         let built = cfgload::build_as(dir.path(), "glass");
         assert_ne!(
             shipped,
-            cache_key("glass", Some(&mine_files(dir.path(), &built))).unwrap(),
+            cache_key(dir.path(), "glass", Some(&mine_files(dir.path(), &built))).unwrap(),
             "mine and shipped never share a file"
         );
-        assert_eq!(cache_key("no-such-preset", None), None);
+        assert_eq!(cache_key(dir.path(), "no-such-preset", None), None);
+    }
+
+    #[test]
+    fn a_preset_of_the_users_own_is_known_and_its_key_follows_its_files() {
+        let dir = TempDir::new("pv");
+        assert!(!is_preset(dir.path(), "mine") && is_preset(dir.path(), "glass"));
+        std::fs::create_dir_all(dir.path().join("presets")).unwrap();
+        write(&dir, "presets/mine.toml", "[[bar]]\nheight = 40\n");
+        assert!(is_preset(dir.path(), "mine"));
+        let before = cache_key(dir.path(), "mine", Some(&[])).unwrap();
+        write(&dir, "presets/mine.css", "bar { color: red; }\n");
+        assert_ne!(before, cache_key(dir.path(), "mine", Some(&[])).unwrap(), "an edit is a new picture");
     }
 
     #[test]

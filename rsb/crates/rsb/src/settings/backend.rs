@@ -126,6 +126,8 @@ pub struct TuneView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresetView {
     pub name: String,
+    /// `builtin`, or `user` for a preset of the user's own (`presets\<name>.toml`).
+    pub source: &'static str,
     pub title: String,
     pub description: String,
     pub schemes: Vec<Scheme>,
@@ -136,6 +138,8 @@ pub struct PresetView {
     pub floating: bool,
     pub tune: Vec<TuneView>,
     pub contrast: PresetContrast,
+    /// A preset of the user's own that does not load: where and why. Its other fields are then empty.
+    pub error: Option<String>,
 }
 
 /// One widget as `settings widgets` lists it, before `used` is added.

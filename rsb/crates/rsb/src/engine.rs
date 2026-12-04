@@ -2,12 +2,12 @@
 //! running bar and by `rsb render`.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use rsb_core::msg::{Heartbeat, HubEvent, ScriptIn, ScriptSink};
-use rsb_core::services::ServiceEvent;
+use rsb_core::msg::{Heartbeat, HubEvent, HubPort, HubRequest, ScriptIn, ScriptSink};
+use rsb_core::services::{ServiceEvent, ServiceStatus};
 use rsb_core::time::ThreadTime;
 use rsb_core::wake::Wake;
 use rsb_script::{Limits, ScriptHost, ScriptOptions};
@@ -52,6 +52,9 @@ pub struct EngineOptions {
     pub images: Option<ImageRoute>,
     /// Sees every service event on its way to the script thread (a timeline run keeps the last values).
     pub observe: Option<Observer>,
+    /// No bar on screen (a render, a timeline, a preview): a call may take 5 s of wall time instead of
+    /// 250 ms, so a busy PC does not stop a widget that only waited for the CPU. The CPU limits are the same.
+    pub offline: bool,
 }
 
 /// Called on the hub's thread for each service event.
@@ -148,7 +151,11 @@ pub fn start_with(options: EngineOptions, factory: Box<dyn ServiceFactory>, out:
             clock: options.clock.clone().unwrap_or_else(|| Arc::new(SystemClock)),
             config_dir: options.config_dir,
             path_env: crate::paths::path_env(),
-            limits: Limits::default(),
+            limits: if options.offline {
+                Limits { hard_wall_budget: Duration::from_secs(5), ..Limits::default() }
+            } else {
+                Limits::default()
+            },
             dark: options.dark,
             thread_time: Some(Arc::new(LazyCycleTime(OnceLock::new()))),
             heartbeat: Arc::clone(&heartbeat),
@@ -165,6 +172,37 @@ impl Engine {
     pub fn stop(self) {
         self.script.join(Duration::from_secs(1));
         self.hub.shutdown(Duration::from_secs(1));
+    }
+
+    /// Round trips to the script thread, then the hub, until two readings in
+    /// a row agree and no service a widget reads still waits for its first
+    /// value. The script thread answers at the end of the turn that took the
+    /// question in, the hub after everything sent to it before, so by then
+    /// every first value (or failure) has been taken in and the trees it gave
+    /// have been sent. Counted in round trips, not time, so a slow PC gets
+    /// the same answer. False when either does not answer.
+    pub fn sync(&self) -> bool {
+        let mut last = None;
+        for _ in 0..100 {
+            let (tx, rx) = channel();
+            if self.script_tx.send(ScriptIn::Status { reply: tx }).is_err() {
+                return false;
+            }
+            let Ok(widgets) = rx.recv_timeout(Duration::from_secs(5)) else { return false };
+            let (tx, rx) = channel();
+            self.hub_port.send(HubRequest::Status { reply: tx });
+            let Ok(services) = rx.recv_timeout(Duration::from_secs(5)) else { return false };
+            let services: Vec<_> = services.iter().map(|s| (s.status, s.subscribers, s.version)).collect();
+            let starting =
+                services.iter().any(|&(status, readers, _)| readers > 0 && status == ServiceStatus::Starting);
+            let now = (widgets.len(), widgets.iter().map(|w| w.calls).sum::<u64>(), services);
+            if !starting && last.as_ref() == Some(&now) {
+                return true;
+            }
+            last = Some(now);
+        }
+        log::warn!("the script thread and the services did not settle within 100 round trips");
+        true
     }
 }
 
@@ -202,6 +240,7 @@ mod tests {
             gate,
             images,
             observe: None,
+            offline: false,
         }
     }
 

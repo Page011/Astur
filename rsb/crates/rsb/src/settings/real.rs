@@ -10,14 +10,17 @@ use std::time::{Duration, Instant};
 
 use rsb_core::cfgedit::{self, Conflicts, FileTexts, Plan, PlanContext};
 use rsb_core::color::Color;
-use rsb_core::config::{BUILTIN_PRESETS, DEFAULT_PRESET, Position, WidgetRef, load_config, load_config_sourced};
+use rsb_core::config::{
+    BUILTIN_PRESETS, DEFAULT_PRESET, Position, WidgetRef, is_user_preset_name, load_config, load_config_as,
+    load_config_sourced,
+};
 use rsb_core::contract::{AppliedReply, ConfigFile, ErrorCode, Op, PresetContrast, SettingsError, Source};
 use rsb_core::contrast::{self, AccentSurfaces, Layer, Vars};
 use rsb_core::css::Stylesheet;
 use rsb_core::diag::{Diagnostic, Severity};
 use rsb_core::ipc::{self, Command};
 use rsb_core::paths::{MAX_SOURCE_BYTES, widget_files};
-use rsb_core::preset::{About, Scheme, parse_about};
+use rsb_core::preset::{About, ContrastPairs, Scheme, Tune, parse_about};
 
 use super::backend::*;
 use crate::cfgload;
@@ -100,12 +103,8 @@ fn first_error(diags: &[Diagnostic], wanted: impl Fn(&str) -> bool) -> Option<Fi
     )
 }
 
-fn preset_text(name: &str) -> Option<String> {
-    assets::preset_toml(name).map(str::to_string)
-}
-
-/// What a built-in preset defines: its metadata and the colours of each
-/// scheme it lists.
+/// What a preset defines: its metadata and the colours of each scheme it
+/// lists.
 struct PresetColors {
     about: About,
     dark: Option<Vars>,
@@ -122,8 +121,20 @@ impl PresetColors {
 }
 
 fn preset_colors(dir: &Path, name: &str) -> Result<PresetColors, SettingsError> {
-    let toml = assets::preset_toml(name).ok_or_else(|| internal(format!("no preset {name}")))?;
-    let about = parse_about(toml, "preset.toml").map_err(|d| internal(format!("preset {name}: {}", d.message)))?;
+    let toml = assets::preset_toml_in(dir, name).ok_or_else(|| internal(format!("no preset {name}")))?;
+    let about = match parse_about(&toml, "preset.toml") {
+        Ok(about) => about,
+        // A preset of the user's own needs no [about]: it is named after its
+        // file, offers the accent, and nothing is measured.
+        Err(_) if is_user_preset_name(name) => About {
+            title: name.to_string(),
+            description: String::new(),
+            schemes: Scheme::ALL.to_vec(),
+            tune: vec![Tune { var: "accent".into(), label: "Accent".into() }],
+            contrast: ContrastPairs::default(),
+        },
+        Err(d) => return Err(internal(format!("preset {name}: {}", d.message))),
+    };
     let built = cfgload::build(dir, Some(name), name);
     let sheet = built.sheet.ok_or_else(|| internal(format!("the style of preset {name} does not parse")))?;
     let pick = |scheme: Scheme| about.schemes.contains(&scheme).then(|| contrast::resolve_vars(&sheet, scheme));
@@ -131,18 +142,107 @@ fn preset_colors(dir: &Path, name: &str) -> Result<PresetColors, SettingsError> 
     Ok(PresetColors { about, dark, light })
 }
 
+/// One preset as `settings presets` lists it.
+fn preset_view(dir: &Path, name: &str) -> Result<PresetView, SettingsError> {
+    let colors = preset_colors(dir, name)?;
+    let mut contrast_of = PresetContrast::default();
+    for scheme in Scheme::ALL {
+        let Some(vars) = colors.vars(scheme) else { continue };
+        let summary = contrast::summary(&contrast::pairs(&colors.about, vars));
+        match scheme {
+            Scheme::Dark => contrast_of.dark = Some(summary),
+            Scheme::Light => contrast_of.light = Some(summary),
+        }
+    }
+    let hex_in = |scheme: Scheme, var: &str| colors.vars(scheme).and_then(|v| v.get(var)).map(|(c, _)| hex_of(*c));
+    let tune = colors
+        .about
+        .tune
+        .iter()
+        .map(|t| TuneView {
+            var: t.var.clone(),
+            label: t.label.clone(),
+            editable: t.var == "accent",
+            dark: hex_in(Scheme::Dark, &t.var),
+            light: hex_in(Scheme::Light, &t.var),
+        })
+        .collect();
+    let user = format!("preset = \"{name}\"\n");
+    let preset_text = |n: &str| assets::preset_toml_in(dir, n);
+    let config = load_config(Some((&user, "bar.toml")), &preset_text)
+        .config
+        .ok_or_else(|| internal(format!("preset {name} does not load")))?;
+    let first = config.bars.first().ok_or_else(|| internal(format!("preset {name} has no bar")))?;
+    Ok(PresetView {
+        name: name.to_string(),
+        source: if is_user_preset_name(name) { "user" } else { "builtin" },
+        title: colors.about.title.clone(),
+        description: colors.about.description.clone(),
+        schemes: colors.about.schemes.clone(),
+        bars: config.bars.len() as u32,
+        position: match first.position {
+            Position::Top => "top".into(),
+            Position::Bottom => "bottom".into(),
+        },
+        height: first.height,
+        floating: first.floating,
+        tune,
+        contrast: contrast_of,
+        error: None,
+    })
+}
+
+/// A preset of the user's own that does not load: listed with the first
+/// error the bar shows for it, so a page keeps its card and says what is wrong.
+fn broken_preset(dir: &Path, name: &str) -> PresetView {
+    let built = cfgload::build(dir, Some(name), name);
+    let error = (built.diagnostics.iter().find(|d| d.severity == Severity::Error)).map_or_else(
+        || "it does not load".to_string(),
+        |d| d.pos.as_ref().map_or_else(|| d.message.clone(), |p| format!("{p}: {}", d.message)),
+    );
+    PresetView {
+        name: name.to_string(),
+        source: "user",
+        title: name.to_string(),
+        description: String::new(),
+        schemes: Vec::new(),
+        bars: 0,
+        position: "top".into(),
+        height: 0,
+        floating: false,
+        tune: Vec::new(),
+        contrast: PresetContrast::default(),
+        error: Some(error),
+    }
+}
+
+/// A preset's TOML for reading and changing the settings: a preset of the
+/// user's own that does not load counts as unknown, so a page can still read
+/// the bar and switch away from it (the bar shows what is wrong).
+fn usable_preset(dir: &Path, name: &str) -> Option<String> {
+    let text = assets::preset_toml_in(dir, name)?;
+    if is_user_preset_name(name) {
+        load_config_as(None, name, &|n: &str| assets::preset_toml_in(dir, n)).config?;
+    }
+    Some(text)
+}
+
 impl Backend for Real {
     fn load(&self, dir: &Path, with_accent: bool) -> Loaded {
         let bar_toml = read_file(dir, ConfigFile::BarToml);
         let style_css = read_file(dir, ConfigFile::StyleCss);
         let user = bar_toml.text.as_deref().map(|t| (t, "bar.toml"));
+        let preset_text = |name: &str| usable_preset(dir, name);
         let sourced = load_config_sourced(user, &preset_text);
         let built = cfgload::build(dir, None, DEFAULT_PRESET);
         let mut bar_error = first_error(&sourced.load.diagnostics, |f| f == "bar.toml");
         if let Some(why) = &bar_toml.unreadable {
             bar_error = Some(FileError { at: "bar.toml".into(), message: format!("cannot read the file: {why}") });
         }
-        let mut style_error = first_error(&built.diagnostics, |f| f != "bar.toml");
+        // A broken presets\*.toml is the preset's own trouble (its card says so), not style.css's.
+        let mut style_error = first_error(&built.diagnostics, |f| {
+            f != "bar.toml" && !(f.starts_with("presets/") && f.ends_with(".toml"))
+        });
         if let Some(why) = &style_css.unreadable {
             style_error = Some(FileError { at: "style.css".into(), message: format!("cannot read the file: {why}") });
         }
@@ -197,6 +297,7 @@ impl Backend for Real {
             found
         };
         let style_chain = |text: &str| Some(cfgload::style_chain_of(dir, text));
+        let preset_text = |name: &str| usable_preset(dir, name);
         let template = |f: ConfigFile| {
             let rel = match f {
                 ConfigFile::BarToml => "config/bar.toml",
@@ -246,51 +347,13 @@ impl Backend for Real {
 
     fn presets(&self, dir: &Path) -> Result<Vec<PresetView>, SettingsError> {
         let mut out = Vec::new();
-        for name in BUILTIN_PRESETS {
-            let colors = preset_colors(dir, name)?;
-            let mut contrast_of = PresetContrast::default();
-            for scheme in Scheme::ALL {
-                let Some(vars) = colors.vars(scheme) else { continue };
-                let summary = contrast::summary(&contrast::pairs(&colors.about, vars));
-                match scheme {
-                    Scheme::Dark => contrast_of.dark = Some(summary),
-                    Scheme::Light => contrast_of.light = Some(summary),
-                }
+        for name in BUILTIN_PRESETS.iter().map(|n| n.to_string()).chain(assets::user_presets(dir)) {
+            match preset_view(dir, &name) {
+                Ok(view) => out.push(view),
+                // A broken preset of the user's own keeps its entry, with what is wrong.
+                Err(_) if is_user_preset_name(&name) => out.push(broken_preset(dir, &name)),
+                Err(e) => return Err(e),
             }
-            let hex_in =
-                |scheme: Scheme, var: &str| colors.vars(scheme).and_then(|v| v.get(var)).map(|(c, _)| hex_of(*c));
-            let tune = colors
-                .about
-                .tune
-                .iter()
-                .map(|t| TuneView {
-                    var: t.var.clone(),
-                    label: t.label.clone(),
-                    editable: t.var == "accent",
-                    dark: hex_in(Scheme::Dark, &t.var),
-                    light: hex_in(Scheme::Light, &t.var),
-                })
-                .collect();
-            let user = format!("preset = \"{name}\"\n");
-            let config = load_config(Some((&user, "bar.toml")), &preset_text)
-                .config
-                .ok_or_else(|| internal(format!("preset {name} does not load")))?;
-            let first = config.bars.first().ok_or_else(|| internal(format!("preset {name} has no bar")))?;
-            out.push(PresetView {
-                name: (*name).to_string(),
-                title: colors.about.title.clone(),
-                description: colors.about.description.clone(),
-                schemes: colors.about.schemes.clone(),
-                bars: config.bars.len() as u32,
-                position: match first.position {
-                    Position::Top => "top".into(),
-                    Position::Bottom => "bottom".into(),
-                },
-                height: first.height,
-                floating: first.floating,
-                tune,
-                contrast: contrast_of,
-            });
         }
         Ok(out)
     }

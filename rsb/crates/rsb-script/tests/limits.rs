@@ -98,17 +98,31 @@ fn a_huge_json_walk_is_stopped_by_the_deadline_check_inside_the_callback() {
 
 #[test]
 fn a_big_json_decode_is_stopped_once_it_has_run_over_the_budget() {
-    let mut h = Harness::new();
+    use std::time::Duration;
+    // The parse is one call the interrupt cannot enter, so decode looks at the clock after it.
+    // Every read of this thread clock moves it a whole callback budget, so that look is over;
+    // the other limits are out of reach, so a slow PC cannot make a different one fire first.
+    let limits = Limits {
+        setup_budget: Duration::from_secs(60),
+        cpu_window_budget: Duration::from_secs(60),
+        hard_wall_budget: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let tick = StepTime { now: Default::default(), step: limits.callback_budget };
+    let mut h = Harness::with(limits, Some(std::sync::Arc::new(tick)));
     h.user(
         "widgets/jd.luau",
         &widget(
-            "return rsb.row { rsb.text 'x', on_click = function() local s = '[' .. string.rep('1,', 990000) .. '1]' rsb.json.decode(s) end }",
+            "return rsb.row { rsb.text 'x', on_click = function() local s = '[' .. string.rep('1,', 990000) .. '1]' rsb.log.info('before decode') rsb.json.decode(s) rsb.log.info('after decode') end }",
         ),
     );
     h.start(&[(1, "jd")]);
     h.click(1, first_click(h.root(1).unwrap()).unwrap());
     let plate = h.plate(1).expect("stopped");
     assert_eq!(plate, "STOPPED - jd ran over 10 ms; fix it and save");
+    // Stopped inside the decode: it was reached, and the line after it never ran.
+    assert_eq!(log_lines("jd: before decode").len(), 1);
+    assert!(log_lines("jd: after decode").is_empty());
 }
 
 #[test]
@@ -279,7 +293,13 @@ fn a_turn_is_fair_between_instances_and_leaves_the_rest_for_the_next_turn() {
 
 #[test]
 fn building_a_big_tree_of_bindings_is_not_an_update_loop() {
-    let mut h = Harness::new();
+    use std::time::Duration;
+    // The update-loop cap counts runs, not time: the thread clock stands still and the wall cap
+    // (a loaded CI runner went past 250 ms in one call) is out of reach, so a slow PC cannot stop
+    // the build first. sandbox.rs tests the time limits.
+    let limits = Limits { hard_wall_budget: Duration::from_secs(60), ..Limits::default() };
+    let still = StepTime { now: Default::default(), step: Duration::ZERO };
+    let mut h = Harness::with(limits, Some(std::sync::Arc::new(still)));
     h.user(
         "widgets/big.luau",
         &widget(
@@ -293,6 +313,6 @@ fn building_a_big_tree_of_bindings_is_not_an_update_loop() {
     );
     // 1500 bindings run once each while the tree is built: well over the 1000 re-run cap, and fine.
     h.start(&[(1, "big")]);
-    assert!(h.plate(1).is_none() || !h.plate(1).unwrap().contains("update loop"), "{:?}", h.plate(1));
+    assert_eq!(h.plate(1), None);
     assert_eq!(h.texts(1).len(), 1500);
 }

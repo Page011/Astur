@@ -503,7 +503,7 @@ fn a_stopped_builtin_restarts_after_one_second_doubling_to_the_cap() {
     let mut h = Harness::with(limits, None);
     h.builtin("widgets/bad.luau", &widget("while true do end return nil"));
     h.start(&[(1, "bad")]);
-    assert_eq!(h.plate(1).unwrap(), "STOPPED - bad ran over 50 ms while loading; restarting");
+    assert_eq!(h.plate(1).unwrap(), "STOPPED - bad ran over 100 ms while loading; restarting");
     let mut waits = Vec::new();
     for _ in 0..6 {
         let before = log_lines("restarting bad in").len();

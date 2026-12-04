@@ -5,16 +5,17 @@
 //! diagnostics with file:line:col, and a file that cannot be used at all
 //! leaves its part as `None` so the caller keeps the last good one.
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use rsb_core::config::{Config, DEFAULT_PRESET, load_config};
+use rsb_core::config::{Config, DEFAULT_PRESET, load_config, load_config_as};
 use rsb_core::contract::FileHash;
 use rsb_core::css::{BASE_SHEET, PRESET_SHEET, Stylesheet};
 use rsb_core::diag::{DiagKind, Diagnostic, Severity, SourcePos};
 use rsb_core::io::limits::{FILE_SHARING_RETRIES, FILE_SHARING_RETRY_DELAY};
-use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, STYLE_CSS};
+use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, PRESETS_DIR, STYLE_CSS};
 
 use crate::assets;
 use crate::fonts::{FontCache, FontFile, FontLoad};
@@ -188,7 +189,7 @@ fn build_from(dir: &Path, source: Source, fallback_preset: &str, fonts: &mut Fon
                 return Built {
                     config: None,
                     sheet: None,
-                    base_sheet: base_only(fallback_preset),
+                    base_sheet: base_only(dir, fallback_preset),
                     diagnostics,
                     fonts: Vec::new(),
                     font_files: Vec::new(),
@@ -199,33 +200,47 @@ fn build_from(dir: &Path, source: Source, fallback_preset: &str, fonts: &mut Fon
             }
         },
     };
+    // A preset file of the user's that is there but cannot be read is an
+    // error, as for bar.toml, never a missing preset.
+    let unreadable: RefCell<Option<(String, String)>> = RefCell::new(None);
     let preset_toml = |name: &str| -> Option<String> {
-        let name = match source {
-            Source::Shipped(p) if name == DEFAULT_PRESET => p,
-            // The user's own `preset` line is the one being swapped out.
-            Source::Swapped(p) => p,
-            _ => name,
-        };
-        assets::preset_toml(name).map(str::to_string)
+        if let Some(text) = assets::preset_toml(name) {
+            return Some(text.to_string());
+        }
+        assets::user_preset_file(dir, name, "toml").unwrap_or_else(|e| {
+            *unreadable.borrow_mut() = Some((name.to_string(), e));
+            None
+        })
     };
-    let load = load_config(user_toml.as_deref().map(|t| (t, BAR_TOML)), &preset_toml);
+    let user = user_toml.as_deref().map(|t| (t, BAR_TOML));
+    // Shipped and Swapped name the preset: it is read, and checked, as itself.
+    let load = match source.preset() {
+        Some(p) => load_config_as(user, p, &preset_toml),
+        None => load_config(user, &preset_toml),
+    };
     diagnostics.extend(load.diagnostics);
     let mut config = load.config;
+    if let Some((name, e)) = unreadable.take() {
+        let at = SourcePos::new(&format!("{PRESETS_DIR}/{name}.toml"), 0, 0);
+        diagnostics.push(Diagnostic::error(DiagKind::Config, Some(at), format!("cannot read the file: {e}")));
+        config = None;
+    }
     if let (Some(cfg), Some(p)) = (config.as_mut(), source.preset()) {
         cfg.preset = p.to_string();
     }
     let preset = config.as_ref().map_or(fallback_preset, |c| c.preset.as_str()).to_string();
 
     let mut sheet = Stylesheet::empty();
-    for (text, name) in [(assets::base_css(), BASE_SHEET), (assets::preset_css(&preset).unwrap_or(""), PRESET_SHEET)] {
-        let (part, diags) = Stylesheet::parse(text, name);
-        for d in diags {
-            log::warn!("built-in style {d}");
-        }
-        sheet.append(part);
-    }
+    let (part, diags) = Stylesheet::parse(assets::base_css(), BASE_SHEET);
+    diags.iter().for_each(|d| log::warn!("built-in style {d}"));
+    sheet.append(part);
+    let (part, preset_diags) = preset_sheet(dir, &preset);
+    sheet.append(part);
     let base_sheet = Arc::new(sheet.clone());
-    let mut usable = true;
+    // The user's own preset sheet is their file: its problems show on the bar,
+    // and an error keeps the last good sheet, as for style.css.
+    let mut usable = !preset_diags.iter().any(|d| d.severity == Severity::Error);
+    diagnostics.extend(preset_diags);
     if source.reads_user_files() {
         let mut seen = Visited::default();
         let before = diagnostics.len();
@@ -277,11 +292,43 @@ pub fn style_chain_of(dir: &Path, style_text: &str) -> Stylesheet {
 }
 
 /// The base theme plus a preset's sheet, nothing of the user's.
-fn base_only(preset: &str) -> Arc<Stylesheet> {
+fn base_only(dir: &Path, preset: &str) -> Arc<Stylesheet> {
     let mut sheet = Stylesheet::empty();
     sheet.append(Stylesheet::parse(assets::base_css(), BASE_SHEET).0);
-    sheet.append(Stylesheet::parse(assets::preset_css(preset).unwrap_or(""), PRESET_SHEET).0);
+    sheet.append(preset_sheet(dir, preset).0);
     Arc::new(sheet)
+}
+
+/// A preset's sheet. A built-in one is parsed as `preset.css` and its
+/// problems only logged; the user's own is parsed under its real name,
+/// `presets/<name>.css`, and its problems are returned.
+fn preset_sheet(dir: &Path, preset: &str) -> (Stylesheet, Vec<Diagnostic>) {
+    if let Some(css) = assets::preset_css(preset) {
+        let (part, diags) = Stylesheet::parse(css, PRESET_SHEET);
+        diags.iter().for_each(|d| log::warn!("built-in style {d}"));
+        return (part, Vec::new());
+    }
+    let name = format!("{PRESETS_DIR}/{preset}.css");
+    let css = match assets::user_preset_file(dir, preset, "css") {
+        Ok(css) => css.unwrap_or_default(),
+        Err(e) => {
+            let at = SourcePos::new(&name, 0, 0);
+            return (
+                Stylesheet::empty(),
+                vec![Diagnostic::error(DiagKind::Style, Some(at), format!("cannot read the file: {e}"))],
+            );
+        }
+    };
+    let (part, mut diags) = Stylesheet::parse(&css, &name);
+    // Only style.css follows @import; a preset's sheet is one file.
+    for (_, at) in part.imports() {
+        diags.push(Diagnostic::warning(
+            DiagKind::Style,
+            Some(at),
+            "@import is not followed in a preset's sheet; put the rules here or in style.css",
+        ));
+    }
+    (part, diags)
 }
 
 /// The style files looked at so far in one walk, and the ones being read now.
@@ -494,6 +541,62 @@ mod tests {
         assert!(b.diagnostics.is_empty());
         write(&dir, "bar.toml", "\u{feff}config_version = 1\n");
         assert!(build(dir.path(), None, "default").config.is_some());
+    }
+
+    #[test]
+    fn a_preset_of_the_users_own_is_read_from_the_presets_folder_and_a_built_in_name_stays_ours() {
+        let dir = TempDir::new("cfg");
+        write(&dir, "bar.toml", "preset = \"mine\"\n");
+        write(&dir, "presets/mine.toml", "[[bar]]\nheight = 44\n");
+        write(&dir, "presets/mine.css", ":root { --probe: #123456; }\n");
+        let b = build(dir.path(), None, "default");
+        let cfg = b.config.expect("mine");
+        assert_eq!((cfg.preset.as_str(), cfg.bars[0].height), ("mine", 44));
+        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        assert_eq!(probe(&b.sheet.expect("sheet")), "#123456");
+        // Shipped (the gallery picture) reads the preset from the folder too.
+        assert_eq!(build(dir.path(), Some("mine"), "default").config.expect("shipped").bars[0].height, 44);
+
+        // A bad value is a warning with its file; a broken sheet keeps the last good one.
+        write(&dir, "presets/mine.css", "bar { color: nope; }\n");
+        let b = build(dir.path(), None, "default");
+        assert!(b.sheet.is_some());
+        assert!(
+            b.diagnostics.iter().any(|d| d.pos.as_ref().is_some_and(|p| &*p.file == "presets/mine.css")),
+            "{:?}",
+            b.diagnostics
+        );
+        write(&dir, "presets/mine.css", "bar { color: red;\n");
+        assert!(build(dir.path(), None, "default").sheet.is_none());
+        // An @import is not followed there, and says so.
+        write(&dir, "presets/mine.css", "@import \"more.css\";\nbar { color: red; }\n");
+        let b = build(dir.path(), None, "default");
+        assert!(b.diagnostics.iter().any(|d| d.message.contains("@import is not followed")), "{:?}", b.diagnostics);
+        // A sheet that is there but cannot be read (a folder of that name) is an error, not an empty sheet.
+        std::fs::remove_file(dir.path().join("presets/mine.css")).unwrap();
+        std::fs::create_dir(dir.path().join("presets/mine.css")).unwrap();
+        let b = build(dir.path(), None, "default");
+        assert!(b.sheet.is_none() && b.diagnostics.iter().any(|d| d.message.starts_with("cannot read the file")));
+        std::fs::remove_dir(dir.path().join("presets/mine.css")).unwrap();
+
+        // Broken TOML is named as itself and refused, drawn alone (Shipped) or as the bar's own.
+        write(&dir, "presets/mine.toml", "[[bar]\n");
+        for b in [
+            build(dir.path(), Some("mine"), "default"),
+            build(dir.path(), None, "default"),
+            build_as(dir.path(), "mine"),
+        ] {
+            assert!(b.config.is_none(), "{:?}", b.diagnostics);
+            let d = b.diagnostics.iter().find(|d| d.severity == Severity::Error).expect("an error");
+            assert_eq!(d.pos.as_ref().map(|p| &*p.file), Some("presets/mine.toml"));
+        }
+        write(&dir, "presets/mine.toml", "[[bar]]\nheight = 44\n");
+
+        // presets\glass.toml is never read: glass is ours.
+        write(&dir, "bar.toml", "preset = \"glass\"\n");
+        write(&dir, "presets/glass.toml", "[[bar]]\nheight = 99\n");
+        assert_ne!(build(dir.path(), None, "default").config.expect("glass").bars[0].height, 99);
+        assert_eq!(assets::user_presets(dir.path()), vec!["mine".to_string()]);
     }
 
     #[test]

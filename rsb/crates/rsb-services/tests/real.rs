@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -13,7 +15,7 @@ use rsb_core::services::{ServiceEvent, ServiceId, ServiceStatus, check_value};
 use rsb_core::value::Value;
 use rsb_services::fake::FakeWorld;
 use rsb_services::{Hub, HubOptions, HubTiming, ServiceFactory};
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{FILETIME, HLOCAL, LocalFree};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eMultimedia, eRender,
@@ -22,9 +24,14 @@ use windows::Win32::Networking::NetworkListManager::{INetworkListManager, Networ
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Power::{
-    GetPwrCapabilities, GetSystemPowerStatus, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
+    EFFECTIVE_POWER_MODE, EFFECTIVE_POWER_MODE_V2, GetPwrCapabilities, GetSystemPowerStatus, PowerGetActiveScheme,
+    PowerReadACValue, PowerRegisterForEffectivePowerModeNotifications,
+    PowerUnregisterFromEffectivePowerModeNotifications, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemServices::{
+    GUID_POWERSCHEME_PERSONALITY, GUID_TYPICAL_POWER_SAVINGS, NO_SUBGROUP_GUID,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -336,6 +343,7 @@ fn window_matches_the_foreground_windows_program() {
 
 #[test]
 fn every_real_service_starts_stops_and_leaves_the_hub_clean() {
+    let _power = power_turn();
     let (hub, col) = real_hub();
     let ids = [
         ServiceId::System,
@@ -587,8 +595,60 @@ fn direct_overlay() -> Option<Option<GUID>> {
     }
 }
 
+/// Whether the active plan is Balanced or made from it, read straight from powrprof by the test.
+fn direct_plan_has_modes() -> bool {
+    let mut plan: *mut GUID = std::ptr::null_mut();
+    let mut personality = GUID::zeroed();
+    let mut size = size_of::<GUID>() as u32;
+    // SAFETY: Windows allocates the plan's GUID, read then freed once; the setting fits the live GUID it is read into.
+    unsafe {
+        if PowerGetActiveScheme(None, &mut plan).is_err() {
+            return false;
+        }
+        let read = PowerReadACValue(
+            None,
+            Some(plan),
+            Some(&NO_SUBGROUP_GUID),
+            Some(&GUID_POWERSCHEME_PERSONALITY),
+            None,
+            Some((&raw mut personality).cast()),
+            Some(&mut size),
+        );
+        LocalFree(Some(HLOCAL(plan.cast())));
+        read.is_ok() && personality == GUID_TYPICAL_POWER_SAVINGS
+    }
+}
+
+static EFFECTIVE: AtomicI32 = AtomicI32::new(-1);
+
+unsafe extern "system" fn on_effective(mode: EFFECTIVE_POWER_MODE, _context: *const c_void) {
+    EFFECTIVE.store(mode.0, Ordering::SeqCst);
+}
+
+/// Windows' effective power mode from the test's own registration: None when none comes in 5 s.
+fn direct_effective() -> Option<i32> {
+    let mut handle: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the callback is a plain function that lives for the process; `handle` receives the registration.
+    unsafe {
+        PowerRegisterForEffectivePowerModeNotifications(EFFECTIVE_POWER_MODE_V2, Some(on_effective), None, &mut handle)
+    }
+    .ok()?;
+    let came = eventually(Duration::from_secs(5), || EFFECTIVE.load(Ordering::SeqCst) >= 0);
+    // SAFETY: the handle came from the registration above and is released once.
+    let _ = unsafe { PowerUnregisterFromEffectivePowerModeNotifications(handle) };
+    came.then(|| EFFECTIVE.load(Ordering::SeqCst))
+}
+
+/// The real power services in one process share one notification slot and wake event, so a second one
+/// can take the wake that tells the first to publish again. Tests that start one take turns.
+fn power_turn() -> std::sync::MutexGuard<'static, ()> {
+    static POWER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    POWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn power_matches_the_overlay_scheme_and_the_power_capabilities() {
+    let _power = power_turn();
     let (hub, col) = real_hub();
     subscribe(&hub, ServiceId::Power, 1, None);
     let e = first_value(&col, ServiceId::Power);
@@ -597,17 +657,51 @@ fn power_matches_the_overlay_scheme_and_the_power_capabilities() {
     let read = unsafe { GetPwrCapabilities(&mut caps) };
     let sleeps = read && (caps.SystemS1 || caps.SystemS2 || caps.SystemS3 || caps.AoAc);
     let direct = direct_overlay();
+    let has_modes = direct_plan_has_modes();
+    let effective = direct_effective();
     println!(
-        "power: service mode={} mode_available={} can_sleep={}; direct overlay read {:?}, capabilities say sleep={sleeps}",
+        "power: service mode={} mode_available={} can_sleep={}; direct overlay read {:?}, plan has modes={has_modes}, \
+         effective mode {effective:?}, capabilities say sleep={sleeps}",
         text(&e, "mode"),
         flag(&e, "mode_available"),
         flag(&e, "can_sleep"),
         direct.map(|g| g.is_some())
     );
     assert_eq!(flag(&e, "can_sleep"), sleeps);
-    assert_eq!(flag(&e, "mode_available"), matches!(direct, Some(Some(_))), "available exactly when the overlay reads");
+    assert_eq!(
+        flag(&e, "mode_available"),
+        matches!(direct, Some(Some(_))) && has_modes,
+        "available exactly when the overlay reads and the plan has power modes"
+    );
     assert!(["efficiency", "balanced", "performance", "unknown"].contains(&text(&e, "mode").as_str()));
-    if let Some(Some(g)) = direct {
+    if let Some(m) = effective {
+        let expect = match m {
+            0 | 1 => "efficiency",
+            2 => "balanced",
+            3..=6 => "performance",
+            _ => "unknown",
+        };
+        // A first value published before the service's own notification came is published again when it does.
+        let later = || {
+            col.wait(Duration::from_secs(5), |ev| match ev {
+                rsb_core::msg::HubEvent::Service(s) if s.service == ServiceId::Power && s.value.is_some() => {
+                    (text(s, "mode") == expect).then_some(())
+                }
+                _ => None,
+            })
+        };
+        assert!(
+            text(&e, "mode") == expect || later().is_some(),
+            "mode follows Windows' effective power mode {m}: service said {}, expected {expect}",
+            text(&e, "mode")
+        );
+    }
+    // The overlay names the mode only where the slider sets it: a plan with power modes, in its balanced (2) or best
+    // performance (4) mode, not energy saver, game mode or the like; or when there is no effective mode to read.
+    if let Some(Some(g)) = direct
+        && has_modes
+        && effective.is_none_or(|m| matches!(m, 2 | 4))
+    {
         let expect = if g == GUID::zeroed() {
             Some("balanced")
         } else if g == GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a) {
@@ -658,6 +752,7 @@ fn the_real_power_service_with_a_recorder_never_reaches_windows() {
     use rsb_core::services::{PowerCommand, ServiceCommand};
     use std::sync::Arc;
 
+    let _power = power_turn();
     let recorder = Arc::new(Recorder::default());
     let options = HubOptions { power_actions: Some(recorder.clone()), ..HubOptions::default() };
     let hub = Hub::start_with(options, Hub::real_factory(), Box::new(|_| {}), HubTiming::default());
@@ -700,6 +795,7 @@ fn device_strings(col: &Collector) -> Vec<String> {
 #[test]
 fn no_device_name_or_id_reaches_the_log() {
     use rsb_core::services::{AudioDeviceCommand, ServiceCommand};
+    let _power = power_turn();
     logs::install();
     let (hub, col) = real_hub();
     for (n, id) in [ServiceId::Audio, ServiceId::Microphone, ServiceId::Media, ServiceId::Power].into_iter().enumerate()

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rsb_core::geom::RectPx;
-use rsb_core::msg::{ScriptIn, ScriptOut, ScriptSink};
+use rsb_core::msg::{ScriptOut, ScriptSink};
 use rsb_core::services::ServiceId;
 use rsb_core::time::{Clock, LocalTime, TimeZone};
 use rsb_core::value::Value;
@@ -50,8 +50,6 @@ pub const EXIT_USAGE: u8 = 2;
 /// Gap between two animation frames the stepper will not go below, so a scene
 /// that asks for "now" again cannot hold virtual time still.
 const MIN_STEP: Duration = Duration::from_micros(500);
-/// Real time a service change gets to travel from the fake to the script thread.
-const FAKE_SETTLE: Duration = Duration::from_millis(30);
 /// Most frame steps one stretch between two timeline lines may take.
 const MAX_STEPS_PER_GAP: u32 = 20_000;
 
@@ -264,29 +262,18 @@ impl Run {
         }
     }
 
-    /// One round trip to the script thread: when it answers, everything sent
-    /// before it has been taken in and the turn that ran it is over.
-    fn round_trip(&self) -> bool {
-        let Some(engine) = &self.engine else { return false };
-        let (tx, rx) = channel();
-        if engine.script_tx.send(ScriptIn::Status { reply: tx }).is_err() {
-            return false;
-        }
-        rx.recv_timeout(Duration::from_secs(5)).is_ok()
-    }
-
-    /// Lets the script thread, the loader threads and the hub finish what the
-    /// last step started: round trips to the script thread and a wake of the
-    /// app until nothing new arrives twice running. Timers that came due at
-    /// the virtual time also run (any message makes the script thread run its
-    /// due timers).
+    /// Lets the script thread, the hub and the loader threads finish what the
+    /// last step started: `Engine::sync`, then a wake of the app, until nothing new
+    /// arrives twice running. Timers that came due at the virtual time also
+    /// run (any message makes the script thread run its due timers).
     fn settle(&mut self) {
         let mut quiet = 0;
         for _ in 0..400 {
             let before = self.activity.count();
-            if !self.round_trip() {
+            if !self.engine.as_ref().is_some_and(Engine::sync) {
                 break;
             }
+            // The loader threads have no round trip: a moment for a picture in flight.
             std::thread::sleep(Duration::from_micros(300));
             self.deliver(UiEvent::Wake);
             if self.activity.count() == before {
@@ -370,8 +357,8 @@ impl Run {
         }
         shadow.insert(service, value.clone());
         drop(shadow);
+        // The fake hands the value to the hub's inbox here, ahead of `settle`'s first question to the hub.
         self.world.set(service, value);
-        std::thread::sleep(FAKE_SETTLE);
         self.settle();
     }
 
@@ -521,6 +508,7 @@ pub fn run(config_dir: Option<&Path>, log_dir: Option<&Path>, o: &TimelineOpts) 
             gate: Some(Gate::new(gate::select_render(false), Arc::new(Stats::off()))),
             images: Some(ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),
             observe: Some(observer),
+            offline: true,
         },
         Box::new(Sink { tx: ui_tx.clone(), activity: Arc::clone(&activity) }),
     );

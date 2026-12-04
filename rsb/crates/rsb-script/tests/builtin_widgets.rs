@@ -7,7 +7,7 @@ mod common;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -30,6 +30,7 @@ use rsb_core::time::ThreadTime;
 use rsb_core::value::Value;
 use rsb_render::{FontConfig, Renderer, render_offscreen};
 use rsb_script::{Limits, Runtime, ScriptOptions, SourceStore};
+use rsb_services::clock::ThreadCycleTime;
 
 // ---------------------------------------------------------------- harness
 
@@ -76,6 +77,13 @@ impl SourceStore for DiskStore {
     }
 }
 
+/// The bar's clock for the limits: CPU time of the script thread, so a test is
+/// not charged for the time Windows ran another test. Calibrated once.
+fn cpu() -> Arc<dyn ThreadTime> {
+    static CPU: OnceLock<Arc<ThreadCycleTime>> = OnceLock::new();
+    CPU.get_or_init(|| Arc::new(ThreadCycleTime::new())).clone()
+}
+
 /// The script harness of the script tests, with built-ins from `assets/`.
 fn bench() -> Harness {
     let mut h = Harness::new();
@@ -90,7 +98,7 @@ fn bench() -> Harness {
             path_env: path_env(),
             limits: Limits::default(),
             dark: true,
-            thread_time: None::<Arc<dyn ThreadTime>>,
+            thread_time: Some(cpu()),
             heartbeat: heartbeat.clone(),
         },
         Box::new(FakeHub(h.hub.clone(), heartbeat.clone(), h.hub_busy.clone())),

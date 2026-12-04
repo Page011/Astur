@@ -13,7 +13,7 @@ use crate::color::Color;
 use crate::contract::{AccentSchemes, AccentSet, AccentTokens, Lowest, SchemeContrast};
 use crate::css::cascade::{self, NodeInput, StyleEnv};
 use crate::css::select::MatchTree;
-use crate::css::{BASE_SHEET, MediaEnv, PRESET_SHEET, Stylesheet};
+use crate::css::{BASE_SHEET, MediaEnv, Stylesheet};
 use crate::diag::SourcePos;
 use crate::draw::{DrawCmd, DrawList, Fill};
 use crate::element::ElementKind;
@@ -163,7 +163,7 @@ impl MatchTree for RootTree {
 fn layer_of(file: &str) -> Layer {
     match file {
         BASE_SHEET => Layer::Base,
-        PRESET_SHEET => Layer::Preset,
+        f if crate::css::is_preset_sheet(f) => Layer::Preset,
         _ => Layer::User,
     }
 }

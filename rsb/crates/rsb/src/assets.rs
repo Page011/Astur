@@ -7,12 +7,12 @@ use std::path::{Component, Path, PathBuf};
 
 use std::sync::OnceLock;
 
-use rsb_core::config::BUILTIN_PRESETS;
+use rsb_core::config::{BUILTIN_PRESETS, is_user_preset_name};
 use rsb_core::contract::{FileHash, PresetContrast};
 use rsb_core::contrast::{self, AccentSurfaces};
 use rsb_core::css::{BASE_SHEET, PRESET_SHEET, Stylesheet};
 use rsb_core::diag::{DiagKind, Diagnostic, SourcePos};
-use rsb_core::paths::MAX_SOURCE_BYTES;
+use rsb_core::paths::{MAX_SOURCE_BYTES, PRESETS_DIR};
 use rsb_core::preset::{About, Scheme, parse_about};
 use rsb_script::SourceStore;
 
@@ -52,6 +52,44 @@ pub fn preset_css(name: &str) -> Option<&'static str> {
         return None;
     }
     file(&format!("presets/{name}.css"))
+}
+
+/// A preset's TOML: a built-in one, else the user's own
+/// `presets\<name>.toml` in `dir`. None: no such preset (or it cannot be read).
+pub fn preset_toml_in(dir: &Path, name: &str) -> Option<String> {
+    preset_toml(name).map(str::to_string).or_else(|| user_preset_file(dir, name, "toml").ok().flatten())
+}
+
+/// A preset's sheet, looked up as `preset_toml_in`; a preset of the user's
+/// own without a `.css` file has an empty one.
+pub fn preset_css_in(dir: &Path, name: &str) -> Option<String> {
+    if let Some(css) = preset_css(name) {
+        return Some(css.to_string());
+    }
+    user_preset_file(dir, name, "toml").ok().flatten()?;
+    Some(user_preset_file(dir, name, "css").ok().flatten().unwrap_or_default())
+}
+
+/// The user's own presets in `dir`: every `presets\<name>.toml` with a valid
+/// name, sorted.
+pub fn user_presets(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir.join(PRESETS_DIR)) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|f| f.strip_suffix(".toml").map(str::to_string))
+        .filter(|n| is_user_preset_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `presets\<name>.<ext>` of the user's own. `Ok(None)`: not a user preset
+/// name, or no such file; `Err`: the file is there but cannot be read.
+pub fn user_preset_file(dir: &Path, name: &str, ext: &str) -> Result<Option<String>, String> {
+    if !is_user_preset_name(name) {
+        return Ok(None);
+    }
+    crate::cfgload::read_capped(&dir.join(PRESETS_DIR).join(format!("{name}.{ext}")), MAX_SOURCE_BYTES)
 }
 
 pub fn base_css() -> &'static str {

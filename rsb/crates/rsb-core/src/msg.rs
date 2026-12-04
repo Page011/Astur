@@ -185,8 +185,9 @@ pub enum ScriptIn {
     /// refresh at once: waits do not count time spent asleep, so without
     /// this a minute clock could show the old time for up to a minute.
     ClockChanged,
-    /// Answered by the script thread itself; the pipe thread waits at most
-    /// 1 s for it, never the UI thread.
+    /// Answered by the script thread itself at the end of the turn that took
+    /// it in (after that turn's trees went out); the pipe thread waits at
+    /// most 1 s for it, never the UI thread.
     Status {
         reply: Sender<Vec<WidgetStatus>>,
     },

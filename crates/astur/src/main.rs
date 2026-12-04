@@ -19,7 +19,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
+    AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
+    Ordering,
 };
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -1701,13 +1702,14 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         tab_bars_repaint();
         bar_icons_retire();
         bar_icons_sweep();
-        if BAR_HEIGHT.load(Ordering::Relaxed) > 0 {
-            ensure_bars();
-        } else {
+        if BAR_HEIGHT.load(Ordering::Relaxed) == 0 {
             for b in BARS.lock().unwrap().iter() {
                 let _ = ShowWindow(hwnd_from(b.hwnd), SW_HIDE);
             }
         }
+        // With no bar it drops the hidden bars' wheel areas: else the wheel
+        // over that strip (RSB's, now) still went to Astur's own bar.
+        ensure_bars();
     } else if msg == WM_REARM_HOOKS && !EXITING.load(Ordering::Relaxed) {
         // Watchdog says the OS dropped our hooks. Re-install on this thread —
         // low-level hooks belong to the thread that pumps their messages.
@@ -5947,7 +5949,7 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
         // bar reserves its height plus the margin on both sides so tiles clear
         // the detached pill. A screen `monitors` leaves out has no bar: the
         // same bar_on as ensure_bars_inner, or its tiles would sit offset.
-        if cfg.bar_enabled
+        if legacy_bar(cfg)
             && cfg.bar_height > 0
             && !cfg.bar_autohide
             && config::bar_on(mask, index, index == primary)
@@ -19284,11 +19286,207 @@ fn focus_follow_worker() {
     }
 }
 
+/// Is Astur's own bar the one in use (`status_bar`)? Also for rsb once RSB
+/// has failed (`rsb_give_up`).
+fn legacy_bar(cfg: &Config) -> bool {
+    match cfg.bar_choice() {
+        config::StatusBar::Legacy => true,
+        config::StatusBar::Rsb => RSB_FAILED.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+/// `status_bar = rsb`: keep RSB running. Set by every config Astur applies
+/// (`apply_bar_statics`), which also signals `RSB_WAKE` for `rsb_worker`.
+static RSB_WANT: AtomicBool = AtomicBool::new(false);
+/// rsb.exe is missing or crashed 3 times in a minute: Astur's own bar stands
+/// in for it until Astur restarts.
+static RSB_FAILED: AtomicBool = AtomicBool::new(false);
+/// `yasb_port`, the port Astur serves workspaces on: rsb.exe is told it with
+/// `--wm-port`, and a change restarts RSB.
+static RSB_PORT: AtomicU16 = AtomicU16::new(6123);
+/// Auto-reset event: `RSB_WANT` or `RSB_PORT` was set (0 if it could not be made).
+static RSB_WAKE: LazyLock<isize> = LazyLock::new(|| unsafe {
+    use windows::Win32::System::Threading::CreateEventW;
+    CreateEventW(None, false, false, PCWSTR::null()).map_or(0, |h| h.0 as isize)
+});
+
+fn rsb_want(on: bool, port: u16) {
+    use windows::Win32::System::Threading::SetEvent;
+    RSB_PORT.store(port, Ordering::Relaxed);
+    RSB_WANT.store(on && !RSB_FAILED.load(Ordering::Relaxed), Ordering::Relaxed);
+    let _ = unsafe { SetEvent(HANDLE(*RSB_WAKE as _)) };
+}
+
+/// Block until `RSB_WANT` is `want`, or `until` passes.
+unsafe fn rsb_wait(want: bool, until: Option<Instant>) {
+    while RSB_WANT.load(Ordering::Relaxed) != want {
+        let ms = match until {
+            None => u32::MAX, // INFINITE
+            Some(t) => match t.checked_duration_since(Instant::now()) {
+                Some(d) => d.as_millis().max(1) as u32,
+                None => return,
+            },
+        };
+        let _ = WaitForSingleObject(HANDLE(*RSB_WAKE as _), ms);
+    }
+}
+
+/// The running bar, by the hidden window RSB keeps (rsb-win's
+/// `RsbHiddenWindow`): that window, to close it, its process, to wait on,
+/// and the port it looks for Astur on, which RSB puts in that window's title
+/// (none, from an RSB before `--wm-port`: its only port, 6123).
+unsafe fn rsb_find() -> Option<(HWND, HANDLE, u16)> {
+    let hwnd = FindWindowW(w!("RsbHiddenWindow"), PCWSTR::null()).ok()?;
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let process = OpenProcess(access, false, pid).ok()?;
+    let mut title = [0u16; 8];
+    let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+    let port = String::from_utf16_lossy(&title[..n])
+        .parse()
+        .unwrap_or(6123);
+    Some((hwnd, process, port))
+}
+
+/// Start rsb.exe with no window, as the desktop user even when Astur runs as
+/// admin (its widgets are scripts from user-writable files), on the port
+/// Astur serves workspaces on, and give it 10 s to show up.
+unsafe fn rsb_start(exe: &std::path::Path, port: u16) -> Option<(HWND, HANDLE, u16)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let port = port.to_string();
+    if uac_elevated() {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let args = format!("--wm-port {port}");
+        shell_execute_unelevated(&exe.to_string_lossy(), &args, SW_HIDE.0);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+    } else if let Err(e) = std::process::Command::new(exe)
+        .args(["--wm-port", &port])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        log_error!("RSB not started ({}): {e}", exe.display());
+    }
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(found) = rsb_find() {
+            return Some(found);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
+
+/// Tray Quit ends RSB too (D16) when Astur runs it, by the close RSB handles
+/// as its Quit. Not through `rsb_worker`: Astur exits before it would act.
+unsafe fn rsb_close() {
+    if RSB_WANT.swap(false, Ordering::Relaxed) {
+        if let Some((hwnd, process, _)) = rsb_find() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// Astur's bar for the rest of the session, and why.
+unsafe fn rsb_give_up(why: &str) {
+    log_error!("{why}: using Astur's own bar until Astur restarts");
+    RSB_FAILED.store(true, Ordering::Relaxed);
+    // The config Astur runs on, not a new read: a file another program holds
+    // open, or saved unreadable, must not leave the screen with no bar.
+    let cfg = UI_CFG.lock().unwrap().clone();
+    match cfg {
+        Some(cfg) => apply_config_full(cfg),
+        None => reload_config_now(),
+    }
+}
+
+/// Runs RSB (rsb.exe beside Astur) while `status_bar = rsb`, adopting one
+/// already running. Another bar picked: it is closed. Another port: it is
+/// started again on that one. It crashed: started
+/// again after 1 s, then 2 s; a third crash in a minute, or no rsb.exe, gives
+/// Astur's own bar back. It quit by itself (exit 0, its own Quit): left
+/// alone until rsb is picked again.
+fn rsb_worker() {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForMultipleObjects};
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| Some(e.parent()?.join("rsb.exe")));
+    let mut crashes: Vec<Instant> = Vec::new();
+    unsafe {
+        if *RSB_WAKE == 0 {
+            return rsb_give_up("RSB cannot be watched (no event)");
+        }
+        loop {
+            rsb_wait(true, None);
+            let Some(exe) = exe.as_deref().filter(|e| e.exists()) else {
+                return rsb_give_up("rsb.exe is not in Astur's folder");
+            };
+            // A bar already running is kept if it is on Astur's port, else
+            // replaced (the loop below sees another port at once).
+            let port = RSB_PORT.load(Ordering::Relaxed);
+            let why = match rsb_find().or_else(|| rsb_start(exe, port)) {
+                None => "no bar 10 s after starting it".to_string(),
+                Some((hwnd, process, on)) => {
+                    // Until it exits, or a wake finds another bar picked or
+                    // another port.
+                    let wake = HANDLE(*RSB_WAKE as _);
+                    while RSB_WANT.load(Ordering::Relaxed) && RSB_PORT.load(Ordering::Relaxed) == on
+                    {
+                        if WaitForMultipleObjects(&[process, wake], false, u32::MAX)
+                            == WAIT_OBJECT_0
+                        {
+                            break;
+                        }
+                    }
+                    let running = WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+                    if running {
+                        // The close RSB handles as its Quit; on another port
+                        // the loop starts it again.
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        if WaitForSingleObject(process, 5000) != WAIT_OBJECT_0 {
+                            log_error!("RSB did not close within 5 s");
+                        }
+                    }
+                    let mut code = 0u32;
+                    let _ = GetExitCodeProcess(process, &mut code);
+                    let _ = CloseHandle(process);
+                    if running || !RSB_WANT.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if code == 0 {
+                        log_info!("RSB quit; it starts again when rsb is picked again");
+                        rsb_wait(false, None);
+                        continue;
+                    }
+                    format!("exit code {code:#x}")
+                }
+            };
+            crashes.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+            crashes.push(Instant::now());
+            if crashes.len() >= 3 {
+                return rsb_give_up(&format!("RSB stopped 3 times in a minute ({why})"));
+            }
+            let secs = 1 << (crashes.len() - 1);
+            log_error!("RSB stopped ({why}); starting it again in {secs} s");
+            rsb_wait(
+                false,
+                Some(Instant::now() + std::time::Duration::from_secs(secs)),
+            );
+        }
+    }
+}
+
 /// Is widget `w` in a zone of a bar that is drawn? With the bar off (YASB,
 /// No bar) nothing is: the custom command used to keep running hidden every
 /// interval, its side effects included, with nothing showing its output.
 fn bar_shows(cfg: &Config, w: &str) -> bool {
-    cfg.bar_enabled
+    legacy_bar(cfg)
         && cfg.bar_height > 0
         && [&cfg.bar_left, &cfg.bar_center, &cfg.bar_right]
             .iter()
@@ -19299,13 +19497,14 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
     BAR_HEIGHT.store(
-        if cfg.bar_enabled {
+        if legacy_bar(cfg) {
             cfg.bar_height as isize
         } else {
             0
         },
         Ordering::Relaxed,
     );
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
     BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
     BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
     BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
@@ -19654,10 +19853,12 @@ fn config_watcher(unread: bool) {
             continue;
         }
         log_info!("config changed on disk — reloading {groups:?}");
-        // Statics the hooks/workers read directly.
+        // Statics the hooks/workers read directly. The theme first: it keeps
+        // this config (UI_CFG), which the RSB worker that the bar statics
+        // wake may apply at once (rsb_give_up).
         apply_hook_config(&cfg);
-        apply_bar_statics(&cfg);
         apply_theme(&cfg);
+        apply_bar_statics(&cfg);
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {
@@ -24607,13 +24808,14 @@ unsafe fn enable_shutdown_priv() {
 }
 
 unsafe fn reload_config_now() {
-    let cfg = match load_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            log_error!("config reload skipped, current settings kept: {e}");
-            return;
-        }
-    };
+    match load_config() {
+        Ok(cfg) => apply_config_full(cfg),
+        Err(e) => log_error!("config reload skipped, current settings kept: {e}"),
+    }
+}
+
+/// `cfg` applied to every part of Astur, the bars rebuilt.
+unsafe fn apply_config_full(cfg: Config) {
     apply_hook_config(&cfg);
     apply_theme(&cfg);
     apply_bar_statics(&cfg);
@@ -25361,6 +25563,7 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     TRAY_SETTINGS => tray_open_settings_async(),
                     TRAY_QUIT => {
                         tray_remove(h);
+                        rsb_close();
                         restore_all_windows();
                         PostQuitMessage(0);
                     }
@@ -26114,18 +26317,18 @@ fn main() {
         seed_fullscreen_windows();
 
         // Status bar on every monitor (waybar-style). Register the class once,
-        // build the font, then create a bar window per monitor.
-        if cfg.bar_enabled && cfg.bar_height > 0 {
-            // Class brush is a first-frame fallback only (paint is buffered).
-            let bar_brush = CreateSolidBrush(COLORREF(themed_bar_colors(&cfg).0));
-            let bwc = WNDCLASSW {
-                lpfnWndProc: Some(bar_wndproc),
-                hInstance: hinst,
-                hbrBackground: bar_brush,
-                lpszClassName: w!("astur_bar"),
-                ..Default::default()
-            };
-            RegisterClassW(&bwc);
+        // with the bar off too (a reload can turn it on), then create a bar
+        // window per monitor. Class brush is a first-frame fallback only.
+        let bar_brush = CreateSolidBrush(COLORREF(themed_bar_colors(&cfg).0));
+        let bwc = WNDCLASSW {
+            lpfnWndProc: Some(bar_wndproc),
+            hInstance: hinst,
+            hbrBackground: bar_brush,
+            lpszClassName: w!("astur_bar"),
+            ..Default::default()
+        };
+        RegisterClassW(&bwc);
+        if legacy_bar(&cfg) && cfg.bar_height > 0 {
             // Fonts are built lazily per monitor DPI on first paint.
             ensure_bars();
         }
@@ -26256,6 +26459,8 @@ fn main() {
         // Optional local-only named-pipe command API; blocks on its own worker.
         spawn_named("ipc", ipc_worker);
         spawn_named("yasb", yasb::worker);
+        // RSB, the bar, while status_bar = rsb.
+        spawn_named("rsb", rsb_worker);
         // Crash rescue: un-hide anything a previous (killed) instance left hidden
         // BEFORE the manager adopts windows. The shows are posted, so a window
         // whose show lands after the startup scan is adopted by its SHOW event.
