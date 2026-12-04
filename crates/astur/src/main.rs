@@ -25477,6 +25477,20 @@ unsafe fn tray_add(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
+/// `tray_add` on its own thread, for the tray window's own messages:
+/// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
+/// the main thread, which pumps the low-level hooks. A taskbar that has only
+/// just started may be slow, and Windows drops hooks that stall.
+unsafe fn tray_add_async(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("tray-add".to_string())
+        .spawn(move || unsafe { tray_add(hwnd_from(raw)) });
+    if spawned.is_err() {
+        tray_add(hwnd);
+    }
+}
+
 unsafe fn tray_remove(hwnd: HWND) {
     let nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -25545,7 +25559,7 @@ fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
         // Refused, harmlessly, by a taskbar that still has the icon.
-        tray_add(h);
+        tray_add_async(h);
         return LRESULT(0);
     }
     if msg == WM_TRAY {
