@@ -75,6 +75,17 @@ polling is needed.
  "layout": "mosaic", "icon": "", "windows": 0, "empty": true, "children": []}
 ```
 
+A widget changes a layout over the same connection:
+
+- `command layout next` / `command layout previous` step through `layout_cycle`
+  (every layout when it is empty), on the focused monitor's shown workspace.
+- Add `--workspace <name>` (the `name` from `query monitors`) to step that
+  workspace instead, on any monitor, shown or hidden. Focus does not move and no
+  workspace is switched.
+
+The reply has `"success": false` for an unknown workspace or anything else, and
+the change itself arrives as `workspace_updated`.
+
 Scripts can ask the named pipe instead (`ipc_enabled = true`, whatever the
 status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 (shown wrapped), or `error layouts not ready` during startup.
@@ -92,7 +103,7 @@ shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
 the same message as a `layout` command may still show the previous layout.
 
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
-modes, tiling-direction controls, arbitrary commands, and window title/process
+modes, tiling-direction controls, other commands, and window title/process
 metadata are not exposed. Unsupported commands return a failure response.
 
 The server binds **127.0.0.1 only**, rejects browser Origin headers, and caps

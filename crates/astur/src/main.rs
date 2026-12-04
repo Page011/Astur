@@ -13148,16 +13148,29 @@ unsafe fn run_bar_action(mgr: &mut Manager, hmon: isize, wgt: u8, button: u8, su
     }
 }
 
-/// Switch monitor `mi`'s ACTIVE workspace to `layout` (#28): a layout name,
-/// or `next` / `previous` from its current one (config::layout_step). Ignored
-/// if unknown or `mi` is gone. Retiles it. Takes the monitor rather than
-/// reading focused_mon so a bar click can change another screen's layout
-/// without moving the focus there.
+/// `set_layout_of` monitor `mi`'s ACTIVE workspace.
 unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
-    let Some(a) = mgr.monitors.get(mi).map(|m| m.active) else {
+    if let Some(a) = mgr.monitors.get(mi).map(|m| m.active) {
+        set_layout_of(mgr, mi, a, layout);
+    }
+}
+
+/// Switch workspace `wi` of monitor `mi` to `layout` (#28): a layout name, or
+/// `next` / `previous` from its current one (config::layout_step). Ignored if
+/// unknown or the workspace is gone. Retiles it if it is shown; a hidden one
+/// takes the layout when next shown. Takes the monitor rather than reading
+/// focused_mon so a bar click can change another screen's layout without
+/// moving the focus there.
+unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
+    let Some(active) = mgr
+        .monitors
+        .get(mi)
+        .filter(|m| wi < m.workspaces.len())
+        .map(|m| m.active)
+    else {
         return;
     };
-    let cur = mgr.layout(mi, a);
+    let cur = mgr.layout(mi, wi);
     let Some(new) = config::layout_step(&mgr.cfg.layout_cycle, cur, layout) else {
         return;
     };
@@ -13168,9 +13181,14 @@ unsafe fn set_workspace_layout(mgr: &mut Manager, mi: usize, layout: &str) {
     if config::is_strip(cur) && new != cur {
         cold_clear();
     }
-    mgr.monitors[mi].workspaces[a].layout = Some(new);
-    ensure_visible(mgr, mi, a);
-    retile_monitor(mgr, mi);
+    mgr.monitors[mi].workspaces[wi].layout = Some(new);
+    ensure_visible(mgr, mi, wi);
+    if wi == active {
+        retile_monitor(mgr, mi);
+    } else {
+        // Its cached picture, slid in on the next switch, shows the old layout.
+        snap_clear();
+    }
 }
 
 /// Repaint every bar (a value changed outside a snapshot: the mute state).

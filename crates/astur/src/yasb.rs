@@ -22,8 +22,21 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
-    Workspace { monitor: isize, index: usize },
-    Cycle { delta: i32, on_monitor: bool },
+    Workspace {
+        monitor: isize,
+        index: usize,
+    },
+    Cycle {
+        delta: i32,
+        on_monitor: bool,
+    },
+    /// Step the layout cycle (`delta` 1 or -1) of `target` (monitor handle,
+    /// workspace index), or of the focused monitor's active workspace. Moves
+    /// no focus and shows no workspace.
+    Layout {
+        target: Option<(isize, usize)>,
+        delta: i8,
+    },
 }
 
 #[derive(Default)]
@@ -291,6 +304,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         return;
     }
     let target = match focus {
+        Focus::Layout { target, delta } => return step_layout(mgr, target, delta),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
             .filter(|&mi| index < mgr.monitors[mi].workspaces.len())
@@ -309,6 +323,20 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     };
     if let Some((mi, wi)) = target {
         super::show_workspace(mgr, mi, wi);
+    }
+}
+
+unsafe fn step_layout(mgr: &mut Manager, target: Option<(isize, usize)>, delta: i8) {
+    let at = match target {
+        Some((monitor, index)) => mgr.mon_by_hmon(monitor).map(|mi| (mi, index)),
+        None => mgr
+            .monitors
+            .get(mgr.focused_mon)
+            .map(|m| (mgr.focused_mon, m.active)),
+    };
+    if let Some((mi, wi)) = at {
+        let step = if delta > 0 { "next" } else { "previous" };
+        super::set_layout_of(mgr, mi, wi, step);
     }
 }
 
@@ -391,9 +419,24 @@ fn dispatch(
                 None => Err("unsupported focus command"),
             }
         }
+        ["command", "layout", step @ ("next" | "previous"), target @ ..] => {
+            let delta = if *step == "next" { 1 } else { -1 };
+            let target = match target {
+                [] => Ok(None),
+                ["--workspace", name] => match snapshot.workspace(name) {
+                    Some(Focus::Workspace { monitor, index }) => Ok(Some((monitor, index))),
+                    _ => Err("unknown workspace"),
+                },
+                _ => Err("unsupported layout command"),
+            };
+            target.map(|target| {
+                enqueue(Focus::Layout { target, delta });
+                json!({})
+            })
+        }
         // YASB sends these after every event even for a workspace-only widget.
         ["query", "binding-modes"] => Ok(json!({"bindingModes": []})),
-        _ => Err("Astur supports workspace queries, subscriptions and focus commands only"),
+        _ => Err("Astur supports workspace queries, subscriptions, focus and layout commands only"),
     };
     response(command, result)
 }
@@ -764,6 +807,63 @@ mod tests {
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["success"], true);
         assert!(subscribed);
+    }
+
+    #[test]
+    fn layout_commands_take_a_direction_and_an_optional_workspace() {
+        let state = Snapshot::from_manager(&manager(false));
+        let monitors = state.monitors_json();
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command layout",
+            "command layout grid",
+            "command layout next --workspace",
+            "command layout next --workspace 999",
+            "command layout next --workspace 1 extra",
+            "command layout next 1",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send("command layout next"));
+        assert!(send("command layout previous --workspace 1"));
+        assert_eq!(
+            commands,
+            vec![
+                Focus::Layout {
+                    target: None,
+                    delta: 1
+                },
+                Focus::Layout {
+                    target: Some((0x1001, 0)),
+                    delta: -1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layout_command_changes_its_workspace_and_leaves_the_focus() {
+        let mut mgr = manager(false);
+        mgr.cfg.yasb_enabled = true;
+        mgr.cfg.layout_cycle = vec!["mosaic".into(), "grid".into()];
+        let before = Snapshot::from_manager(&mgr);
+        let (focused, active) = (mgr.focused_mon, mgr.monitors[0].active);
+        let hidden = (active + 1) % mgr.monitors[0].workspaces.len();
+        let monitor = mgr.monitors[0].hmon;
+        let target = Some((monitor, hidden));
+        unsafe { focus_workspace(&mut mgr, Focus::Layout { target, delta: 1 }) };
+        assert_eq!(mgr.layout(0, hidden), "mosaic");
+        unsafe { focus_workspace(&mut mgr, Focus::Layout { target, delta: -1 }) };
+        assert_eq!(mgr.layout(0, hidden), "grid");
+        assert_eq!((mgr.focused_mon, mgr.monitors[0].active), (focused, active));
+        assert_eq!(mgr.layout(0, active), "dwindle", "only the target");
+        assert!(!before.matches(&mgr), "published: workspace_updated");
     }
 
     #[test]
