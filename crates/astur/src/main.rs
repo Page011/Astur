@@ -25536,7 +25536,11 @@ unsafe fn tray_add_async(hwnd: HWND) {
         .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
     if spawned.is_err() {
         TRAY_READDS.abandon();
-        log_error!("cannot start a thread to add the tray icon again");
+        // With no log worker yet, logging would start one, and `spawn_named`
+        // panics when it cannot.
+        if LOG_WORKER.get().is_some() {
+            log_error!("cannot start a thread to add the tray icon again");
+        }
     }
 }
 
