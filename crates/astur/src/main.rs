@@ -25461,6 +25461,14 @@ unsafe fn tray_icon() -> HICON {
 /// "TaskbarCreated" as the tray window knows it (setup_tray).
 static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
+/// Destroy a `tray_icon` the shell has copied. The stock fallback is shared
+/// and not ours to destroy.
+unsafe fn tray_icon_free(icon: HICON) {
+    if LoadIconW(None, IDI_APPLICATION).ok() != Some(icon) {
+        let _ = DestroyIcon(icon);
+    }
+}
+
 unsafe fn tray_add(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -25475,19 +25483,60 @@ unsafe fn tray_add(hwnd: HWND) {
         nid.szTip[i] = c;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    // The shell keeps its own copy.
+    tray_icon_free(nid.hIcon);
 }
 
-/// `tray_add` on its own thread, for the tray window's own messages:
+/// Requests for a job that one worker at a time serves: any number made while
+/// it runs add up to one more run.
+struct Coalesce(AtomicU32);
+
+impl Coalesce {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Records a request. True: no worker is serving, so the caller starts one.
+    fn request(&self) -> bool {
+        self.0.fetch_add(1, Ordering::AcqRel) == 0
+    }
+
+    /// The worker: runs `job` until no request has arrived during a run.
+    fn run(&self, mut job: impl FnMut()) {
+        loop {
+            let seen = self.0.load(Ordering::Acquire);
+            job();
+            if self.0.fetch_sub(seen, Ordering::AcqRel) == seen {
+                return;
+            }
+        }
+    }
+
+    /// No worker could be started: forget the requests.
+    fn abandon(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+static TRAY_READDS: Coalesce = Coalesce::new();
+
+/// `tray_add` on a worker thread, for the tray window's own messages:
 /// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
 /// the main thread, which pumps the low-level hooks. A taskbar that has only
-/// just started may be slow, and Windows drops hooks that stall.
+/// just started may be slow, and Windows drops hooks that stall. Elevated, any
+/// process can send those messages: one worker however many arrive, and none
+/// if the thread cannot start, never an add on this thread.
 unsafe fn tray_add_async(hwnd: HWND) {
+    if !TRAY_READDS.request() {
+        return;
+    }
     let raw = hwnd.0 as isize;
     let spawned = std::thread::Builder::new()
         .name("tray-add".to_string())
-        .spawn(move || unsafe { tray_add(hwnd_from(raw)) });
+        .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
     if spawned.is_err() {
-        tray_add(hwnd);
+        TRAY_READDS.abandon();
+        log_error!("cannot start a thread to add the tray icon again");
     }
 }
 
@@ -26577,6 +26626,26 @@ mod tests {
         assert!(tray_readd_msg(0xC123, 0xC123));
         assert!(!tray_readd_msg(0xC123, 0xC124));
         assert!(!tray_readd_msg(0, 0), "unregistered: WM_NULL is not it");
+    }
+
+    /// Any process may send the elevated tray window TaskbarCreated: however
+    /// many arrive, one worker runs, and one that arrives mid-add runs again.
+    #[test]
+    fn tray_readds_share_one_worker_and_lose_no_request() {
+        let readds = Coalesce::new();
+        assert!(readds.request(), "idle: start a worker");
+        assert!(!readds.request(), "one is already running");
+        let mut runs = 0;
+        readds.run(|| {
+            runs += 1;
+            if runs == 1 {
+                assert!(!readds.request(), "mid-add: no second worker");
+            }
+        });
+        assert_eq!(runs, 2);
+        assert!(readds.request(), "the worker has left");
+        readds.abandon();
+        assert!(readds.request(), "a failed spawn must not wedge the guard");
     }
 
     #[test]
