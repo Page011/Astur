@@ -57,6 +57,7 @@ pub struct Config {
     pub workspace_names: Vec<String>, // optional display names, in workspace order
     pub workspace_icons: Vec<String>, // optional short labels/icons, in workspace order
     pub layout: String,            // default layout: one of LAYOUTS
+    pub layout_cycle: Vec<String>, // what next / previous step through, in order; empty = LAYOUTS
     pub monitor_layouts: Vec<String>, // per monitor (1st entry = monitor 1); "" = `layout`
     pub workspace_layouts: Vec<String>, // per workspace number; "" = its monitor's layout
     pub monitor_outer_gaps: Vec<String>, // per monitor, gap_entry form; "" = `outer_gap`
@@ -608,20 +609,40 @@ pub fn strip_vertical(layout: &str) -> bool {
     layout == "scrolling_vertical"
 }
 
+/// The layouts `next` / `previous` step through: `layout_cycle`'s known
+/// names in its order, else all of LAYOUTS. Never empty.
+pub fn cycle_list(cycle: &[String]) -> Vec<&'static str> {
+    let mut list: Vec<&'static str> = Vec::new();
+    for name in cycle {
+        if let Some(&l) = LAYOUTS.iter().find(|l| **l == name.as_str()) {
+            if !list.contains(&l) {
+                list.push(l);
+            }
+        }
+    }
+    if list.is_empty() {
+        list.extend_from_slice(LAYOUTS);
+    }
+    list
+}
+
 /// What the `layout` action's argument `arg` switches a workspace on `cur`
-/// to (#28): a name from LAYOUTS, or `next` / `previous`, which step through
-/// LAYOUTS in order and wrap both ways (from an unknown `cur`: the first).
-/// None for anything else, so it is the one check of that argument for the
-/// IPC, extra hotkeys and Settings.
-pub fn layout_step(cur: &str, arg: &str) -> Option<&'static str> {
-    let d = match arg {
-        "next" => 1,
-        "previous" => LAYOUTS.len() - 1,
+/// to (#28): a name from LAYOUTS (listed in `cycle` or not), or `next` /
+/// `previous`, which step through `cycle_list(cycle)` and wrap both ways
+/// (from a `cur` outside it: its first / its last). None for anything else,
+/// so it is the one check of that argument for the IPC, extra hotkeys and
+/// Settings.
+pub fn layout_step(cycle: &[String], cur: &str, arg: &str) -> Option<&'static str> {
+    let forward = match arg {
+        "next" => true,
+        "previous" => false,
         _ => return LAYOUTS.iter().find(|l| **l == arg).copied(),
     };
-    Some(match LAYOUTS.iter().position(|l| *l == cur) {
-        Some(i) => LAYOUTS[(i + d) % LAYOUTS.len()],
-        None => LAYOUTS[0],
+    let list = cycle_list(cycle);
+    let n = list.len();
+    Some(match list.iter().position(|l| *l == cur) {
+        Some(i) => list[(i + if forward { 1 } else { n - 1 }) % n],
+        None => list[if forward { 0 } else { n - 1 }],
     })
 }
 
@@ -1195,6 +1216,7 @@ impl Config {
             ],
             workspace_icons: Vec::new(),
             layout: "dwindle".to_string(),
+            layout_cycle: Vec::new(),
             monitor_layouts: Vec::new(),
             workspace_layouts: Vec::new(),
             monitor_outer_gaps: Vec::new(),
@@ -1649,6 +1671,14 @@ start_tiled = true
 #         scrolling_vertical | mosaic | floating
 layout = dwindle
 
+# The layouts Alt+Y / Alt+Shift+Y (and the layout action's next / previous)
+# step through, in this order, e.g. layout_cycle = dwindle, mosaic, scrolling
+# Empty = every layout above, in that order. A layout left out can still be
+# set by name; stepping from it goes to the first (previous: the last).
+# -name skips a layout too, and keeps its place in Settings. With every entry
+# skipped none is listed, so every layout is stepped through.  list
+layout_cycle =
+
 # Per-monitor layout, by monitor number (1 = leftmost, as in window_rules).
 # Empty or 'default' = use layout above. Example: scrolling on monitor 1 and
 # master on monitor 3:  monitor_layouts = scrolling, , master
@@ -1936,6 +1966,8 @@ config_folder = appdata
 log_level = error
 # Local named-pipe command API. Pipe name only; no remote/network listener.
 # The pipe is restricted to your own user account and rejects remote clients.
+# `help` lists the verbs; `layouts` answers every monitor's and workspace's
+# layout as one line, ok {json}.
 ipc_enabled = false
 ipc_pipe = astur
 # Allow `launch <command>` over IPC to run arbitrary commands. Window-management
@@ -3103,6 +3135,23 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.layout = m;
                 }
             }
+            "layout_cycle" => {
+                // Typos and repeats drop out; nothing left = every layout.
+                let mut l: Vec<String> = Vec::new();
+                for s in parse_list(v) {
+                    let s = s.to_ascii_lowercase();
+                    let name = s.trim_start_matches('-');
+                    if LAYOUTS.contains(&name)
+                        && !l.iter().any(|x| x.trim_start_matches('-') == name)
+                    {
+                        l.push(s);
+                    }
+                }
+                if l.iter().all(|s| s.starts_with('-')) {
+                    l.clear();
+                }
+                c.layout_cycle = l;
+            }
             "monitor_layouts" | "workspace_layouts" => {
                 // Positional: blanks must survive so "scrolling, , master"
                 // still means monitor 3. `default` and typos read as blank
@@ -3803,6 +3852,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         workspace_names,
         workspace_icons,
         layout,
+        layout_cycle,
         monitor_layouts,
         workspace_layouts,
         monitor_outer_gaps,
@@ -4000,7 +4050,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(wm: scroll_width_presets);
     diff!(wm: outer_gap_extra, monitor_outer_gaps);
     diff!(wm: scroll_height_presets, scroll_center, scroll_peek, tab_bar_height);
-    diff!(live: scroll_move);
+    diff!(live: scroll_move, layout_cycle);
     diff!(wm: bar_enabled, bar_height, bar_bottom, bar_floating, bar_margin, bar_autohide);
     diff!(wm: status_bar);
     // `shape` decides floating, which changes the reserved height; `monitors`
@@ -5088,13 +5138,19 @@ outer_gap = 4
         assert_eq!(LAYOUTS.len(), 10);
         // next / previous: rows right after columns, vertical right after
         // scrolling, mosaic and floating last, then wrap.
-        assert_eq!(layout_step("columns", "next"), Some("rows"));
-        assert_eq!(layout_step("rows", "next"), Some("grid"));
-        assert_eq!(layout_step("scrolling", "next"), Some("scrolling_vertical"));
-        assert_eq!(layout_step("scrolling_vertical", "next"), Some("mosaic"));
-        assert_eq!(layout_step("mosaic", "next"), Some("floating"));
-        assert_eq!(layout_step("floating", "next"), Some("dwindle"));
-        assert_eq!(layout_step("dwindle", "previous"), Some("floating"));
+        assert_eq!(layout_step(&[], "columns", "next"), Some("rows"));
+        assert_eq!(layout_step(&[], "rows", "next"), Some("grid"));
+        assert_eq!(
+            layout_step(&[], "scrolling", "next"),
+            Some("scrolling_vertical")
+        );
+        assert_eq!(
+            layout_step(&[], "scrolling_vertical", "next"),
+            Some("mosaic")
+        );
+        assert_eq!(layout_step(&[], "mosaic", "next"), Some("floating"));
+        assert_eq!(layout_step(&[], "floating", "next"), Some("dwindle"));
+        assert_eq!(layout_step(&[], "dwindle", "previous"), Some("floating"));
         assert!(!is_strip("mosaic") && !is_strip("floating"));
         let c = parse_text("workspace_layouts = , mosaic, floating");
         assert_eq!(c.workspace_layouts, vec!["", "mosaic", "floating"]);
@@ -5199,14 +5255,59 @@ outer_gap = 4
     #[test]
     fn layout_step_cycles_both_ways() {
         let (first, last) = (LAYOUTS[0], LAYOUTS[LAYOUTS.len() - 1]);
-        assert_eq!(layout_step(first, "next"), Some(LAYOUTS[1]));
-        assert_eq!(layout_step(last, "next"), Some(first));
-        assert_eq!(layout_step(first, "previous"), Some(last));
-        assert_eq!(layout_step(LAYOUTS[1], "previous"), Some(first));
-        assert_eq!(layout_step("bogus", "next"), Some(first));
-        assert_eq!(layout_step(first, "grid"), Some("grid"));
-        assert_eq!(layout_step(first, "nope"), None);
-        assert_eq!(layout_step(first, ""), None);
+        assert_eq!(layout_step(&[], first, "next"), Some(LAYOUTS[1]));
+        assert_eq!(layout_step(&[], last, "next"), Some(first));
+        assert_eq!(layout_step(&[], first, "previous"), Some(last));
+        assert_eq!(layout_step(&[], LAYOUTS[1], "previous"), Some(first));
+        assert_eq!(layout_step(&[], "bogus", "next"), Some(first));
+        assert_eq!(layout_step(&[], "bogus", "previous"), Some(last));
+        assert_eq!(layout_step(&[], first, "grid"), Some("grid"));
+        assert_eq!(layout_step(&[], first, "nope"), None);
+        assert_eq!(layout_step(&[], first, ""), None);
+    }
+
+    #[test]
+    fn layout_cycle_parses_in_order_without_typos_or_repeats() {
+        assert!(Config::defaults().layout_cycle.is_empty());
+        let c = parse_text("layout_cycle = Mosaic, scrolling, nope, mosaic, , grid");
+        assert_eq!(c.layout_cycle, vec!["mosaic", "scrolling", "grid"]);
+        for none in ["", "nope", " , ,"] {
+            let c = parse_text(&format!("layout_cycle = {none}"));
+            assert!(c.layout_cycle.is_empty(), "{none:?}");
+        }
+        assert_eq!(
+            parse_pair(default_config_text(), "").layout_cycle,
+            Config::defaults().layout_cycle
+        );
+    }
+
+    /// `-name` holds a skipped layout's place, so Settings can show it there.
+    #[test]
+    fn layout_cycle_keeps_a_skipped_layouts_place() {
+        let c = parse_text("layout_cycle = dwindle, -Rows, grid, rows, -grid, -nope");
+        assert_eq!(c.layout_cycle, vec!["dwindle", "-rows", "grid"]);
+        assert_eq!(cycle_list(&c.layout_cycle), vec!["dwindle", "grid"]);
+        assert!(parse_text("layout_cycle = -grid, -rows")
+            .layout_cycle
+            .is_empty());
+    }
+
+    #[test]
+    fn layout_step_follows_the_cycle_list() {
+        let cycle: Vec<String> = ["mosaic", "grid", "scrolling"].map(String::from).into();
+        let step = |cur, arg| layout_step(&cycle, cur, arg);
+        assert_eq!(step("mosaic", "next"), Some("grid"));
+        assert_eq!(step("scrolling", "next"), Some("mosaic"));
+        assert_eq!(step("mosaic", "previous"), Some("scrolling"));
+        // From a layout left out of the list: its ends.
+        assert_eq!(step("floating", "next"), Some("mosaic"));
+        assert_eq!(step("floating", "previous"), Some("scrolling"));
+        // Naming a layout works whether or not it is listed.
+        assert_eq!(step("mosaic", "floating"), Some("floating"));
+        let one = vec!["rows".to_string()];
+        assert_eq!(layout_step(&one, "rows", "next"), Some("rows"));
+        assert_eq!(layout_step(&one, "rows", "previous"), Some("rows"));
+        assert_eq!(layout_step(&one, "grid", "next"), Some("rows"));
     }
 
     #[test]

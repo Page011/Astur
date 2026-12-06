@@ -58,6 +58,11 @@ Alt is Left Alt. Change it in Settings > Shortcuts.
 
 Every other key and option is in Settings, and commented in `astur.conf`.
 
+Alt+Y steps through the layouts in `layout_cycle`: in Settings > Layout, tick
+the corner box of each layout to keep and drag them into order. Widgets and
+scripts can read the active layout
+([format](integrations/yasb/README.md#layout-and-workspace-state)).
+
 ## Build
 
 Needs Windows, [Rust stable](https://rustup.rs) (MSVC) and the Visual Studio C++
