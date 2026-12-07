@@ -98,7 +98,8 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -3543,15 +3544,59 @@ fn bar_colors(cfg: &Config, light: bool) -> (u32, u32, u32, u32) {
 }
 
 /// The Windows accent colour (COLORREF) for `accent_source = windows`,
-/// `palette = system` and `focused_border = accent`; NO_ACCENT until read or when DWM does not say.
+/// `palette = system` and `focused_border = accent`, as [on dark, on light];
+/// NO_ACCENT until read or when Windows does not say.
 /// apply_theme reads it at startup and on every reload, and
 /// windows_accent_worker when Windows changes it.
-static SYS_ACCENT: AtomicU32 = AtomicU32::new(NO_ACCENT);
+static SYS_ACCENT: [AtomicU32; 2] = [AtomicU32::new(NO_ACCENT), AtomicU32::new(NO_ACCENT)];
 const NO_ACCENT: u32 = u32::MAX;
+/// Windows' apps mode is light: the shade a window border takes, which has no
+/// surface of its own.
+static APPS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn sys_accent(light: bool) -> u32 {
+    SYS_ACCENT[light as usize].load(Ordering::Relaxed)
+}
+
+/// Re-read the accent; true when either shade changed.
+fn store_sys_accent() -> bool {
+    let now = read_sys_accent();
+    let dark = SYS_ACCENT[0].swap(now[0], Ordering::Relaxed) != now[0];
+    let light = SYS_ACCENT[1].swap(now[1], Ordering::Relaxed) != now[1];
+    dark || light
+}
+
+/// [on dark, on light] from Windows' accent palette; without one, DWM's base
+/// colour for both.
+fn read_sys_accent() -> [u32; 2] {
+    let mut palette = [0u8; 32];
+    let mut cb = 32u32;
+    // SAFETY: reads at most `cb` bytes into the 32-byte buffer.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            ACCENT_KEY,
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    };
+    let base = read_dwm_accent();
+    [false, true].map(|light| {
+        read.is_ok()
+            .then(|| config::accent_shade(&palette, light))
+            .flatten()
+            .unwrap_or(base)
+    })
+}
+
+const ACCENT_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent");
 
 /// DwmGetColorizationColor as a COLORREF (it answers 0xAARRGGBB; the alpha
 /// is a blend weight for the frame, not part of the colour).
-fn read_sys_accent() -> u32 {
+fn read_dwm_accent() -> u32 {
     let mut argb = 0u32;
     let mut opaque = BOOL(0);
     // SAFETY: both out-params point at live locals.
@@ -3564,11 +3609,7 @@ fn read_sys_accent() -> u32 {
 /// Every bar colour for `cfg` at a theme: the palette's roles under the
 /// pinned keys (astur-config), then the Windows accent for `palette = system`.
 fn bar_roles(cfg: &Config, light: bool) -> config::BarRoles {
-    system_roles(
-        cfg,
-        cfg.bar_roles(light),
-        SYS_ACCENT.load(Ordering::Relaxed),
-    )
+    system_roles(cfg, cfg.bar_roles(light), sys_accent(light))
 }
 
 /// `Config::with_windows_accent` for the accent as SYS_ACCENT holds it.
@@ -8457,7 +8498,7 @@ unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
     let color = COLORREF(border_color(
         cfg,
         focused,
-        SYS_ACCENT.load(Ordering::Relaxed),
+        sys_accent(APPS_LIGHT.load(Ordering::Relaxed)),
     ));
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -21025,7 +21066,7 @@ fn pal() -> Pal {
     let (selbg, selfg) = cfg.popup_accent_pair(
         base.selbg,
         base.selfg,
-        known_accent(SYS_ACCENT.load(Ordering::Relaxed)),
+        known_accent(sys_accent(THEME_LIGHT.load(Ordering::Relaxed))),
     );
     Pal {
         bg: cfg.popup_bg.unwrap_or(base.bg),
@@ -21083,6 +21124,11 @@ fn theme_light(theme: &str, apps_light: bool) -> bool {
 /// repaints the bar and tab bars whose colours differ. No reload, so no window
 /// is restyled or re-tiled. UI_CFG is only read: the config watcher owns it.
 fn follow_apps_theme() {
+    let apps = windows_apps_light();
+    if APPS_LIGHT.swap(apps, Ordering::Relaxed) != apps {
+        // The borders take the other shade.
+        push_cmd(Cmd::AccentChanged);
+    }
     let auto = UI_CFG
         .lock()
         .unwrap()
@@ -21103,7 +21149,8 @@ fn apply_theme(cfg: &Config) {
         theme_light(&cfg.theme, windows_apps_light()),
         Ordering::Relaxed,
     );
-    SYS_ACCENT.store(read_sys_accent(), Ordering::Relaxed);
+    APPS_LIGHT.store(windows_apps_light(), Ordering::Relaxed);
+    store_sys_accent();
     ACRYLIC_ON.store(cfg.acrylic, Ordering::Relaxed);
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
@@ -25623,11 +25670,11 @@ fn windows_theme_worker(tray: isize) {
     });
 }
 
-/// Follows the Windows accent colour (DWM's key holds it).
-fn windows_accent_worker() {
-    watch_user_key(w!("Software\\Microsoft\\Windows\\DWM"), || {
-        let now = read_sys_accent();
-        if SYS_ACCENT.swap(now, Ordering::Relaxed) != now {
+/// Follows the Windows accent colour under `key`: DWM's holds the base colour,
+/// Explorer's the shades, and either may be written first.
+fn windows_accent_worker(key: PCWSTR) {
+    watch_user_key(key, || {
+        if store_sys_accent() {
             push_cmd(Cmd::AccentChanged);
         }
     });
@@ -26593,7 +26640,10 @@ fn main() {
         let tray = setup_tray(hinst);
         let tray_hwnd = tray.map_or(0, |h| h.0 as isize);
         spawn_named("windows-theme", move || windows_theme_worker(tray_hwnd));
-        spawn_named("windows-accent", windows_accent_worker);
+        spawn_named("windows-accent", || {
+            windows_accent_worker(w!("Software\\Microsoft\\Windows\\DWM"))
+        });
+        spawn_named("windows-shades", || windows_accent_worker(ACCENT_KEY));
 
         // Focus-follows-mouse poll loop (no-op unless enabled in config).
         spawn_named("focus-follow", focus_follow_worker);

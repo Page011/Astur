@@ -992,6 +992,16 @@ const CLASSIC_LIGHT_SWATCHES: [u32; 8] = [
     rgb(0xA8457F),
 ];
 
+/// The shade of the Windows accent its own controls use: light 2 on a dark
+/// surface, dark 1 on a light one. `palette` is `AccentPalette` (HKCU,
+/// ...\Explorer\Accent): eight RGBA entries from light 3 to dark 3. COLORREF;
+/// None when it is too short.
+pub fn accent_shade(palette: &[u8], light: bool) -> Option<u32> {
+    let at = if light { 4 } else { 1 } * 4;
+    let rgb = palette.get(at..at + 3)?;
+    Some(u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]))
+}
+
 /// The palette `name` names; classic for anything else.
 pub fn palette(name: &str) -> &'static Palette {
     PALETTES
@@ -6459,6 +6469,18 @@ floating = true"
                 ("date", "pink")
             ]
         );
+    }
+
+    #[test]
+    fn the_accent_is_lighter_on_dark_than_on_light() {
+        // Windows' default blue, as AccentPalette holds it.
+        let palette: [u8; 32] = [
+            0x99, 0xEB, 0xFF, 0, 0x4C, 0xC2, 0xFF, 0, 0x00, 0x91, 0xF8, 0, 0x00, 0x78, 0xD4, 0,
+            0x00, 0x67, 0xC0, 0, 0x00, 0x3E, 0x92, 0, 0x00, 0x1A, 0x68, 0, 0xF7, 0x63, 0x0C, 0,
+        ];
+        assert_eq!(accent_shade(&palette, false), Some(0x00FF_C24C)); // #4CC2FF
+        assert_eq!(accent_shade(&palette, true), Some(0x00C0_6700)); // #0067C0
+        assert_eq!(accent_shade(&palette[..6], false), None);
     }
 
     #[test]

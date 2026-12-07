@@ -892,7 +892,7 @@ impl App {
         let light = ctx.theme() == egui::Theme::Light;
         sys::set_window_light(light);
         theme_title_bar(ctx, light);
-        sync_accent(ctx, sys::accent().filter(|_| self.cfg.accent_windows));
+        sync_accent(ctx, sys::accent(light).filter(|_| self.cfg.accent_windows));
         self.keys(ctx);
         self.tick_trial(ctx, Instant::now());
         self.find = Find {
@@ -2164,9 +2164,10 @@ impl App {
     }
 
     fn bar_body(&mut self, ui: &mut Ui) {
-        let roles = self
-            .cfg
-            .with_windows_accent(self.cfg.bar_roles(!ui.visuals().dark_mode), sys::accent());
+        let roles = self.cfg.with_windows_accent(
+            self.cfg.bar_roles(!ui.visuals().dark_mode),
+            sys::accent(!ui.visuals().dark_mode),
+        );
         let apply = if self.find.on() {
             None
         } else {
@@ -9343,7 +9344,7 @@ fn bar_preview(ui: &mut Ui, c: &Config, h: f32) {
     let draw = drawable(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter_at(rect);
-    let r = c.with_windows_accent(c.bar_roles(light), sys::accent());
+    let r = c.with_windows_accent(c.bar_roles(light), sys::accent(light));
     let k = |v: i32| v as f32 * PREVIEW;
     let desk = if light {
         Color32::from_rgb(188, 200, 216)
@@ -10463,7 +10464,7 @@ mod sys {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY,
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET,
-        RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+        RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     };
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -10532,8 +10533,28 @@ mod sys {
         }
     }
 
-    /// The Windows accent colour (COLORREF), as the WM reads it.
-    pub fn accent() -> Option<u32> {
+    /// The Windows accent colour (COLORREF) for a light or dark surface, as
+    /// the WM reads it; DWM's base colour when there is no palette.
+    pub fn accent(light: bool) -> Option<u32> {
+        let mut palette = [0u8; 32];
+        let mut cb = 32u32;
+        // SAFETY: reads at most `cb` bytes into the 32-byte buffer.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+                w!("AccentPalette"),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(palette.as_mut_ptr().cast()),
+                Some(&mut cb),
+            )
+        };
+        if read.is_ok() {
+            if let Some(shade) = astur_config::accent_shade(&palette, light) {
+                return Some(shade);
+            }
+        }
         let mut argb = 0u32;
         let mut opaque = BOOL(0);
         // SAFETY: both out-params point at live locals.
@@ -10546,6 +10567,13 @@ mod sys {
     pub fn repaint_on_colour_change(ctx: eframe::egui::Context) {
         let mode = ctx.clone();
         std::thread::spawn(move || watch_user_key(PERSONALIZE, || mode.request_repaint()));
+        let shades = ctx.clone();
+        std::thread::spawn(move || {
+            watch_user_key(
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+                || shades.request_repaint(),
+            )
+        });
         std::thread::spawn(move || {
             watch_user_key(w!("Software\\Microsoft\\Windows\\DWM"), || {
                 ctx.request_repaint()
