@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=astur-settings.rc");
     println!("cargo:rerun-if-changed=../astur/assets/astur.manifest");
     println!("cargo:rerun-if-changed=../astur/assets/astur.ico");
+    println!("cargo:rerun-if-changed=../astur/assets/astur-white.ico");
     embed_resource::compile(
         "astur-settings.rc",
         [

@@ -97,7 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -123,10 +125,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -2719,6 +2721,9 @@ enum Cmd {
     /// normal title rates the queue never grows; it bounds kHz title spam and
     /// renames piling up behind a long command (BAR-10).
     BarRefresh,
+    /// Windows' accent colour changed (windows_accent_worker): repaint what
+    /// uses it and owe every window its border again.
+    AccentChanged,
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -2792,6 +2797,7 @@ impl Cmd {
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
+            Cmd::AccentChanged => "AccentChanged",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -3537,16 +3543,60 @@ fn bar_colors(cfg: &Config, light: bool) -> (u32, u32, u32, u32) {
     (r.bg, r.fg, r.accent, r.muted)
 }
 
-/// The Windows accent colour (COLORREF) for `palette = system`; NO_ACCENT
-/// until read or when DWM does not say. apply_theme reads it, at startup and
-/// on every reload, as `theme = auto` reads the light/dark switch: neither
-/// follows a later change in Windows by itself.
-static SYS_ACCENT: AtomicU32 = AtomicU32::new(NO_ACCENT);
+/// The Windows accent colour (COLORREF) for `accent_source = windows`,
+/// `palette = system` and `focused_border = accent`, as [on dark, on light];
+/// NO_ACCENT until read or when Windows does not say.
+/// apply_theme reads it at startup and on every reload, and
+/// windows_accent_worker when Windows changes it.
+static SYS_ACCENT: [AtomicU32; 2] = [AtomicU32::new(NO_ACCENT), AtomicU32::new(NO_ACCENT)];
 const NO_ACCENT: u32 = u32::MAX;
+/// Windows' apps mode is light: the shade a window border takes, which has no
+/// surface of its own.
+static APPS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn sys_accent(light: bool) -> u32 {
+    SYS_ACCENT[light as usize].load(Ordering::Relaxed)
+}
+
+/// Re-read the accent; true when either shade changed.
+fn store_sys_accent() -> bool {
+    let now = read_sys_accent();
+    let dark = SYS_ACCENT[0].swap(now[0], Ordering::Relaxed) != now[0];
+    let light = SYS_ACCENT[1].swap(now[1], Ordering::Relaxed) != now[1];
+    dark || light
+}
+
+/// [on dark, on light] from Windows' accent palette; without one, DWM's base
+/// colour for both.
+fn read_sys_accent() -> [u32; 2] {
+    let mut palette = [0u8; 32];
+    let mut cb = 32u32;
+    // SAFETY: reads at most `cb` bytes into the 32-byte buffer.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            ACCENT_KEY,
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr().cast()),
+            Some(&mut cb),
+        )
+    };
+    let base = read_dwm_accent();
+    [false, true].map(|light| {
+        read.is_ok()
+            .then(|| config::accent_shade(&palette, light))
+            .flatten()
+            .unwrap_or(base)
+    })
+}
+
+const ACCENT_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent");
 
 /// DwmGetColorizationColor as a COLORREF (it answers 0xAARRGGBB; the alpha
 /// is a blend weight for the frame, not part of the colour).
-fn read_sys_accent() -> u32 {
+fn read_dwm_accent() -> u32 {
     let mut argb = 0u32;
     let mut opaque = BOOL(0);
     // SAFETY: both out-params point at live locals.
@@ -3559,27 +3609,16 @@ fn read_sys_accent() -> u32 {
 /// Every bar colour for `cfg` at a theme: the palette's roles under the
 /// pinned keys (astur-config), then the Windows accent for `palette = system`.
 fn bar_roles(cfg: &Config, light: bool) -> config::BarRoles {
-    system_roles(
-        cfg,
-        cfg.bar_roles(light),
-        SYS_ACCENT.load(Ordering::Relaxed),
-    )
+    system_roles(cfg, cfg.bar_roles(light), sys_accent(light))
 }
 
-/// `palette = system` with the Windows accent `sys` known: it replaces the
-/// palette's accent unless `accent` is pinned, and the text on it is black
-/// or white by its luminance unless `accent_fg` is pinned. Pure.
-fn system_roles(cfg: &Config, mut r: config::BarRoles, sys: u32) -> config::BarRoles {
-    if cfg.bar_palette != "system" || sys == NO_ACCENT {
-        return r;
-    }
-    if cfg.bar_accent.is_none() {
-        r.accent = sys;
-    }
-    if cfg.bar_accent_fg.is_none() {
-        r.accent_fg = config::text_on(r.accent);
-    }
-    r
+/// `Config::with_windows_accent` for the accent as SYS_ACCENT holds it.
+fn system_roles(cfg: &Config, r: config::BarRoles, sys: u32) -> config::BarRoles {
+    cfg.with_windows_accent(r, known_accent(sys))
+}
+
+fn known_accent(sys: u32) -> Option<u32> {
+    (sys != NO_ACCENT).then_some(sys)
 }
 
 /// How the active workspace is marked (navbar `workspace_style`).
@@ -8439,6 +8478,15 @@ unsafe fn apply_styles(mgr: &Manager) {
     }
 }
 
+/// The border colour (COLORREF) with the Windows accent at `accent`. Pure.
+fn border_color(cfg: &Config, focused: bool, accent: u32) -> u32 {
+    match focused {
+        true if cfg.border_uses_accent() && accent != NO_ACCENT => accent,
+        true => cfg.focused_border,
+        false => cfg.unfocused_border,
+    }
+}
+
 /// The DWM border colour alone: style_window's border half, and the whole of
 /// the #19.1 re-assert (reassert_borders), which must not touch the alpha.
 unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
@@ -8447,11 +8495,11 @@ unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
-    let color = COLORREF(if focused {
-        cfg.focused_border
-    } else {
-        cfg.unfocused_border
-    });
+    let color = COLORREF(border_color(
+        cfg,
+        focused,
+        sys_accent(APPS_LIGHT.load(Ordering::Relaxed)),
+    ));
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_BORDER_COLOR,
@@ -14080,6 +14128,8 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // its top). Cleared here too, before any title is read, so a rename
         // from now on queues exactly one more refresh.
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
+        // All of it is the loop's tail: the border pass and update_bar.
+        Cmd::AccentChanged => {}
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -20034,6 +20084,7 @@ fn manager_loop(cfg: Config) {
         let styled_before = STYLED_FOCUS.load(Ordering::Relaxed);
         let focus_before = mgr.focused();
         let foreground = matches!(cmd, Cmd::Focused(_));
+        let accent = matches!(cmd, Cmd::AccentChanged);
         // Per-command probe: time in `process` and in the fixed tail (styles,
         // bar, index sync), SetWindowPos calls issued and skipped as already in
         // place, queue depth left behind. Everything here is skipped unless
@@ -20096,6 +20147,19 @@ fn manager_loop(cfg: Config) {
             let styled = STYLED_FOCUS.load(Ordering::Relaxed);
             if mgr.cfg.border_enabled && (styled != styled_before || foreground) {
                 recheck.note(Instant::now(), styled_before, styled);
+            }
+            // A new accent: the focused border may be it, and apps that
+            // follow it (#19.1) rewrite every window's border. The pass sets
+            // each again a moment later.
+            if mgr.cfg.border_enabled && accent {
+                for h in mgr
+                    .monitors
+                    .iter()
+                    .flat_map(|m| &m.workspaces)
+                    .flat_map(|ws| &ws.windows)
+                {
+                    recheck.note(Instant::now(), *h, 0);
+                }
             }
             update_bar(&mgr);
             tab_bars_publish(&mgr);
@@ -20999,34 +21063,43 @@ fn pal() -> Pal {
     };
     let cfg = UI_CFG.lock().unwrap();
     let Some(cfg) = cfg.as_ref() else { return base };
+    let (selbg, selfg) = cfg.popup_accent_pair(
+        base.selbg,
+        base.selfg,
+        known_accent(sys_accent(THEME_LIGHT.load(Ordering::Relaxed))),
+    );
     Pal {
         bg: cfg.popup_bg.unwrap_or(base.bg),
         fg: cfg.popup_fg.unwrap_or(base.fg),
         dim: cfg.popup_muted.unwrap_or(base.dim),
-        selbg: cfg.popup_accent.unwrap_or(base.selbg),
-        selfg: cfg.popup_accent_fg.unwrap_or(base.selfg),
+        selbg,
+        selfg,
         frame: cfg.popup_border.unwrap_or(base.frame),
         divider: cfg.popup_border.unwrap_or(base.divider),
     }
 }
 
+const PERSONALIZE_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
 /// Windows "apps use light theme" flag (Settings > Personalisation > Colours).
 fn windows_apps_light() -> bool {
+    windows_light(w!("AppsUseLightTheme"))
+}
+
+/// The same for the taskbar and tray ("Windows mode"). Missing = dark.
+fn windows_taskbar_light() -> bool {
+    windows_light(w!("SystemUsesLightTheme"))
+}
+
+fn windows_light(value: PCWSTR) -> bool {
     unsafe {
-        let sub: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let val: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
         let mut data: u32 = 0;
         let mut cb: u32 = core::mem::size_of::<u32>() as u32;
         RegGetValueW(
             HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            PCWSTR(val.as_ptr()),
+            PERSONALIZE_KEY,
+            value,
             RRF_RT_REG_DWORD,
             None,
             Some(&mut data as *mut u32 as *mut c_void),
@@ -21037,17 +21110,47 @@ fn windows_apps_light() -> bool {
     }
 }
 
+/// Is `theme` light, with Windows' apps mode at `apps_light`? Pure.
+fn theme_light(theme: &str, apps_light: bool) -> bool {
+    match theme {
+        "light" => true,
+        "auto" => apps_light,
+        _ => false,
+    }
+}
+
+/// `theme = auto` after Windows' apps mode may have changed. Only the flag
+/// moves: popups read it on their next paint, and the manager's refresh
+/// repaints the bar and tab bars whose colours differ. No reload, so no window
+/// is restyled or re-tiled. UI_CFG is only read: the config watcher owns it.
+fn follow_apps_theme() {
+    let apps = windows_apps_light();
+    if APPS_LIGHT.swap(apps, Ordering::Relaxed) != apps {
+        // The borders take the other shade.
+        push_cmd(Cmd::AccentChanged);
+    }
+    let auto = UI_CFG
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| c.theme == "auto");
+    if !auto {
+        return;
+    }
+    let light = windows_apps_light();
+    if THEME_LIGHT.swap(light, Ordering::Relaxed) != light {
+        push_cmd(Cmd::BarRefresh);
+    }
+}
+
 /// Resolve `theme = dark|light|auto` into THEME_LIGHT (startup + hot-reload).
 fn apply_theme(cfg: &Config) {
-    let light = match cfg.theme.as_str() {
-        "light" => true,
-        "auto" => windows_apps_light(),
-        _ => false,
-    };
-    THEME_LIGHT.store(light, Ordering::Relaxed);
-    if cfg.bar_palette == "system" {
-        SYS_ACCENT.store(read_sys_accent(), Ordering::Relaxed);
-    }
+    THEME_LIGHT.store(
+        theme_light(&cfg.theme, windows_apps_light()),
+        Ordering::Relaxed,
+    );
+    APPS_LIGHT.store(windows_apps_light(), Ordering::Relaxed);
+    store_sys_accent();
     ACRYLIC_ON.store(cfg.acrylic, Ordering::Relaxed);
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
@@ -25468,15 +25571,30 @@ const TRAY_SETTINGS: usize = 1;
 const TRAY_QUIT: usize = 2;
 
 // The Astur logo (site favicon, 32x32 transparent), embedded so the tray icon needs
-// no external file or resource compiler.
+// no external file or resource compiler. The white one is the same bird (same
+// alpha) for a dark taskbar.
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
+const TRAY_ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/tray-icon-white.png");
+
+/// The bird that shows against the taskbar: black on light, white on dark.
+fn tray_png(light_taskbar: bool) -> &'static [u8] {
+    if light_taskbar {
+        TRAY_ICON_PNG
+    } else {
+        TRAY_ICON_WHITE_PNG
+    }
+}
 
 /// Build the tray HICON from the embedded PNG (Win10/11 accept PNG icon bits).
 /// Falls back to the stock application icon if creation fails.
 unsafe fn tray_icon() -> HICON {
-    CreateIconFromResourceEx(TRAY_ICON_PNG, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+    let png = tray_png(windows_taskbar_light());
+    CreateIconFromResourceEx(png, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
         .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
 }
+
+/// "TaskbarCreated" as the tray window knows it (setup_tray).
+static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn tray_add(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
@@ -25492,6 +25610,88 @@ unsafe fn tray_add(hwnd: HWND) {
         nid.szTip[i] = c;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+/// Swap the tray icon for the one the current taskbar theme asks for.
+unsafe fn tray_retheme(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON,
+        hIcon: tray_icon(),
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    // The shell keeps its own copy.
+    let _ = DestroyIcon(nid.hIcon);
+}
+
+/// Runs `changed` after every write to a value of `key` (under HKCU), for
+/// good. Watching the registry rather than waiting for a broadcast message,
+/// which may not reach an elevated Astur. Blocks: give it its own thread.
+fn watch_user_key(key: PCWSTR, mut changed: impl FnMut()) {
+    unsafe {
+        let mut open = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_NOTIFY, &mut open).is_err() {
+            log_error!("cannot watch Windows' colour settings; a later change is not followed");
+            return;
+        }
+        while RegNotifyChangeKeyValue(
+            open,
+            BOOL(0),
+            REG_NOTIFY_CHANGE_LAST_SET,
+            HANDLE::default(),
+            BOOL(0),
+        )
+        .is_ok()
+        {
+            changed();
+        }
+        let _ = RegCloseKey(open);
+    }
+}
+
+/// Follows Windows switching between light and dark: the tray bird with the
+/// taskbar's mode, and `theme = auto` with the apps' mode. `tray` is 0 with no
+/// tray icon. Its own thread: Shell_NotifyIconW can block, which the hook
+/// thread must not.
+fn windows_theme_worker(tray: isize) {
+    let mut light = windows_taskbar_light();
+    watch_user_key(PERSONALIZE_KEY, move || {
+        let now = windows_taskbar_light();
+        if now != light {
+            light = now;
+            if tray != 0 {
+                unsafe { tray_retheme(hwnd_from(tray)) };
+            }
+        }
+        follow_apps_theme();
+    });
+}
+
+/// Follows the Windows accent colour under `key`: DWM's holds the base colour,
+/// Explorer's the shades, and either may be written first.
+fn windows_accent_worker(key: PCWSTR) {
+    watch_user_key(key, || {
+        if store_sys_accent() {
+            push_cmd(Cmd::AccentChanged);
+        }
+    });
+}
+
+/// `tray_add` on its own thread, for the tray window's own messages:
+/// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
+/// the main thread, which pumps the low-level hooks. A taskbar that has only
+/// just started may be slow, and Windows drops hooks that stall.
+unsafe fn tray_add_async(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("tray-add".to_string())
+        .spawn(move || unsafe { tray_add(hwnd_from(raw)) });
+    if spawned.is_err() {
+        tray_add(hwnd);
+    }
 }
 
 unsafe fn tray_remove(hwnd: HWND) {
@@ -25553,7 +25753,18 @@ unsafe fn tray_open_settings_async() {
     }
 }
 
+/// Is `msg` the "TaskbarCreated" broadcast (`taskbar_created`, 0 when it could
+/// not be registered)? The new taskbar holds no icons: add ours again.
+fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
+    taskbar_created != 0 && msg == taskbar_created
+}
+
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
+        // Refused, harmlessly, by a taskbar that still has the icon.
+        tray_add_async(h);
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         // Classic NOTIFYICON callback: lParam low word = the mouse message.
         let event = (l.0 as u32) & 0xFFFF;
@@ -25620,6 +25831,14 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
         None,
     )
     .ok()?;
+    // The marker registers the same name later and gets the same number; this
+    // window is made first and keeps its own copy. Elevated, UIPI would drop
+    // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
+    let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+    TRAY_TASKBAR_MSG.store(taskbar_created, Ordering::Relaxed);
+    if taskbar_created != 0 && process_elevated() {
+        let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
+    }
     tray_add(hwnd);
     Some(hwnd)
 }
@@ -26419,6 +26638,12 @@ fn main() {
         // System tray icon — the control surface for Astur Full (no console in
         // release): left/double-click opens Settings, right-click menu = Settings/Quit.
         let tray = setup_tray(hinst);
+        let tray_hwnd = tray.map_or(0, |h| h.0 as isize);
+        spawn_named("windows-theme", move || windows_theme_worker(tray_hwnd));
+        spawn_named("windows-accent", || {
+            windows_accent_worker(w!("Software\\Microsoft\\Windows\\DWM"))
+        });
+        spawn_named("windows-shades", || windows_accent_worker(ACCENT_KEY));
 
         // Focus-follows-mouse poll loop (no-op unless enabled in config).
         spawn_named("focus-follow", focus_follow_worker);
@@ -26552,6 +26777,15 @@ mod tests {
         // Cancellable: Astur keeps running after these.
         assert!(!exit_restore_msg(WM_QUERYENDSESSION, 0));
         assert!(!exit_restore_msg(WM_ENDSESSION, 0));
+    }
+
+    /// A new taskbar (Explorer, or a bar that replaces its tray, restarting)
+    /// holds no icons until each app adds its own again.
+    #[test]
+    fn a_new_taskbar_gets_the_tray_icon_again() {
+        assert!(tray_readd_msg(0xC123, 0xC123));
+        assert!(!tray_readd_msg(0xC123, 0xC124));
+        assert!(!tray_readd_msg(0, 0), "unregistered: WM_NULL is not it");
     }
 
     #[test]
@@ -29202,6 +29436,41 @@ mod tests {
         // Fitted to the bar, never enlarged.
         let (lw, lh) = logo_dims(36);
         assert!(lw <= *w as i32 && lh <= 18 && lw > lh, "{lw}x{lh}");
+    }
+
+    #[test]
+    fn only_theme_auto_follows_the_windows_apps_switch() {
+        for apps_light in [false, true] {
+            assert!(theme_light("light", apps_light));
+            assert!(!theme_light("dark", apps_light));
+            assert_eq!(theme_light("auto", apps_light), apps_light);
+        }
+    }
+
+    #[test]
+    fn the_focused_border_takes_the_accent_when_asked() {
+        let mut cfg = config::parse_text("focused_border = #112233\nunfocused_border = #445566");
+        let (own, other) = (0x0033_2211, 0x0066_5544);
+        assert_eq!(border_color(&cfg, true, 0x00D4_7800), own);
+        cfg.focused_border_accent = true;
+        assert_eq!(border_color(&cfg, true, 0x00D4_7800), 0x00D4_7800);
+        assert_eq!(border_color(&cfg, false, 0x00D4_7800), other);
+        assert_eq!(border_color(&cfg, true, NO_ACCENT), own, "unread accent");
+    }
+
+    #[test]
+    fn the_tray_bird_contrasts_with_the_taskbar() {
+        assert_eq!(tray_png(true), TRAY_ICON_PNG, "light taskbar: black");
+        assert_eq!(tray_png(false), TRAY_ICON_WHITE_PNG, "dark taskbar: white");
+        // Both decode as icons.
+        for png in [TRAY_ICON_PNG, TRAY_ICON_WHITE_PNG] {
+            unsafe {
+                let icon =
+                    CreateIconFromResourceEx(png, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+                        .expect("the tray PNG decodes");
+                let _ = DestroyIcon(icon);
+            }
+        }
     }
 
     #[test]
