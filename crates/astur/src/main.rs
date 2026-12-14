@@ -32,11 +32,11 @@ mod yasb;
 use astur_config as config;
 use config::{config_path, load_config, Config, HotkeyDef, WindowRule};
 use layout::{
-    clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset, grid_layout,
-    master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick,
-    mosaic_resized, next_preset, park_spot, peek_px, resize_dwindle, rows_layout, scroll_to_show,
-    snap_offset, split_ratio, strip_base, strip_layout, strip_layout_v, strip_spans, transpose,
-    Center, StripCol, StripOut, Vis, MOSAIC_MAX,
+    bleed_sliver, clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset,
+    grid_layout, master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout,
+    mosaic_pick, mosaic_resized, next_preset, park_spot, peek_px, resize_dwindle, rows_layout,
+    scroll_to_show, snap_offset, split_ratio, strip_base, strip_layout, strip_layout_v,
+    strip_spans, transpose, Center, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
 use windows::core::{w, PCWSTR};
@@ -157,8 +157,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetColorizationColor, DwmGetWindowAttribute, DwmRegisterThumbnail,
     DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
     DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-    DWM_TNP_VISIBLE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Threading::{
@@ -1691,6 +1691,9 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         return LRESULT(0);
     } else if msg == WM_TAB_BARS {
         tab_bars_sync();
+        return LRESULT(0);
+    } else if msg == WM_PEEK_GHOSTS {
+        peek_ghosts_sync();
         return LRESULT(0);
     } else if msg == WM_RELOAD {
         // Config changed: drop the per-DPI fonts and rebuild bars (must happen
@@ -3808,6 +3811,9 @@ const WM_REBUILD_BARS: u32 = WM_USER + 7;
 // Custom message (to the marker window): the manager published new tab bars
 // (TAB_SNAPSHOT); create, move, repaint and destroy them on the main thread.
 const WM_TAB_BARS: u32 = WM_USER + 8;
+// Custom message (to the marker window): the manager published new peek
+// ghosts (GHOST_SNAPSHOT); make the ghost windows match on the main thread.
+const WM_PEEK_GHOSTS: u32 = WM_USER + 12;
 // SetTimer id for the bar clock tick.
 const BAR_TIMER_ID: usize = 1;
 
@@ -5443,6 +5449,7 @@ const BLOCK_CLASSES: &[&str] = &[
     "astur_bar",
     "astur_slide",
     "astur_tabs",
+    "astur_peek",
 ];
 
 /// Is an already-tracked handle still worth re-homing on a display change?
@@ -19244,6 +19251,247 @@ unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
 }
 
+// =========================================================================
+// Peek ghosts (scrolling layout, #31)
+// =========================================================================
+//
+// A column that would peek past its monitor's edge parks instead when the
+// overhang lands on a neighbouring monitor (layout::classify: a strip never
+// bleeds onto a neighbour). Its sliver went missing with it: with a monitor
+// to the right, the next column never showed at the right edge, while the
+// left edge (no monitor there) showed its sliver. A ghost puts the sliver
+// back without the bleed: an Astur window (class `astur_peek`) over the
+// sliver's on-screen part, showing that part of the parked window as a live
+// DWM thumbnail. The manager builds them after every command
+// (strip_after_command); the main thread owns the windows and makes them
+// match (peek_ghosts_sync), the same split as the tab bars. Cosmetic: no
+// placement reads them, and a lost update leaves a stale ghost, never a
+// misplaced window. Only a warm window gets one: a cold parked surface is
+// blank (WARM). A click on a ghost is a sliver click (Cmd::PeekClick).
+
+/// One ghost, built by the manager.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GhostData {
+    owner: isize, // the parked tile it shows
+    rect: RECT,   // physical screen rect: the sliver's on-screen part (layout::bleed_sliver)
+    src: RECT,    // the same part in the owner's window coordinates (its thumbnail source)
+    below: isize, // z-order: right below this window, the focused tile (0 = HWND_TOP)
+    alpha: u8,    // the unfocused dimming the real sliver would have
+}
+
+/// The manager's latest ghosts, read by peek_ghosts_sync.
+static GHOST_SNAPSHOT: Mutex<Vec<GhostData>> = Mutex::new(Vec::new());
+/// A WM_PEEK_GHOSTS is posted and not handled yet.
+static GHOST_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// A ghost window, its thumbnail and what it shows (None: not placed yet).
+struct GhostWin {
+    hwnd: isize,
+    thumb: isize, // HTHUMBNAIL of `owner` on `hwnd`
+    owner: isize,
+    data: Option<GhostData>,
+}
+/// The live ghosts. Main thread only, and never held across a window call.
+static GHOST_WINS: Mutex<Vec<GhostWin>> = Mutex::new(Vec::new());
+
+/// The ghost of parked tile `h` (slot `raw`) on a scrolling monitor, if it
+/// parks only for the bleed (layout::bleed_sliver) and its surface holds a
+/// frame (warm). `focused` is the workspace's focused tile.
+unsafe fn ghost_for(
+    map: &PlaceMap,
+    h: isize,
+    raw: RECT,
+    focused: isize,
+    alpha: u8,
+) -> Option<GhostData> {
+    let own = map.own?;
+    if map.hidden.contains(&h) || !is_warm(h) {
+        return None;
+    }
+    let rect = bleed_sliver(raw, own, &map.others)?;
+    // The window's rect around its visible frame `raw` (the invisible resize
+    // borders), wherever it is parked: the thumbnail source is in window
+    // coordinates.
+    let win = adjust_for_border(hwnd_from(h), raw);
+    Some(GhostData {
+        owner: h,
+        rect,
+        src: rect_offset(rect, -win.left, -win.top),
+        below: if focused != h { focused } else { 0 },
+        alpha,
+    })
+}
+
+/// Hand the ghosts to the main thread: stored only when they changed, and
+/// one WM_PEEK_GHOSTS however many publishes land before it is handled.
+unsafe fn peek_ghosts_publish(ghosts: Vec<GhostData>) {
+    {
+        let mut snap = GHOST_SNAPSHOT.lock().unwrap();
+        if *snap == ghosts {
+            return;
+        }
+        *snap = ghosts;
+    }
+    if GHOST_SYNC_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let marker = MARKER_HWND.load(Ordering::Relaxed);
+    if marker == 0 || PostMessageW(hwnd_from(marker), WM_PEEK_GHOSTS, WPARAM(0), LPARAM(0)).is_err()
+    {
+        GHOST_SYNC_PENDING.store(false, Ordering::SeqCst);
+        log_error!("peek ghost update dropped: could not post to the main thread");
+    }
+}
+
+/// A fresh ghost window with `owner`'s thumbnail registered on it, hidden
+/// until placed. NOACTIVATE + TOOLWINDOW like a tab bar: no focus, no
+/// taskbar or Alt+Tab entry. None if either step fails.
+unsafe fn ghost_create(owner: isize) -> Option<GhostWin> {
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("astur_peek"),
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
+    // A sliver is a straight cut of a window: square corners (Win11 rounds
+    // some popups; no-op before 22000).
+    let pref = DWMWCP_DONOTROUND;
+    let _ = DwmSetWindowAttribute(
+        h,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const _ as *const c_void,
+        std::mem::size_of_val(&pref) as u32,
+    );
+    let Ok(thumb) = DwmRegisterThumbnail(h, hwnd_from(owner)) else {
+        let _ = DestroyWindow(h);
+        return None;
+    };
+    // For the click (ghost_wndproc).
+    SetWindowLongPtrW(h, GWLP_USERDATA, owner);
+    Some(GhostWin {
+        hwnd: h.0 as isize,
+        thumb,
+        owner,
+        data: None,
+    })
+}
+
+/// Point `g`'s thumbnail at `d.src` and put its window on `d.rect`, right
+/// below `d.below`. False if the thumbnail is gone (its source destroyed).
+unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
+    let (w, ht) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION
+            | DWM_TNP_RECTSOURCE
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_OPACITY
+            | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: ht,
+        },
+        rcSource: d.src,
+        opacity: d.alpha,
+        fVisible: BOOL(1),
+        fSourceClientAreaOnly: BOOL(0),
+    };
+    if DwmUpdateThumbnailProperties(g.thumb, &props).is_err() {
+        return false;
+    }
+    let hg = hwnd_from(g.hwnd);
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    // Below the focused tile, so whatever covers it (a fullscreen app, a
+    // floating window over it) covers the ghost too; nothing tiled overlaps
+    // a sliver. A refused insert-after must not leave it where it was.
+    let after = if d.below != 0 && IsWindowVisible(hwnd_from(d.below)).as_bool() {
+        hwnd_from(d.below)
+    } else {
+        HWND_TOP
+    };
+    if SetWindowPos(hg, after, d.rect.left, d.rect.top, w, ht, flags).is_err() {
+        let _ = SetWindowPos(
+            hg,
+            HWND::default(),
+            d.rect.left,
+            d.rect.top,
+            w,
+            ht,
+            flags | SWP_NOZORDER,
+        );
+    }
+    true
+}
+
+unsafe fn ghost_destroy(g: GhostWin) {
+    let _ = DwmUnregisterThumbnail(g.thumb);
+    let _ = DestroyWindow(hwnd_from(g.hwnd));
+}
+
+/// Main thread (WM_PEEK_GHOSTS): make the ghost windows match
+/// GHOST_SNAPSHOT. A ghost keeps its window while its owner keeps a ghost;
+/// the rest are destroyed, so no ghost outlives its bleed (scrolled, moved,
+/// closed, workspace hidden, layout or tiling off).
+unsafe fn peek_ghosts_sync() {
+    // Clear, then read: a publish after the read posts again.
+    GHOST_SYNC_PENDING.store(false, Ordering::SeqCst);
+    let new = GHOST_SNAPSHOT.lock().unwrap().clone();
+    let mut old: Vec<GhostWin> = std::mem::take(&mut *GHOST_WINS.lock().unwrap());
+    let mut live = Vec::new();
+    for d in new {
+        let g = match old.iter().position(|g| g.owner == d.owner) {
+            Some(i) => Some(old.swap_remove(i)),
+            None => ghost_create(d.owner),
+        };
+        let Some(mut g) = g else {
+            continue;
+        };
+        if g.data != Some(d) {
+            if !ghost_place(&g, &d) {
+                ghost_destroy(g);
+                continue;
+            }
+            g.data = Some(d);
+        }
+        live.push(g);
+    }
+    for g in old {
+        ghost_destroy(g);
+    }
+    *GHOST_WINS.lock().unwrap() = live;
+}
+
+/// WM_MOUSEACTIVATE and its "do not activate" answer (winuser.h).
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
+
+unsafe extern "system" fn ghost_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
+        // The sliver click: reveal the column, as on a real sliver.
+        WM_LBUTTONDOWN => {
+            let owner = GetWindowLongPtrW(h, GWLP_USERDATA);
+            if owner != 0 {
+                push_cmd(Cmd::PeekClick(owner));
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => close_to_marker(),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
 /// Focus-follows-mouse poll loop. Polls the cursor instead of running in the
 /// low-level mouse hook so it never adds latency to the global input path. Only
 /// active while `focus_follows_mouse` is enabled and no drag/Alt/button is busy.
@@ -20140,7 +20388,9 @@ fn strip_after_command(mgr: &mut Manager) {
         .collect();
     scrollmon_publish(&rects);
     let mut slivers = Vec::new();
-    // SAFETY: manager thread; visibility reads of tracked windows only.
+    let mut ghosts = Vec::new();
+    let alpha = styled_alpha(false, mgr.cfg.unfocused_opacity).unwrap_or(255);
+    // SAFETY: manager thread; visibility and frame reads of tracked windows only.
     unsafe {
         for (mi, m) in mgr.monitors.iter().enumerate() {
             if !mgr.tiling || !config::is_strip(mgr.active_layout(mi)) {
@@ -20149,13 +20399,21 @@ fn strip_after_command(mgr: &mut Manager) {
             let ((area, outer, peek), v) = mgr.strip_tile(mi, m.active);
             let p = peek_px(strip_len(area, v), peek, outer, mgr.cfg.inner_gap);
             let map = PlaceMap::new(mgr, mi, m.active);
+            let focused = m.workspaces.get(m.active).map_or(0, |ws| ws.focused);
             for (h, raw) in workspace_layout(mgr, mi, m.active) {
-                if map.vis(h, raw) == Vis::Peek {
-                    slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
+                match map.vis(h, raw) {
+                    Vis::Peek => {
+                        slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
+                    }
+                    // Parked for the bleed alone (#31): its sliver as a ghost.
+                    // Peek 0 shows no slivers, so no ghosts either.
+                    Vis::Park if p > 0 => ghosts.extend(ghost_for(&map, h, raw, focused, alpha)),
+                    _ => {}
                 }
             }
         }
         cold_request(mgr);
+        peek_ghosts_publish(ghosts);
     }
     peek_publish(&slivers);
 }
@@ -26299,6 +26557,17 @@ fn main() {
             ..Default::default()
         };
         RegisterClassW(&tabs_wc);
+
+        // Peek ghosts (peek_ghosts_sync): a black class brush under the
+        // thumbnail, which covers the whole client once placed.
+        let peek_wc = WNDCLASSW {
+            lpfnWndProc: Some(ghost_wndproc),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(COLORREF(0)),
+            lpszClassName: w!("astur_peek"),
+            ..Default::default()
+        };
+        RegisterClassW(&peek_wc);
 
         let marker = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
