@@ -11305,6 +11305,16 @@ struct ColdCache {
     want: Vec<isize>,
     snaps: Vec<(isize, Option<ColdBmp>)>, // oldest first, at most COLD_MAX
     epoch: u32,
+    // Peek ghosts of cold tiles (peek_ghosts_sync) get shots of their own,
+    // apart from the motions' ones above: a motion takes and frees its shot,
+    // a ghost keeps its shot for as long as it shows it. `ghost_want` is
+    // shot first (it is on screen now), `ghost_done` waits for the main
+    // thread to take it, and `ghost_taken` (taken, or the shot failed) is
+    // not asked for again until the window is evicted (it turned warm, or
+    // was hidden) or stops needing a ghost.
+    ghost_want: Vec<isize>,
+    ghost_done: Vec<(isize, ColdBmp)>,
+    ghost_taken: Vec<isize>,
 }
 
 /// Snapshots kept at most, oldest dropped first. Requests only cover tiles
@@ -11321,6 +11331,9 @@ static COLD: Mutex<ColdCache> = Mutex::new(ColdCache {
     want: Vec::new(),
     snaps: Vec::new(),
     epoch: 0,
+    ghost_want: Vec::new(),
+    ghost_done: Vec::new(),
+    ghost_taken: Vec::new(),
 });
 static COLD_CV: Condvar = Condvar::new();
 
@@ -11388,6 +11401,63 @@ impl ColdCache {
         )
     }
 
+    /// Make the ghost owners `owners` the only ones asked for: anything else
+    /// goes from the ghost lists, and each owner neither queued, done nor
+    /// taken is queued. Returns (anything queued, the shots that left, to
+    /// drop after the lock).
+    fn ghost_want_only(&mut self, owners: &[isize]) -> (bool, Vec<ColdBmp>) {
+        self.ghost_want.retain(|h| owners.contains(h));
+        self.ghost_taken.retain(|h| owners.contains(h));
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ghost_done)
+            .into_iter()
+            .partition(|s| owners.contains(&s.0));
+        self.ghost_done = kept;
+        let mut queued = false;
+        for &h in owners {
+            if !self.ghost_want.contains(&h)
+                && !self.ghost_taken.contains(&h)
+                && !self.ghost_done.iter().any(|s| s.0 == h)
+            {
+                self.ghost_want.push(h);
+                queued = true;
+            }
+        }
+        (queued, gone.into_iter().map(|s| s.1).collect())
+    }
+
+    /// Store the worker's ghost shot of `h`, taken in `epoch`, if it is still
+    /// wanted. A failed shot counts as taken, so it is not retried. Returns
+    /// the shot when it is not stored, to drop after the lock.
+    fn ghost_store(&mut self, h: isize, epoch: u32, shot: Option<ColdBmp>) -> Option<ColdBmp> {
+        if epoch != self.epoch || !self.ghost_want.contains(&h) {
+            return shot;
+        }
+        self.ghost_want.retain(|&w| w != h);
+        match shot {
+            Some(s) => self.ghost_done.push((h, s)),
+            None => self.ghost_taken.push(h),
+        }
+        None
+    }
+
+    /// Hand `h`'s ghost shot over to its ghost; it leaves the cache.
+    fn ghost_take(&mut self, h: isize) -> Option<ColdBmp> {
+        let i = self.ghost_done.iter().position(|s| s.0 == h)?;
+        self.ghost_taken.push(h);
+        Some(self.ghost_done.remove(i).1)
+    }
+
+    /// Drop `h` from the ghost lists; returns its shot to drop after the lock.
+    fn ghost_forget(&mut self, h: isize) -> Vec<ColdBmp> {
+        self.ghost_want.retain(|&w| w != h);
+        self.ghost_taken.retain(|&w| w != h);
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ghost_done)
+            .into_iter()
+            .partition(|s| s.0 != h);
+        self.ghost_done = kept;
+        gone.into_iter().map(|s| s.1).collect()
+    }
+
     /// Drop `h`'s request and entry; returns its snapshot to drop after the
     /// lock.
     fn forget(&mut self, h: isize) -> Vec<ColdBmp> {
@@ -11406,10 +11476,33 @@ impl ColdCache {
     }
 }
 
-/// Drop `h`'s request and snapshot (it turned warm, was hidden or minimised).
+/// Drop `h`'s request and snapshot (it turned warm, was hidden or minimised),
+/// and its ghost shot: a ghost of it shows its live thumbnail from now on, or
+/// a fresh shot.
 fn cold_evict(h: isize) {
-    let dead = COLD.lock().unwrap().forget(h);
+    let dead = {
+        let mut c = COLD.lock().unwrap();
+        let mut dead = c.forget(h);
+        dead.extend(c.ghost_forget(h));
+        dead
+    };
     drop(dead); // freed after the lock is released
+}
+
+/// Ask for a shot of each cold ghost owner in `owners` (peek ghosts of cold
+/// tiles); everything else leaves the ghost lists. One condvar poke however
+/// many are queued.
+fn cold_ghost_request(owners: &[isize]) {
+    let (queued, dead) = COLD.lock().unwrap().ghost_want_only(owners);
+    drop(dead); // freed after the lock is released
+    if queued {
+        COLD_CV.notify_one();
+    }
+}
+
+/// `h`'s ghost shot, taken out of the cache for its ghost (main thread).
+fn cold_ghost_take(h: isize) -> Option<ColdBmp> {
+    COLD.lock().unwrap().ghost_take(h)
 }
 
 /// Take the snapshots of the windows in `cold` out of the cache for a motion
@@ -11617,7 +11710,7 @@ fn cold_worker() {
     loop {
         {
             let mut c = COLD.lock().unwrap();
-            while c.want.is_empty() {
+            while c.want.is_empty() && c.ghost_want.is_empty() {
                 c = COLD_CV.wait(c).unwrap();
             }
         }
@@ -11625,12 +11718,14 @@ fn cold_worker() {
             std::thread::sleep(std::time::Duration::from_millis(COLD_BUSY_POLL_MS));
         }
         // Read after the wait: an eviction meanwhile may have cancelled it.
-        let (h, epoch) = {
+        // A ghost's shot first: that one is on screen now.
+        let (h, epoch, ghost) = {
             let c = COLD.lock().unwrap();
-            let Some(&h) = c.want.first() else {
-                continue;
-            };
-            (h, c.epoch)
+            match (c.ghost_want.first(), c.want.first()) {
+                (Some(&h), _) => (h, c.epoch, true),
+                (None, Some(&h)) => (h, c.epoch, false),
+                (None, None) => continue,
+            }
         };
         let t = Instant::now();
         let shot = unsafe { cold_shoot(h) };
@@ -11640,8 +11735,14 @@ fn cold_worker() {
                 .map_or("failed".to_string(), |s| format!("{}x{}", s.w, s.h)),
             t.elapsed().as_millis()
         );
-        let dead = COLD.lock().unwrap().store(h, epoch, shot);
-        drop(dead); // freed after the lock is released
+        if ghost {
+            let dead = COLD.lock().unwrap().ghost_store(h, epoch, shot);
+            drop(dead); // freed after the lock is released
+            peek_ghosts_poke();
+        } else {
+            let dead = COLD.lock().unwrap().store(h, epoch, shot);
+            drop(dead); // freed after the lock is released
+        }
     }
 }
 
@@ -19255,7 +19356,7 @@ unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 }
 
 // =========================================================================
-// Peek ghosts (scrolling layout, #31)
+// Peek ghosts (scrolling layout, #57)
 // =========================================================================
 //
 // A column that would peek past its monitor's edge parks instead when the
@@ -19269,17 +19370,22 @@ unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 // (strip_after_command); the main thread owns the windows and makes them
 // match (peek_ghosts_sync), the same split as the tab bars. Cosmetic: no
 // placement reads them, and a lost update leaves a stale ghost, never a
-// misplaced window. Only a warm window gets one: a cold parked surface is
-// blank (WARM). A click on a ghost is a sliver click (Cmd::PeekClick).
+// misplaced window. A cold owner's surface is blank (WARM: every tile of a
+// workspace switched back to is cold), so its ghost shows a shot of it
+// instead, taken by the cold worker (cold_ghost_request), and goes back to
+// the live thumbnail once the owner is warm. A click on a ghost is a sliver
+// click (Cmd::PeekClick).
 
 /// One ghost, built by the manager.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GhostData {
-    owner: isize, // the parked tile it shows
-    rect: RECT,   // physical screen rect: the sliver's on-screen part (layout::bleed_sliver)
-    src: RECT,    // the same part in the owner's window coordinates (its thumbnail source)
-    below: isize, // z-order: right below this window, the focused tile (0 = HWND_TOP)
-    alpha: u8,    // the unfocused dimming the real sliver would have
+    owner: isize,   // the parked tile it shows
+    rect: RECT,     // physical screen rect: the sliver's on-screen part (layout::bleed_sliver)
+    src: RECT,      // the same part in the owner's window coordinates (its thumbnail source)
+    below: isize,   // z-order: right below this window, the focused tile (0 = HWND_TOP)
+    alpha: u8,      // the unfocused dimming the real sliver would have
+    cold: bool,     // the owner's surface is blank: show its shot, not the thumbnail
+    shot_src: RECT, // the same part in the owner's visible frame (its shot's coordinates)
 }
 
 /// The manager's latest ghosts, read by peek_ghosts_sync.
@@ -19287,19 +19393,21 @@ static GHOST_SNAPSHOT: Mutex<Vec<GhostData>> = Mutex::new(Vec::new());
 /// A WM_PEEK_GHOSTS is posted and not handled yet.
 static GHOST_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// A ghost window, its thumbnail and what it shows (None: not placed yet).
+/// A ghost window, its thumbnail and what it shows (None: not placed yet,
+/// or hidden while a cold owner's shot is on its way).
 struct GhostWin {
     hwnd: isize,
     thumb: isize, // HTHUMBNAIL of `owner` on `hwnd`
     owner: isize,
     data: Option<GhostData>,
+    shot: Option<ColdBmp>, // a cold owner's shot (cold_ghost_take); painted by ghost_paint
 }
 /// The live ghosts. Main thread only, and never held across a window call.
 static GHOST_WINS: Mutex<Vec<GhostWin>> = Mutex::new(Vec::new());
 
 /// The ghost of parked tile `h` (slot `raw`) on a scrolling monitor, if it
-/// parks only for the bleed (layout::bleed_sliver) and its surface holds a
-/// frame (warm). `focused` is the workspace's focused tile.
+/// parks only for the bleed (layout::bleed_sliver). `focused` is the
+/// workspace's focused tile.
 unsafe fn ghost_for(
     map: &PlaceMap,
     h: isize,
@@ -19308,7 +19416,7 @@ unsafe fn ghost_for(
     alpha: u8,
 ) -> Option<GhostData> {
     let own = map.own?;
-    if map.hidden.contains(&h) || !is_warm(h) {
+    if map.hidden.contains(&h) {
         return None;
     }
     let rect = bleed_sliver(raw, own, &map.others)?;
@@ -19322,6 +19430,8 @@ unsafe fn ghost_for(
         src: rect_offset(rect, -win.left, -win.top),
         below: if focused != h { focused } else { 0 },
         alpha,
+        cold: !is_warm(h),
+        shot_src: rect_offset(rect, -raw.left, -raw.top),
     })
 }
 
@@ -19335,11 +19445,20 @@ unsafe fn peek_ghosts_publish(ghosts: Vec<GhostData>) {
         }
         *snap = ghosts;
     }
+    peek_ghosts_poke();
+}
+
+/// Have the main thread sync the ghosts (WM_PEEK_GHOSTS), once however many
+/// pokes land before it is handled: after a publish, and when a cold
+/// owner's shot is ready (cold_worker). Any thread.
+fn peek_ghosts_poke() {
     if GHOST_SYNC_PENDING.swap(true, Ordering::SeqCst) {
         return;
     }
     let marker = MARKER_HWND.load(Ordering::Relaxed);
-    if marker == 0 || PostMessageW(hwnd_from(marker), WM_PEEK_GHOSTS, WPARAM(0), LPARAM(0)).is_err()
+    // SAFETY: a post to our own window; it may be gone at exit, which fails.
+    if marker == 0
+        || unsafe { PostMessageW(hwnd_from(marker), WM_PEEK_GHOSTS, WPARAM(0), LPARAM(0)) }.is_err()
     {
         GHOST_SYNC_PENDING.store(false, Ordering::SeqCst);
         log_error!("peek ghost update dropped: could not post to the main thread");
@@ -19386,11 +19505,13 @@ unsafe fn ghost_create(owner: isize) -> Option<GhostWin> {
         thumb,
         owner,
         data: None,
+        shot: None,
     })
 }
 
-/// Point `g`'s thumbnail at `d.src` and put its window on `d.rect`, right
-/// below `d.below`. False if the thumbnail is gone (its source destroyed).
+/// Point `g`'s thumbnail at `d.src` (hidden for a cold owner: the window
+/// paints its shot) and put its window on `d.rect`, right below `d.below`.
+/// False if the thumbnail is gone (its source destroyed).
 unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
     let (w, ht) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
     let props = DWM_THUMBNAIL_PROPERTIES {
@@ -19407,7 +19528,7 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
         },
         rcSource: d.src,
         opacity: d.alpha,
-        fVisible: BOOL(1),
+        fVisible: BOOL(!d.cold as i32),
         fSourceClientAreaOnly: BOOL(0),
     };
     if DwmUpdateThumbnailProperties(g.thumb, &props).is_err() {
@@ -19433,6 +19554,10 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
             ht,
             flags | SWP_NOZORDER,
         );
+    }
+    if d.cold {
+        // The shot is painted, not composed: repaint for the new place.
+        let _ = InvalidateRect(hg, None, BOOL(1));
     }
     true
 }
@@ -19460,6 +19585,26 @@ unsafe fn peek_ghosts_sync() {
         let Some(mut g) = g else {
             continue;
         };
+        if d.cold {
+            // A fresh shot replaces what it shows (one taken after a cache
+            // clear, say); none yet keeps the last one.
+            if let Some(shot) = cold_ghost_take(d.owner) {
+                g.shot = Some(shot);
+                g.data = None;
+            }
+            if g.shot.is_none() {
+                // Nothing to show yet: hidden until the shot comes
+                // (cold_worker pokes a sync).
+                if g.data.take().is_some() {
+                    let _ = ShowWindow(hwnd_from(g.hwnd), SW_HIDE);
+                }
+                live.push(g);
+                continue;
+            }
+        } else {
+            // Live again: the thumbnail takes over and the shot goes.
+            g.shot = None;
+        }
         if g.data != Some(d) {
             if !ghost_place(&g, &d) {
                 ghost_destroy(g);
@@ -19490,9 +19635,75 @@ unsafe extern "system" fn ghost_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             LRESULT(0)
         }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            ghost_paint(h, dc);
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
         WM_CLOSE => close_to_marker(),
         _ => DefWindowProcW(h, msg, w, l),
     }
+}
+
+/// Paint ghost `h` from its cold owner's shot, the sliver's part of it at
+/// the dimming the thumbnail would have (over the black class brush, as the
+/// thumbnail is). A warm ghost paints nothing: its thumbnail covers it.
+/// Main thread; GHOST_WINS is empty while a sync runs, so a paint then
+/// leaves the brush and the sync repaints after (ghost_place).
+unsafe fn ghost_paint(h: HWND, dc: HDC) {
+    let wins = GHOST_WINS.lock().unwrap();
+    let Some(g) = wins.iter().find(|g| g.hwnd == h.0 as isize) else {
+        return;
+    };
+    let (Some(d), Some(shot)) = (g.data.as_ref(), g.shot.as_ref()) else {
+        return;
+    };
+    if !d.cold {
+        return;
+    }
+    let (w, ht) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
+    let src = CreateCompatibleDC(dc);
+    if src.is_invalid() {
+        return;
+    }
+    let old = SelectObject(src, HGDIOBJ(shot.bmp.raw() as *mut c_void));
+    if d.alpha == 255 {
+        let _ = BitBlt(
+            dc,
+            0,
+            0,
+            w,
+            ht,
+            src,
+            d.shot_src.left,
+            d.shot_src.top,
+            SRCCOPY,
+        );
+    } else {
+        let blend = BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: d.alpha,
+            AlphaFormat: 0,
+        };
+        let _ = AlphaBlend(
+            dc,
+            0,
+            0,
+            w,
+            ht,
+            src,
+            d.shot_src.left,
+            d.shot_src.top,
+            w,
+            ht,
+            blend,
+        );
+    }
+    SelectObject(src, old);
+    let _ = DeleteDC(src);
 }
 
 /// Focus-follows-mouse poll loop. Polls the cursor instead of running in the
@@ -20416,6 +20627,8 @@ fn strip_after_command(mgr: &mut Manager) {
             }
         }
         cold_request(mgr);
+        let cold: Vec<isize> = ghosts.iter().filter(|g| g.cold).map(|g| g.owner).collect();
+        cold_ghost_request(&cold);
         peek_ghosts_publish(ghosts);
     }
     peek_publish(&slivers);
@@ -27931,6 +28144,43 @@ mod tests {
 
     fn raws(v: &[ColdBmp]) -> Vec<isize> {
         v.iter().map(|c| c.bmp.raw()).collect()
+    }
+
+    #[test]
+    fn cold_cache_shoots_a_ghost_owner_once_until_it_is_evicted() {
+        let mut c = ColdCache::default();
+        let (queued, dead) = c.ghost_want_only(&[0xA, 0xB]);
+        assert!(queued && dead.is_empty());
+        assert_eq!(c.ghost_want, vec![0xA, 0xB]);
+        // Stored, handed over once, and then not asked for again.
+        assert!(c.ghost_store(0xA, 0, Some(cold_bmp(0x2A))).is_none());
+        let got = c.ghost_take(0xA).expect("stored");
+        assert_eq!(got.bmp.raw(), 0x2A);
+        assert!(c.ghost_take(0xA).is_none());
+        assert!(!c.ghost_want_only(&[0xA, 0xB]).0, "nothing new to shoot");
+        // A failed shot is not retried either.
+        assert!(c.ghost_store(0xB, 0, None).is_none());
+        assert!(!c.ghost_want_only(&[0xA, 0xB]).0);
+        // Evicted (warm, or hidden by a switch): asked for again next time.
+        assert!(c.ghost_forget(0xA).is_empty());
+        assert!(c.ghost_want_only(&[0xA, 0xB]).0);
+        assert_eq!(c.ghost_want, vec![0xA]);
+        // An owner that needs no ghost any more leaves every list, its
+        // unclaimed shot handed back to be freed.
+        assert!(c.ghost_store(0xA, 0, Some(cold_bmp(0x3A))).is_none());
+        let (_, dead) = c.ghost_want_only(&[0xB]);
+        assert_eq!(raws(&dead), vec![0x3A]);
+        assert!(c.ghost_done.is_empty() && c.ghost_want.is_empty());
+        // A shot from before a clear is not stored: handed back.
+        let mut c = ColdCache::default();
+        c.ghost_want_only(&[0xC]);
+        let _ = c.clear();
+        c.ghost_want_only(&[0xC]);
+        let back = c.ghost_store(0xC, 0, Some(cold_bmp(0x4C)));
+        assert_eq!(back.map(|b| b.bmp.raw()), Some(0x4C));
+        // The motions' snapshots are untouched by all of it.
+        assert!(c.snaps.is_empty() && c.want.is_empty());
+        drop(got);
     }
 
     #[test]
