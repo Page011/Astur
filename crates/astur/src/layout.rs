@@ -1211,6 +1211,29 @@ pub(crate) fn bleed_sliver(r: RECT, own: RECT, others: &[RECT]) -> Option<RECT> 
     })
 }
 
+/// Where a bleed-parked tile `r` (bleed_sliver) is placed for a moment to
+/// paint: moved along whichever axis it hangs off `own` until it lies inside
+/// against that edge, so nothing of it lands on the neighbour. Size kept.
+pub(crate) fn warmup_rect(r: RECT, own: RECT) -> RECT {
+    let shift = |lo: i32, hi: i32, olo: i32, ohi: i32| {
+        if hi > ohi {
+            ohi - hi
+        } else if lo < olo {
+            olo - lo
+        } else {
+            0
+        }
+    };
+    let dx = shift(r.left, r.right, own.left, own.right);
+    let dy = shift(r.top, r.bottom, own.top, own.bottom);
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
 /// Squared distance between two rects; 0 when they touch or overlap.
 fn rect_dist2(a: RECT, b: RECT) -> i64 {
     let dx = (b.left - a.right).max(a.left - b.right).max(0) as i64;
@@ -2004,6 +2027,24 @@ mod tests {
             bleed_sliver(r(-900, 36, 40, 1076), own, &[left]),
             Some(r(0, 36, 40, 1076))
         );
+    }
+
+    #[test]
+    fn warmup_rect_slides_a_bleeding_tile_inside_against_its_edge() {
+        let own = r(0, 0, 1920, 1080);
+        // Hanging off the right edge (onto a right-hand neighbour).
+        assert_eq!(
+            warmup_rect(r(930, 36, 2792, 1076), own),
+            r(58, 36, 1920, 1076)
+        );
+        // Off the left edge, and off the bottom (a vertical strip).
+        assert_eq!(warmup_rect(r(-900, 36, 40, 1076), own), r(0, 36, 940, 1076));
+        assert_eq!(
+            warmup_rect(r(8, 700, 1912, 1500), own),
+            r(8, 280, 1912, 1080)
+        );
+        // Already inside: unchanged.
+        assert_eq!(warmup_rect(r(4, 36, 926, 1076), own), r(4, 36, 926, 1076));
     }
 
     /// 2026-11-23 (supersedes R7's end band): tile area 0..3840, outer and
