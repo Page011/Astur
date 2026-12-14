@@ -10012,9 +10012,8 @@ enum MotionRole {
 /// what a thumbnail shows) now and at the end, in screen coordinates. Either
 /// may lie outside the overlay: a column scrolling in or out is clipped by
 /// its edge. `a0` / `a1` = visibility at the start / end, 0 for an end that
-/// is hidden although its rect is inside the overlay (an inactive tab, a
-/// column parked for bleeding onto another monitor), so it fades instead of
-/// popping. `d0` / `d1` = its layered dim (unfocused_opacity) at the start /
+/// is hidden although its rect is inside the overlay (an inactive tab), so
+/// it fades instead of popping (motion_alphas). `d0` / `d1` = its layered dim (unfocused_opacity) at the start /
 /// end: a thumbnail leaves its source's layered alpha out (measured), so the
 /// motion applies it. Kept apart from a0/a1: a dim change alone is no
 /// motion (motion_changes). `slot_same` = a tile whose slot (LAST_SLOT) is
@@ -10430,10 +10429,14 @@ unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
 
 /// Start and end opacity of a tile, or None for one never shown (an inactive
 /// tab before and after). An end is hidden (0) when it is an inactive tab, or
-/// parked although its rect overlaps the work area `wa` (bled onto another
-/// monitor): it fades instead of popping. A column scrolling off or on stays
-/// opaque and is clipped by the overlay's edge. `parked` = the window is at a
-/// park spot now, so `from` is its last slot rather than its real rect.
+/// parked although its rect lies wholly inside the work area `wa` (a tab
+/// switch: the old tab fades out in place, the new one in). A column
+/// scrolling off or on stays opaque and is clipped by the overlay's edge, and
+/// so does one parked for bleeding onto another monitor (its slot hangs
+/// off `wa`): its sliver shows as a peek ghost, so it slides in from the
+/// edge like any column instead of fading in from nothing (#59). `parked` =
+/// the window is at a park spot now, so `from` is its last slot rather than
+/// its real rect.
 fn motion_alphas(
     parked: bool,
     from: RECT,
@@ -10445,9 +10448,9 @@ fn motion_alphas(
     if parked && tab_hidden {
         return None;
     }
-    let shows = |r: RECT| rects_overlap(&r, &wa);
-    let a0 = if parked && shows(from) { 0 } else { 255 };
-    let a1 = if tab_hidden || (parks && shows(to)) {
+    let inside = |r: RECT| rect_contains(&wa, &r);
+    let a0 = if parked && inside(from) { 0 } else { 255 };
+    let a1 = if tab_hidden || (parks && inside(to)) {
         0
     } else {
         255
@@ -27846,7 +27849,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_alphas_fade_only_ends_hidden_inside_the_work_area() {
+    fn motion_alphas_fade_only_ends_hidden_wholly_inside_the_work_area() {
         let wa = rc(0, 0, 1920, 1040);
         let on = rc(100, 0, 900, 1040);
         let off = rc(2000, 0, 2800, 1040);
@@ -27865,14 +27868,15 @@ mod tests {
             motion_alphas(true, off, false, false, on, wa),
             Some((255, 255))
         );
-        // Parked for bleeding onto another monitor: fades out, or in.
+        // Parked for bleeding onto another monitor: its sliver is a peek
+        // ghost, so it slides off or in opaque, clipped by the edge (#59).
         assert_eq!(
             motion_alphas(false, on, true, false, bleed, wa),
-            Some((255, 0))
+            Some((255, 255))
         );
         assert_eq!(
             motion_alphas(true, bleed, false, false, on, wa),
-            Some((0, 255))
+            Some((255, 255))
         );
         // A tab switch: the old shown tab fades out in place, the new one in.
         assert_eq!(motion_alphas(false, on, true, true, on, wa), Some((255, 0)));
