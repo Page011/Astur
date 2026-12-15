@@ -8933,6 +8933,7 @@ struct SlideReq {
     hmon: isize,          // monitor, with `rect` the wallpaper-crop key
     old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
     new_ws: usize,        // workspace `in_bmp` shows (see the held switch's keep)
+    in_blank: bool,       // `in_bmp` has no windows: only the wallpaper shows it
     rect: RECT,           // work-area rect (overlay geometry)
     dir: i32,             // +1 = new ws came from the right (below), -1 from the left (above)
     vertical: bool,       // slide along y (workspace_slide_axis = vertical)
@@ -11817,16 +11818,18 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // switch + the destination's first paint happen underneath it, hidden, then
     // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
-    let have_incoming = in_raw != 0;
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
     // captures, so neither touches it. It comes ready-made from the capture
     // thread, never rendered here: this used to be a PrintWindow right here,
     // squarely on the manager's critical path, since the manager waits for our
     // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
-    let wants_wp = slide_wants_wallpaper(req.mode, have_incoming);
+    let wants_wp = slide_wants_wallpaper(req.mode, in_raw != 0);
     let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
     probe.mark("wallpaper");
+    // A blank incoming image (an empty destination, in_blank) slides only over
+    // the wallpaper; without one its blank pixels would show: cover instead.
+    let have_incoming = in_raw != 0 && !(req.in_blank && wp == 0);
     if wants_wp && wp == 0 {
         probe.note(format_args!("no-wallpaper=flat"));
     }
@@ -12436,6 +12439,18 @@ unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) ->
         .collect()
 }
 
+/// A `w` x `h` screen-compatible bitmap, its pixels unset: the incoming
+/// image of an empty workspace, whose (no) window rects never read it.
+unsafe fn blank_bmp(w: i32, h: i32) -> Option<Bmp> {
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return None;
+    }
+    let b = Bmp::new(CreateCompatibleBitmap(screen, w, h).0 as isize);
+    let _ = ReleaseDC(None, screen);
+    b
+}
+
 /// Each window of (mi, wsi) with its screen rect, as ws_window_rects reads
 /// them (scratchpad-hidden ones left out).
 unsafe fn ws_window_places(mgr: &Manager, mi: usize, wsi: usize) -> Vec<(isize, RECT)> {
@@ -12608,8 +12623,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         // dispatch_slide supersedes this request and frees it unplayed.
         let (in_bmp, in_rects) = match snap_take(hmon, n, w, h) {
             Some((b, r)) => (Some(b), r),
+            // An empty destination has no windows to picture: a blank image
+            // with no window rects slides in just the wallpaper (in_blank).
+            None if mode == WsAnim::Slide && mgr.monitors[mi].workspaces[n].windows.is_empty() => {
+                (blank_bmp(w, h), Vec::new())
+            }
             None => (None, Vec::new()), // first visit: cover-and-reveal, no slide image
         };
+        let in_blank = in_rects.is_empty();
         // Both bitmaps are selected on the worker thread next: flush this
         // thread's GDI batch first (GdiFlush docs, objects shared across threads).
         let _ = GdiFlush();
@@ -12634,6 +12655,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             hmon,
             old_ws: old,
             new_ws: n,
+            in_blank,
             rect: full,
             dir,
             vertical: mgr.cfg.workspace_slide_axis == "vertical",
