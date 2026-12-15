@@ -8932,6 +8932,7 @@ struct SlideReq {
     in_rects: Vec<RECT>,  // work-area-local rects of the incoming windows
     hmon: isize,          // monitor, with `rect` the wallpaper-crop key
     old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
+    new_ws: usize,        // workspace `in_bmp` shows (see the held switch's keep)
     rect: RECT,           // work-area rect (overlay geometry)
     dir: i32,             // +1 = new ws came from the right (below), -1 from the left (above)
     vertical: bool,       // slide along y (workspace_slide_axis = vertical)
@@ -12103,10 +12104,23 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let _ = DeleteDC(wpdc);
     ReleaseDC(overlay, odc);
     // Both deselected: `out` back to the manager now rather than after the
-    // DwmFlush, `in` freed (it was the destination's snapshot, re-created
-    // from the outgoing capture when that workspace is next left).
+    // DwmFlush, and `in` too. The destination's snapshot is re-created from
+    // the outgoing capture when it is next left, so the manager keeps `in`
+    // only when a held switch left it under this slide (snap_keep with this
+    // gen); otherwise the drain frees it.
     drop(home);
-    drop(req.in_bmp);
+    if let Some(bmp) = req.in_bmp {
+        snap_return(SnapReturn {
+            key: (req.hmon, req.new_ws),
+            gen: k,
+            snap: Snap {
+                bmp,
+                rects: req.in_rects,
+                w,
+                h,
+            },
+        });
+    }
     // Sync the reveal to a DWM composition pass. The real windows were placed
     // (and styled) under the overlay long ago, but tearing the overlay down
     // off-vblank can expose a frame before DWM has recomposited them — the
@@ -12479,6 +12493,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             in_rects,
             hmon,
             old_ws: old,
+            new_ws: n,
             rect: full,
             dir,
             vertical: mgr.cfg.workspace_slide_axis == "vertical",
@@ -12520,10 +12535,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // capture comes back from the worker and is kept then). First visit to a
     // ws has no snapshot, so its first entry is a cover-hold, not a slide. A
     // held switch captured nothing, so `old`'s previous snapshot predates this
-    // visit, which may have changed it: drop it.
-    if held.is_some() {
-        let dropped = snap_remove(hmon, old);
-        probe.note(format_args!("nostore=held snap_removed={dropped}"));
+    // visit, which may have changed it. Its replacement is the picture the
+    // held slide brought it in with (or took it out with): that slide, gen
+    // `v >> 16`, hands both back as it ends, and `old` was on screen only
+    // for the moment since. Dropping it instead made the next visit to `old`
+    // a cover with no slide, every time a switch came back mid-slide.
+    if let Some(v) = held {
+        snap_keep(hmon, old, v >> 16);
+        probe.note(format_args!("nostore=held keep_from={:#x}", v >> 16));
     }
 
     // Resolve the new workspace's focus, then style every window to its resting
