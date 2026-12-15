@@ -80,6 +80,7 @@ pub struct Config {
     pub animation_ms: i32,         // animation duration in ms (0 disables; clamp 0..2000)
     pub workspace_slide: bool,     // back-compat: false forces workspace_anim = off
     pub workspace_anim: String,    // workspace-switch style: off | slide | fade
+    pub workspace_slide_axis: String, // the slide's axis: horizontal | vertical
     pub window_anim: String,       // window move/open/close/resize: off | glide
     pub popup_font_name: String,
     pub popup_font_size: i32,
@@ -1239,6 +1240,7 @@ impl Config {
             animation_ms: 140,
             workspace_slide: true,
             workspace_anim: "slide".to_string(),
+            workspace_slide_axis: "horizontal".to_string(),
             window_anim: "glide".to_string(),
             popup_font_name: "Segoe UI".to_string(),
             popup_font_size: 18,
@@ -1790,6 +1792,11 @@ animation_ms = 140
 # (spring, the old overshooting slide, is retired and reads as slide.)
 # string
 workspace_anim = slide
+# Which way the workspace slide moves:
+#   horizontal - next workspace comes in from the right (default)
+#   vertical   - next workspace comes in from below, like niri
+# Applies to every monitor. Only for workspace_anim = slide.  string
+workspace_slide_axis = horizontal
 # Back-compat toggle. false forces workspace_anim = off; true leaves it as set.
 # Prefer workspace_anim above. Needs animations = true.  bool
 workspace_slide = true
@@ -3250,6 +3257,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     _ => {}
                 }
             }
+            "workspace_slide_axis" => {
+                if let a @ ("horizontal" | "vertical") = v.trim().to_ascii_lowercase().as_str() {
+                    c.workspace_slide_axis = a.to_string();
+                }
+            }
             "window_anim" => {
                 // `spring` never had a motion of its own (the WM glided only
                 // on `glide`, so Settings' Springy preset turned glides off):
@@ -3875,6 +3887,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         animation_ms,
         workspace_slide,
         workspace_anim,
+        workspace_slide_axis,
         window_anim,
         popup_font_name,
         popup_font_size,
@@ -4059,6 +4072,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
+    diff!(anim: workspace_slide_axis);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
     // would reach it through the manager's next bar update anyway; statics
     // read at paint (padding, cell width, gap, radius, fonts) need the rebuild.
@@ -5077,6 +5091,14 @@ outer_gap = 4
         assert_eq!(c.window_anim, "glide");
         assert_eq!(c.workspace_anim, "slide");
         assert_eq!(parse_text("workspace_anim = Fade").workspace_anim, "fade");
+        // The slide's axis: horizontal by default, anything unknown ignored.
+        assert_eq!(parse_text("").workspace_slide_axis, "horizontal");
+        let v = parse_text("workspace_slide_axis = Vertical");
+        assert_eq!(v.workspace_slide_axis, "vertical");
+        assert_eq!(
+            parse_text("workspace_slide_axis = diagonal").workspace_slide_axis,
+            "horizontal"
+        );
         assert!(c.unknown_keys.is_empty(), "{:?}", c.unknown_keys);
         assert_eq!(parse_text("window_anim = off").window_anim, "off");
         assert_eq!(parse_text("window_anim = wobble").window_anim, "glide");
@@ -5835,6 +5857,7 @@ outer_gap = 4
             "home",
             "stack",
             "legacy",
+            "vertical",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());

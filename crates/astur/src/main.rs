@@ -8933,7 +8933,8 @@ struct SlideReq {
     hmon: isize,          // monitor, with `rect` the wallpaper-crop key
     old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
     rect: RECT,           // work-area rect (overlay geometry)
-    dir: i32,             // +1 = new ws came from the right, -1 from the left
+    dir: i32,             // +1 = new ws came from the right (below), -1 from the left (above)
+    vertical: bool,       // slide along y (workspace_slide_axis = vertical)
     dur_ms: u64,
     mode: WsAnim,              // slide / fade (off never reaches the worker)
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
@@ -11875,19 +11876,24 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         None
     };
 
-    // Compose one frame into the back buffer at horizontal offset `off`. With a
-    // wallpaper backdrop, the still wallpaper is laid down first and only the
-    // window rects are blitted on top (sliding), so the gaps stay put. Without
-    // one (capture failed) it falls back to a flat full-frame filmstrip.
+    // Compose one frame into the back buffer at offset `off` along the slide's
+    // axis (x, or y for workspace_slide_axis = vertical). With a wallpaper
+    // backdrop, the still wallpaper is laid down first and only the window
+    // rects are blitted on top (sliding), so the gaps stay put. Without one
+    // (capture failed) it falls back to a flat full-frame filmstrip.
+    let span = if req.vertical { h } else { w };
+    let at = |off: i32| if req.vertical { (0, off) } else { (off, 0) };
     let compose = |off: i32| {
+        let (ox, oy) = at(off);
+        let (ix, iy) = at(off + req.dir * span);
         if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
             for r in out_rects {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let _ = BitBlt(
                     backdc,
-                    r.left + off,
-                    r.top,
+                    r.left + ox,
+                    r.top + oy,
                     rw,
                     rh,
                     outdc,
@@ -11900,8 +11906,8 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let _ = BitBlt(
                     backdc,
-                    r.left + off + req.dir * w,
-                    r.top,
+                    r.left + ix,
+                    r.top + iy,
                     rw,
                     rh,
                     indc,
@@ -11911,15 +11917,15 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 );
             }
         } else {
-            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
-            let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
+            let _ = BitBlt(backdc, ox, oy, w, h, outdc, 0, 0, SRCCOPY);
+            let _ = BitBlt(backdc, ix, iy, w, h, indc, 0, 0, SRCCOPY);
         }
     };
 
-    // The new ws came from the `dir` side, so the outgoing leaves the opposite
-    // way; the incoming sits in the adjacent filmstrip slot (off + dir*w) and is
-    // contiguous with it (no seam).
-    let target = -req.dir * w;
+    // The new ws came from the `dir` side (right, or below when vertical), so
+    // the outgoing leaves the opposite way; the incoming sits in the adjacent
+    // filmstrip slot (off + dir*span) and is contiguous with it (no seam).
+    let target = -req.dir * span;
     let dur = req.dur_ms.max(1) as f64;
     // Timer pacing for iterations that present nothing (see the loop's end).
     let frame_dur = std::time::Duration::from_micros(8_333);
@@ -12475,6 +12481,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             old_ws: old,
             rect: full,
             dir,
+            vertical: mgr.cfg.workspace_slide_axis == "vertical",
             // Floor the duration so a full-monitor push is never too steppy. Fade
             // has no positional steppiness, so it can use the raw configured ms.
             dur_ms: if mode == WsAnim::Fade {
