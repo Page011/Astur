@@ -8932,8 +8932,11 @@ struct SlideReq {
     in_rects: Vec<RECT>,  // work-area-local rects of the incoming windows
     hmon: isize,          // monitor, with `rect` the wallpaper-crop key
     old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
+    new_ws: usize,        // workspace `in_bmp` shows (see the held switch's keep)
+    in_blank: bool,       // `in_bmp` has no windows: only the wallpaper shows it
     rect: RECT,           // work-area rect (overlay geometry)
-    dir: i32,             // +1 = new ws came from the right, -1 from the left
+    dir: i32,             // +1 = new ws came from the right (below), -1 from the left (above)
+    vertical: bool,       // slide along y (workspace_slide_axis = vertical)
     dur_ms: u64,
     mode: WsAnim,              // slide / fade (off never reaches the worker)
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
@@ -9341,11 +9344,101 @@ fn snap_return(ret: SnapReturn) {
     SNAP_RETURNS.lock().unwrap().push(ret);
 }
 
+/// Pending edits of a capture still out with the worker, per (hmon, ws):
+/// the gen it is wanted under (SnapCache::newest) and where each window's
+/// pixels go (snap_remap_pairs). Manager only.
+type SnapRemaps = HashMap<(isize, usize), (u64, Vec<(RECT, RECT)>)>;
+static SNAP_REMAP: Mutex<Option<SnapRemaps>> = Mutex::new(None);
+
+/// Have (hmon, ws)'s capture, wanted but not back yet, redrawn with its
+/// windows moved per `pairs` when it is drained. false when no capture is
+/// wanted (the caller then drops the snapshot as before).
+unsafe fn snap_remap(hmon: isize, ws: usize, pairs: Vec<(RECT, RECT)>) -> bool {
+    let gen = SNAP
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.newest.get(&(hmon, ws)).copied());
+    let Some(gen) = gen else {
+        return false;
+    };
+    SNAP_REMAP
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert((hmon, ws), (gen, pairs));
+    true
+}
+
+/// `snap` redrawn per `pairs`: a copy of it with each window's area blitted
+/// to its new place, and only those places as its window rects (the slide
+/// draws just the rects over the wallpaper, so what the copy keeps elsewhere
+/// is never shown). None if a GDI call fails.
+unsafe fn snap_redraw(snap: &Snap, pairs: &[(RECT, RECT)]) -> Option<Snap> {
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return None;
+    }
+    let src = CreateCompatibleDC(screen);
+    let dst = CreateCompatibleDC(screen);
+    let bmp = Bmp::new(CreateCompatibleBitmap(screen, snap.w, snap.h).0 as isize);
+    let _ = ReleaseDC(None, screen);
+    let out = bmp.and_then(|bmp| {
+        if src.is_invalid() || dst.is_invalid() {
+            return None;
+        }
+        let os = SelectObject(src, HGDIOBJ(snap.bmp.raw() as *mut c_void));
+        let od = SelectObject(dst, HGDIOBJ(bmp.raw() as *mut c_void));
+        let mut ok = BitBlt(dst, 0, 0, snap.w, snap.h, src, 0, 0, SRCCOPY).is_ok();
+        for (from, to) in pairs {
+            ok &= BitBlt(
+                dst,
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                src,
+                from.left,
+                from.top,
+                SRCCOPY,
+            )
+            .is_ok();
+        }
+        SelectObject(src, os);
+        SelectObject(dst, od);
+        ok.then(|| Snap {
+            bmp,
+            rects: pairs.iter().map(|p| p.1).collect(),
+            w: snap.w,
+            h: snap.h,
+        })
+    });
+    let _ = DeleteDC(src);
+    let _ = DeleteDC(dst);
+    let _ = GdiFlush();
+    out
+}
+
 /// Manager: move the captures the worker has handed back into the map.
 unsafe fn snap_drain() {
-    let rets = std::mem::take(&mut *SNAP_RETURNS.lock().unwrap());
+    let mut rets = std::mem::take(&mut *SNAP_RETURNS.lock().unwrap());
     if rets.is_empty() {
         return;
+    }
+    // Pending edits first, outside the SNAP lock (GDI). A failed one drops
+    // the capture (its old picture would slide in the moved window).
+    if let Some(remap) = SNAP_REMAP.lock().unwrap().as_mut() {
+        for r in &mut rets {
+            if remap.get(&r.key).is_some_and(|e| e.0 == r.gen) {
+                let Some((_, pairs)) = remap.remove(&r.key) else {
+                    continue;
+                };
+                match snap_redraw(&r.snap, &pairs) {
+                    Some(s) => r.snap = s,
+                    None => r.gen = 0, // matches no `newest`: freed below
+                }
+            }
+        }
     }
     let mut dead = Vec::new();
     {
@@ -9361,6 +9454,7 @@ unsafe fn snap_drain() {
 /// reload. Captures still out with the worker no longer match `newest` (now
 /// empty), so the drain after their return frees them.
 unsafe fn snap_clear() {
+    *SNAP_REMAP.lock().unwrap() = None;
     // Take each in its own statement so the guard drops before the frees.
     let cache = SNAP.lock().unwrap().take();
     let rets = std::mem::take(&mut *SNAP_RETURNS.lock().unwrap());
@@ -11724,16 +11818,18 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // switch + the destination's first paint happen underneath it, hidden, then
     // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
-    let have_incoming = in_raw != 0;
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
     // captures, so neither touches it. It comes ready-made from the capture
     // thread, never rendered here: this used to be a PrintWindow right here,
     // squarely on the manager's critical path, since the manager waits for our
     // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
-    let wants_wp = slide_wants_wallpaper(req.mode, have_incoming);
+    let wants_wp = slide_wants_wallpaper(req.mode, in_raw != 0);
     let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
     probe.mark("wallpaper");
+    // A blank incoming image (an empty destination, in_blank) slides only over
+    // the wallpaper; without one its blank pixels would show: cover instead.
+    let have_incoming = in_raw != 0 && !(req.in_blank && wp == 0);
     if wants_wp && wp == 0 {
         probe.note(format_args!("no-wallpaper=flat"));
     }
@@ -11875,19 +11971,24 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         None
     };
 
-    // Compose one frame into the back buffer at horizontal offset `off`. With a
-    // wallpaper backdrop, the still wallpaper is laid down first and only the
-    // window rects are blitted on top (sliding), so the gaps stay put. Without
-    // one (capture failed) it falls back to a flat full-frame filmstrip.
+    // Compose one frame into the back buffer at offset `off` along the slide's
+    // axis (x, or y for workspace_slide_axis = vertical). With a wallpaper
+    // backdrop, the still wallpaper is laid down first and only the window
+    // rects are blitted on top (sliding), so the gaps stay put. Without one
+    // (capture failed) it falls back to a flat full-frame filmstrip.
+    let span = if req.vertical { h } else { w };
+    let at = |off: i32| if req.vertical { (0, off) } else { (off, 0) };
     let compose = |off: i32| {
+        let (ox, oy) = at(off);
+        let (ix, iy) = at(off + req.dir * span);
         if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
             for r in out_rects {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let _ = BitBlt(
                     backdc,
-                    r.left + off,
-                    r.top,
+                    r.left + ox,
+                    r.top + oy,
                     rw,
                     rh,
                     outdc,
@@ -11900,8 +12001,8 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let _ = BitBlt(
                     backdc,
-                    r.left + off + req.dir * w,
-                    r.top,
+                    r.left + ix,
+                    r.top + iy,
                     rw,
                     rh,
                     indc,
@@ -11911,15 +12012,15 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 );
             }
         } else {
-            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
-            let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
+            let _ = BitBlt(backdc, ox, oy, w, h, outdc, 0, 0, SRCCOPY);
+            let _ = BitBlt(backdc, ix, iy, w, h, indc, 0, 0, SRCCOPY);
         }
     };
 
-    // The new ws came from the `dir` side, so the outgoing leaves the opposite
-    // way; the incoming sits in the adjacent filmstrip slot (off + dir*w) and is
-    // contiguous with it (no seam).
-    let target = -req.dir * w;
+    // The new ws came from the `dir` side (right, or below when vertical), so
+    // the outgoing leaves the opposite way; the incoming sits in the adjacent
+    // filmstrip slot (off + dir*span) and is contiguous with it (no seam).
+    let target = -req.dir * span;
     let dur = req.dur_ms.max(1) as f64;
     // Timer pacing for iterations that present nothing (see the loop's end).
     let frame_dur = std::time::Duration::from_micros(8_333);
@@ -12097,10 +12198,23 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let _ = DeleteDC(wpdc);
     ReleaseDC(overlay, odc);
     // Both deselected: `out` back to the manager now rather than after the
-    // DwmFlush, `in` freed (it was the destination's snapshot, re-created
-    // from the outgoing capture when that workspace is next left).
+    // DwmFlush, and `in` too. The destination's snapshot is re-created from
+    // the outgoing capture when it is next left, so the manager keeps `in`
+    // only when a held switch left it under this slide (snap_keep with this
+    // gen); otherwise the drain frees it.
     drop(home);
-    drop(req.in_bmp);
+    if let Some(bmp) = req.in_bmp {
+        snap_return(SnapReturn {
+            key: (req.hmon, req.new_ws),
+            gen: k,
+            snap: Snap {
+                bmp,
+                rects: req.in_rects,
+                w,
+                h,
+            },
+        });
+    }
     // Sync the reveal to a DWM composition pass. The real windows were placed
     // (and styled) under the overlay long ago, but tearing the overlay down
     // off-vblank can expose a frame before DWM has recomposited them — the
@@ -12325,6 +12439,67 @@ unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) ->
         .collect()
 }
 
+/// A `w` x `h` screen-compatible bitmap, its pixels unset: the incoming
+/// image of an empty workspace, whose (no) window rects never read it.
+unsafe fn blank_bmp(w: i32, h: i32) -> Option<Bmp> {
+    let screen = GetDC(None);
+    if screen.0.is_null() {
+        return None;
+    }
+    let b = Bmp::new(CreateCompatibleBitmap(screen, w, h).0 as isize);
+    let _ = ReleaseDC(None, screen);
+    b
+}
+
+/// Each window of (mi, wsi) with its screen rect, as ws_window_rects reads
+/// them (scratchpad-hidden ones left out).
+unsafe fn ws_window_places(mgr: &Manager, mi: usize, wsi: usize) -> Vec<(isize, RECT)> {
+    mgr.monitors[mi].workspaces[wsi]
+        .windows
+        .iter()
+        .filter(|&&hwin| !scratch_hidden(hwin))
+        .filter_map(|&hwin| {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd_from(hwin), &mut r).ok()?;
+            Some((hwin, r))
+        })
+        .collect()
+}
+
+/// How to turn a workspace's capture, taken with its windows at `before`,
+/// into a picture of it with them at `after` (a window moved out of it, the
+/// rest re-laid out): per window still shown, its area in the capture and
+/// where it goes, both local to the work area `wa`. None when some shown
+/// window has no complete picture in the capture: it is new, was off the work
+/// area, or changed size or the part of it that shows.
+fn snap_remap_pairs(
+    before: &[(isize, RECT)],
+    after: &[(isize, RECT)],
+    wa: RECT,
+) -> Option<Vec<(RECT, RECT)>> {
+    let (w, h) = (wa.right - wa.left, wa.bottom - wa.top);
+    let mut pairs = Vec::new();
+    for &(hwin, now) in after {
+        let Some(to) = clip_local(now, wa, w, h) else {
+            continue; // not on screen there: nothing to draw
+        };
+        let &(_, then) = before.iter().find(|b| b.0 == hwin)?;
+        let from = clip_local(then, wa, w, h)?;
+        let same_size = then.right - then.left == now.right - now.left
+            && then.bottom - then.top == now.bottom - now.top;
+        // The same part of the window shows (its clipped edges alike).
+        let same_cut = from.left + wa.left - then.left == to.left + wa.left - now.left
+            && from.top + wa.top - then.top == to.top + wa.top - now.top
+            && from.right - from.left == to.right - to.left
+            && from.bottom - from.top == to.bottom - to.top;
+        if !same_size || !same_cut {
+            return None;
+        }
+        pairs.push((from, to));
+    }
+    Some(pairs)
+}
+
 /// Screen rect `r` in `origin`-local coordinates, clipped to `w` x `h`; None
 /// when nothing of it is inside.
 fn clip_local(r: RECT, origin: RECT, w: i32, h: i32) -> Option<RECT> {
@@ -12448,8 +12623,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         // dispatch_slide supersedes this request and frees it unplayed.
         let (in_bmp, in_rects) = match snap_take(hmon, n, w, h) {
             Some((b, r)) => (Some(b), r),
+            // An empty destination has no windows to picture: a blank image
+            // with no window rects slides in just the wallpaper (in_blank).
+            None if mode == WsAnim::Slide && mgr.monitors[mi].workspaces[n].windows.is_empty() => {
+                (blank_bmp(w, h), Vec::new())
+            }
             None => (None, Vec::new()), // first visit: cover-and-reveal, no slide image
         };
+        let in_blank = in_rects.is_empty();
         // Both bitmaps are selected on the worker thread next: flush this
         // thread's GDI batch first (GdiFlush docs, objects shared across threads).
         let _ = GdiFlush();
@@ -12473,8 +12654,11 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             in_rects,
             hmon,
             old_ws: old,
+            new_ws: n,
+            in_blank,
             rect: full,
             dir,
+            vertical: mgr.cfg.workspace_slide_axis == "vertical",
             // Floor the duration so a full-monitor push is never too steppy. Fade
             // has no positional steppiness, so it can use the raw configured ms.
             dur_ms: if mode == WsAnim::Fade {
@@ -12513,10 +12697,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // capture comes back from the worker and is kept then). First visit to a
     // ws has no snapshot, so its first entry is a cover-hold, not a slide. A
     // held switch captured nothing, so `old`'s previous snapshot predates this
-    // visit, which may have changed it: drop it.
-    if held.is_some() {
-        let dropped = snap_remove(hmon, old);
-        probe.note(format_args!("nostore=held snap_removed={dropped}"));
+    // visit, which may have changed it. Its replacement is the picture the
+    // held slide brought it in with (or took it out with): that slide, gen
+    // `v >> 16`, hands both back as it ends, and `old` was on screen only
+    // for the moment since. Dropping it instead made the next visit to `old`
+    // a cover with no slide, every time a switch came back mid-slide.
+    if let Some(v) = held {
+        snap_keep(hmon, old, v >> 16);
+        probe.note(format_args!("nostore=held keep_from={:#x}", v >> 16));
     }
 
     // Resolve the new workspace's focus, then style every window to its resting
@@ -13999,13 +14187,26 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 retile_monitor_opts(mgr, from_mi, to_shown);
             }
             if !to_shown {
+                // Where from_a's windows are now, in the capture the switch
+                // below takes of it.
+                let before = (!reflow_now).then(|| ws_window_places(mgr, from_mi, from_a));
                 switch_monitor_workspace(mgr, to_mi, to_local);
-                if !reflow_now {
-                    // The capture the switch just took of from_a (its snapshot
-                    // once the worker hands it back) still shows h in its old
-                    // slot: never slide that in. Then lay out what is left.
-                    snap_remove(mgr.monitors[from_mi].hmon, from_a);
+                if let Some(before) = before {
+                    // That capture (from_a's snapshot once the worker hands it
+                    // back) still shows h in its old slot: lay out what is
+                    // left, then move the capture's windows to match
+                    // (snap_remap), or drop it when they cannot be.
                     place_hidden_workspace(mgr, from_mi, from_a);
+                    let after = ws_window_places(mgr, from_mi, from_a);
+                    let hmon = mgr.monitors[from_mi].hmon;
+                    let pairs = (WsAnim::from_cfg(&mgr.cfg) == WsAnim::Slide)
+                        .then(|| snap_remap_pairs(&before, &after, mgr.monitors[from_mi].work_area))
+                        .flatten();
+                    let kept = pairs.is_some_and(|p| snap_remap(hmon, from_a, p));
+                    if !kept {
+                        snap_remove(hmon, from_a);
+                    }
+                    log_debug!("move-to-ws: ws {from_a} snapshot remapped={kept}");
                 }
             } else {
                 retile_monitor(mgr, to_mi);
@@ -28763,6 +28964,42 @@ mod tests {
         assert_eq!(keep("   "), Vec::<usize>::new());
         // Quotes are stripped exactly as build_contains strips them.
         assert_eq!(keep("\"bud"), vec![2]);
+    }
+
+    #[test]
+    fn snap_remap_pairs_moves_whole_windows_and_refuses_new_pixels() {
+        let wa = RECT {
+            left: 0,
+            top: 32,
+            right: 1920,
+            bottom: 1080,
+        };
+        let r = |l, t, rr, b| RECT {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        // A column left; the next slid left, same size: moved as a whole.
+        let before = [(1, r(4, 36, 926, 1076)), (2, r(934, 36, 1856, 1076))];
+        let after = [(2, r(4, 36, 926, 1076))];
+        assert_eq!(
+            snap_remap_pairs(&before, &after, wa),
+            Some(vec![(r(934, 4, 1856, 1044), r(4, 4, 926, 1044))])
+        );
+        // A window off the work area before, on it now: no picture of it.
+        let before = [(2, r(1920, 36, 2842, 1076))];
+        assert_eq!(snap_remap_pairs(&before, &after, wa), None);
+        // Resized: its old pixels do not fit.
+        let before = [(2, r(934, 36, 1900, 1076))];
+        assert_eq!(snap_remap_pairs(&before, &after, wa), None);
+        // Shown in part before (peeking) and whole now: refused too.
+        let before = [(2, r(1600, 36, 2522, 1076))];
+        assert_eq!(snap_remap_pairs(&before, &after, wa), None);
+        // A window now off screen needs nothing.
+        let before = [(2, r(4, 36, 926, 1076))];
+        let after = [(2, r(-3000, 36, -2078, 1076))];
+        assert_eq!(snap_remap_pairs(&before, &after, wa), Some(vec![]));
     }
 
     #[test]
