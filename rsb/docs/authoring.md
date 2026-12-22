@@ -1734,7 +1734,8 @@ permissions = {
   absolute `.exe` path. A `.bat` or `.cmd` file gets the message `use {"cmd",
   "/d", "/c", "x.bat"}`. An entry allows the program with any arguments.
   `"$option:<key>"` grants what the option names
-  **only when the user set it in bar.toml**: an option that is just a program
+  **only when the user set it in bar.toml** (never from a preset: presets are
+  files people share): an option that is just a program
   (`"git"`) grants that program with any arguments; an option with arguments
   (`"git status --short"`, or a list) grants exactly that command line and
   nothing else. A widget's own default never grants anything.

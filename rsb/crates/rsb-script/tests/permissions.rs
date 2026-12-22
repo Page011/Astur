@@ -5,6 +5,8 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use rsb_core::config::Spanned;
+use rsb_core::diag::SourcePos;
 use rsb_core::element::InstanceId;
 use rsb_core::io::{IoRequest, ProgramRef};
 use rsb_core::msg::{HubRequest, ScriptIn, WidgetState};
@@ -218,6 +220,32 @@ fn dollar_option_grants_only_what_the_user_wrote_in_bar_toml() {
     assert_eq!(reqs[0].program, ProgramRef::Name("git".into()));
     h.click(2, first_click(h.root(2).unwrap()).unwrap());
     assert_eq!(h.plate(2).unwrap(), "PERMISSION - opt#b needs exec:git; add it to permissions");
+}
+
+#[test]
+fn a_preset_option_never_grants_a_program() {
+    // A preset is a file people share: its `[widget.x]` values merge into the
+    // same table as bar.toml's, but only bar.toml's may grant.
+    let mut h = Harness::new();
+    let src = widget(
+        "{ exec = { '$option:program' } }",
+        "return rsb.row { rsb.text 'x', on_click = function() rsb.exec.run({ props.program }) end }",
+    );
+    h.user("widgets/opt.luau", &src);
+    let mut from_preset = Harness::spec(1, "opt#p");
+    from_preset.options.values.insert(
+        "program".into(),
+        Spanned { value: Value::Str("cmd".into()), pos: SourcePos::new("presets/shared.toml", 3, 1) },
+    );
+    h.start_specs(vec![from_preset]);
+    let granted = log_lines("granted opt#p:");
+    assert!(!granted[0].contains("exec:"), "a preset's value granted a program: {granted:?}");
+    assert_eq!(log_lines("opt#p: program from presets/shared.toml grants nothing").len(), 1);
+    h.take_requests();
+    h.click(1, first_click(h.root(1).unwrap()).unwrap());
+    let ran = h.take_requests().into_iter().any(|r| matches!(r, HubRequest::Io { request: IoRequest::ExecRun(_), .. }));
+    assert!(!ran, "the click ran a program a preset named");
+    assert_eq!(h.plate(1).unwrap(), "PERMISSION - opt#p needs exec:cmd; add it to permissions");
 }
 
 #[test]

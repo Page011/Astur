@@ -18,7 +18,7 @@ use rsb_core::msg::{
     HubEvent, HubPort, HubRequest, InstanceSpec, ScriptIn, ScriptOut, ScriptSink, WidgetSource, WidgetState,
     WidgetStatus,
 };
-use rsb_core::paths::widget_files;
+use rsb_core::paths::{BAR_TOML, widget_files};
 use rsb_core::permissions::Permissions;
 use rsb_core::popup::PopupAction;
 use rsb_core::services::{ServiceEvent, ServiceStatus};
@@ -438,8 +438,21 @@ impl Core {
                 if !builtin {
                     perms.grant_user_defaults();
                 }
-                let (perms, notes) =
-                    perms.with_options(&sh.env.path_env, &|k| spec.options.values.get(k).map(|s| s.value.clone()));
+                // `$option` grants only what the user wrote in bar.toml. A preset's
+                // values merge into the same table, and a preset is a file people
+                // share: one must never give a widget a program to run.
+                let (perms, notes) = perms.with_options(&sh.env.path_env, &|k| {
+                    let s = spec.options.values.get(k)?;
+                    if &*s.pos.file == BAR_TOML {
+                        return Some(s.value.clone());
+                    }
+                    log::warn!(
+                        "{}: {k} from {} grants nothing: only bar.toml can give a widget a program to run",
+                        spec.widget,
+                        s.pos.file
+                    );
+                    None
+                });
                 let widget_dir =
                     if dir.is_empty() { PathBuf::new() } else { sh.env.config_dir.join(dir.replace('/', "\\")) };
                 let grant = Arc::new(IoGrant {
