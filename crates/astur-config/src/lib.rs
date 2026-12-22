@@ -1871,6 +1871,8 @@ float_classes =
 # Empty match fields are wildcards. workspace/monitor are 1-based; 0/empty = unset.
 # Example, keep PowerToys popups out of the tiling (match by exe: titles are
 # localized): ignore|PowerToys.AdvancedPaste.exe ;; ignore|PowerToys.Peek.UI.exe
+# Left alone unless a rule here matches them: Zebar, and any window that is
+# always on top and cannot be resized (a tray menu panel). tile|zebar.exe tiles Zebar.
 window_rules =
 
 # ---------------------------------------------------------------------------
