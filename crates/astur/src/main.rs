@@ -198,7 +198,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ENDSESSION, WM_ERASEBKGND, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WM_USER, WS_CAPTION,
-    WS_CHILD,
+    WS_CHILD, WS_THICKFRAME,
 };
 
 // =========================================================================
@@ -2903,7 +2903,7 @@ fn apply_hook_config(cfg: &Config) {
     );
     *IGNORE_CLASSES.lock().unwrap() = cfg.ignore_classes.clone();
     *FLOAT_CLASSES.lock().unwrap() = cfg.float_classes.clone();
-    *WINDOW_RULES.lock().unwrap() = cfg.window_rules.clone();
+    *WINDOW_RULES.lock().unwrap() = with_builtin_rules(&cfg.window_rules);
     // Hotkeys: a shortcut that does nothing or costs something is a setting
     // the user believes is in effect, so errors and warnings log at ERROR
     // (the default level); a replaced Windows shortcut is only INFO.
@@ -2921,6 +2921,18 @@ fn apply_hook_config(cfg: &Config) {
         log_error!("alt_tab_replacement works only with main_key = lalt; Windows' Alt+Tab runs");
     }
     publish_binds(cfg.main_key, &keys.binds);
+}
+
+/// Window rules Astur adds after the user's own, in window_rules syntax.
+/// match_window_rule takes the first match, so a user rule for the same app
+/// wins. #42: Zebar's bar window is left alone (`tile|zebar.exe` tiles it).
+const BUILTIN_RULES: &str = "ignore|zebar.exe";
+
+/// The user's window rules, then the built-in ones.
+fn with_builtin_rules(user: &[WindowRule]) -> Vec<WindowRule> {
+    let mut rules = user.to_vec();
+    rules.extend(config::parse_window_rules(BUILTIN_RULES));
+    rules
 }
 
 // ---- status bar (one per monitor) ----
@@ -5002,6 +5014,11 @@ struct Manager {
     /// pruned on destroy (Cmd::Remove), kept across a close-to-tray hide.
     /// Stored fitted to the tile area (natural_store). Not persisted.
     natural: HashMap<isize, (i32, i32)>,
+    /// #56: the scrolling column width of each window its app hid
+    /// (Cmd::RemoveHidden), which the strip forgets with the window. Taken
+    /// back when the same window is adopted again (Cmd::Add), pruned on
+    /// destroy (Cmd::Remove), so it holds only hidden windows. Not persisted.
+    hidden_width: HashMap<isize, f32>,
 }
 
 impl Manager {
@@ -5247,6 +5264,19 @@ impl Manager {
         };
         self.insert_window(h, to_mi, to_wi, at, was_floating);
         true
+    }
+
+    /// #56: `h`, just adopted at (`mi`, `wi`), gets back the scrolling column
+    /// width it had when its app hid it (Tabby's Ctrl+Space hides and shows
+    /// the same window), scrolled into view at that width.
+    fn restore_hidden_width(&mut self, h: isize, mi: usize, wi: usize) {
+        if let Some(w) = self.hidden_width.remove(&h) {
+            let default = self.cfg.scroll_default_width;
+            self.monitors[mi].workspaces[wi]
+                .strip
+                .set_width(h, w, default);
+            unsafe { ensure_visible(self, mi, wi) };
+        }
     }
 
     /// Add `h` (in no workspace) to (`mi`, `wi`), which must exist, and give
@@ -5554,9 +5584,25 @@ unsafe fn manage_reject(hwnd: HWND) -> Option<&'static str> {
     {
         return Some("ignore_classes");
     }
-    match_window_rule(hwnd)
-        .is_some_and(|r| r.action == RuleAction::Ignore)
-        .then_some("rule")
+    // A rule decides first, so `tile|app.exe` or `float|app.exe` still
+    // manages a window the panel test below would leave alone.
+    match match_window_rule(hwnd) {
+        Some(r) => (r.action == RuleAction::Ignore).then_some("rule"),
+        None => is_panel(
+            GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+        )
+        .then_some("panel"),
+    }
+}
+
+/// #55: a topmost window with no sizing border is a panel (a tray menu
+/// webview, a crash reporter, an exclusive-fullscreen game): left alone,
+/// never tiled. Read only when a window is considered for adoption, so a
+/// managed window later pinned on top stays managed. Astur sets TOPMOST on
+/// its own windows only, and those are refused earlier (own-process).
+fn is_panel(style: u32, ex: u32) -> bool {
+    ex & WS_EX_TOPMOST.0 != 0 && style & WS_THICKFRAME.0 == 0
 }
 
 const FULLSCREEN_EDGE_TOLERANCE: i32 = 2;
@@ -13177,8 +13223,9 @@ unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
     // Away from scrolling the new layout's tiles are all on screen, so the
     // retile brings every parked window back. Nothing is parked there to
     // need a cold snapshot. To the other strip axis every tile changes size,
-    // so the shots are stale.
-    if config::is_strip(cur) && new != cur {
+    // so the shots are stale. Shown workspaces only: cold_request asks for
+    // shots on each monitor's active strip and drops every other one.
+    if wi == active && config::is_strip(cur) && new != cur {
         cold_clear();
     }
     mgr.monitors[mi].workspaces[wi].layout = Some(new);
@@ -13186,8 +13233,9 @@ unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
     if wi == active {
         retile_monitor(mgr, mi);
     } else {
-        // Its cached picture, slid in on the next switch, shows the old layout.
-        snap_clear();
+        // Its cached picture, slid in on the next switch, shows the old
+        // layout. That one picture only: the other workspaces' still match.
+        snap_remove(mgr.monitors[mi].hmon, wi);
     }
 }
 
@@ -13449,6 +13497,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         DropAt::Index(idx)
                     });
                     mgr.insert_window(h, mi, wi, at, floating);
+                    mgr.restore_hidden_width(h, mi, wi);
                     // Debug (#31): where a new window went, and why.
                     log_debug!(
                         "add {h:#x} class='{}' rect={:?} -> mon {mi} ws {wi} launch_mon={launch_hmon:#x} rule={} scratch={scratch} floating={floating}",
@@ -13532,6 +13581,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // Only here, not in untrack_window: a close-to-tray hide keeps
             // it, or the re-show would note the shrunk slot as natural.
             mgr.natural.remove(&h);
+            mgr.hidden_width.remove(&h);
         }
         Cmd::RemoveHidden(h) => {
             // An app-driven hide (close-to-tray etc.), queued at event time. The
@@ -13543,6 +13593,15 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // The other order, a re-show landing during this untrack's own
             // retile, is covered in untrack_window.
             if !IsWindowVisible(hwnd_from(h)).as_bool() {
+                // #56: the strip forgets `h` with its column; keep the width
+                // for a re-show of the same window (restore_hidden_width).
+                let width = mgr.locate(h).and_then(|(mi, wi)| {
+                    let strip = &mgr.monitors[mi].workspaces[wi].strip;
+                    strip.col_meta(&[h]).map(|m| m.width)
+                });
+                if let Some(w) = width {
+                    mgr.hidden_width.insert(h, w);
+                }
                 untrack_window(mgr, h);
             }
         }
@@ -15417,7 +15476,7 @@ unsafe fn ensure_bars_inner() {
             SetTimer(hb, BAR_TIMER_ID, 1000, None);
             hb
         } else {
-            let hb = CreateWindowExW(
+            let hb = match CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 w!("astur_bar"),
                 w!(""),
@@ -15430,8 +15489,17 @@ unsafe fn ensure_bars_inner() {
                 None,
                 hinst,
                 None,
-            )
-            .expect("bar window failed");
+            ) {
+                Ok(hb) => hb,
+                // Out of USER handles or desktop heap: this monitor goes
+                // without a bar (its reserved band stays empty) until the
+                // next rebuild tries again. Under panic = abort an expect
+                // here took window management down with it.
+                Err(e) => {
+                    log_error!("bar window failed: {e}");
+                    continue;
+                }
+            };
             SetWindowLongPtrW(hb, GWLP_USERDATA, hmon);
             let _ = ShowWindow(hb, SW_SHOW);
             SetTimer(hb, BAR_TIMER_ID, 1000, None);
@@ -19923,6 +19991,7 @@ fn manager_loop(cfg: Config) {
             cfg,
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            hidden_width: HashMap::new(),
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
@@ -28302,6 +28371,7 @@ mod tests {
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            hidden_width: HashMap::new(),
         }
     }
 
@@ -28682,6 +28752,32 @@ mod tests {
         assert!(rect_covers_monitor(dwm_tolerance, monitor));
         assert!(!rect_covers_monitor(navbar_reserved, monitor));
         assert!(!rect_covers_monitor(taskbar_reserved, monitor));
+    }
+
+    #[test]
+    fn a_topmost_window_without_a_sizing_border_is_a_panel() {
+        // #55: CC Switch's tray menu, a Tauri popup: topmost, not resizable.
+        let popup = WS_POPUP.0 | WS_CAPTION.0;
+        assert!(is_panel(popup, WS_EX_TOPMOST.0));
+        // Resizable topmost (a pinned app, a picture-in-picture player): tiled.
+        assert!(!is_panel(popup | WS_THICKFRAME.0, WS_EX_TOPMOST.0));
+        // Fixed size but not topmost (a dialog-style app window): tiled.
+        assert!(!is_panel(popup, 0));
+    }
+
+    #[test]
+    fn a_user_rule_wins_over_a_builtin_one() {
+        // match_window_rule's first match, by exe name.
+        let action = |rules: Vec<WindowRule>| {
+            rules
+                .into_iter()
+                .find(|r| rule_field(&r.exe, "zebar.exe", false))
+                .map(|r| r.action)
+        };
+        // #42: no rule of the user's: Zebar is left alone.
+        assert_eq!(action(with_builtin_rules(&[])).as_deref(), Some("ignore"));
+        let user = config::parse_window_rules("float|notepad.exe ;; tile|zebar.exe");
+        assert_eq!(action(with_builtin_rules(&user)).as_deref(), Some("tile"));
     }
 
     #[test]
@@ -30901,6 +30997,39 @@ mod tests {
         assert_eq!((dst.windows.clone(), dst.focused), (vec![D, B], B));
         assert!(!dst.strip.col_of.contains_key(&B));
         assert!(!mgr.monitors[0].workspaces[0].strip.col_of.contains_key(&B));
+    }
+
+    /// #56: a window its app hides and shows again (Tabby's Ctrl+Space)
+    /// keeps its column width; a destroy while hidden leaves nothing behind.
+    #[test]
+    fn a_hidden_window_gets_its_column_width_back() {
+        let mut mgr = test_manager(1, 1);
+        mgr.tiling = false; // the retiles place nothing
+        let default = mgr.cfg.scroll_default_width;
+        {
+            let ws = &mut mgr.monitors[0].workspaces[0];
+            ws.layout = Some("scrolling");
+            ws.windows = vec![A, B];
+            ws.focused = B;
+            ws.strip.set_width(A, 0.8, default);
+        }
+        // A test handle is never visible: this is an app's hide.
+        unsafe { process(&mut mgr, Cmd::RemoveHidden(A)) };
+        assert_eq!(mgr.hidden_width.get(&A), Some(&0.8));
+        // Shown again: Cmd::Add's insert, then the width it had.
+        mgr.insert_window(A, 0, 0, None, false);
+        mgr.restore_hidden_width(A, 0, 0);
+        let width = |m: &Manager| {
+            m.monitors[0].workspaces[0]
+                .strip
+                .col_meta(&[A])
+                .map(|c| c.width)
+        };
+        assert_eq!(width(&mgr), Some(0.8));
+        assert!(mgr.hidden_width.is_empty());
+        unsafe { process(&mut mgr, Cmd::RemoveHidden(A)) };
+        unsafe { process(&mut mgr, Cmd::Remove(A)) };
+        assert!(mgr.hidden_width.is_empty());
     }
 
     // ---- scrolling keys, mouse, focus, drag (scrolling slice 5) ----
