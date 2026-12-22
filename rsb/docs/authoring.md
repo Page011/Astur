@@ -210,6 +210,9 @@ yours.
   a built-in name), with an optional `<name>.css` beside it. Its `[about]` is
   optional too; without one a gallery titles it by its name.
 - A changed built-in widget in `widgets\` applies to every preset, ours too.
+- A program to run (`exec` and `click` of `text`, `command` of `record`,
+  `record_command` of `dashboard`) counts only in `bar.toml`. In a preset, yours
+  too, it is ignored with a warning at its line: presets are files people share.
 
 ### Preset metadata: `[about]`
 
@@ -1715,6 +1718,10 @@ name, short weekday, two-digit day, day; `HH` `H` hour 0-23; `hh` `h` hour 1-12;
 Time zones are `"local"`, `"utc"` or an offset like `"+10:00"`.
 
 ## 7. Permissions
+
+Nobody approves a declaration: a widget file in `widgets\` gets what it
+declares, so a widget someone shares is trusted like your own `bar.toml`. Read
+its `permissions` before you save it there.
 
 A widget can draw and read the services that need no permission. Everything else
 is declared in `permissions` and checked on every call:

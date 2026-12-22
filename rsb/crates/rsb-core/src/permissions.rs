@@ -740,7 +740,11 @@ impl Permissions {
             };
             let argv: Vec<String> = match user_option(key) {
                 Some(Value::Str(s)) => split_command_line(&s),
-                Some(Value::List(l)) => l.iter().map_while(|v| v.as_str().map(str::to_string)).collect(),
+                // A word that is not a string grants nothing: cut short, the list
+                // would be one program and allow it with any arguments.
+                Some(Value::List(l)) => {
+                    l.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().unwrap_or_default()
+                }
                 _ => Vec::new(),
             };
             let Some(program) = argv.first().cloned() else { continue };
@@ -1160,6 +1164,14 @@ mod tests {
             .unwrap()
             .with_options(&e, &|_| Some(Value::Str("\"C:/Users/Pat/tools/y.exe\"".into())));
         assert_eq!(notes, vec!["$option:exec = ~/tools/y.exe".to_string()]);
+    }
+
+    #[test]
+    fn an_option_list_with_a_word_that_is_not_text_grants_nothing() {
+        // Cut short at the 1, it would be just "cmd": cmd with any arguments.
+        let list = Value::List(vec![Value::Str("cmd".into()), Value::Int(1), Value::Str("/c".into())]);
+        let (p, _) = perms(&[("exec", &["$option:exec"])]).unwrap().with_options(&env(), &|_| Some(list.clone()));
+        assert!(p.exec.is_empty() && p.exec_exact.is_empty(), "{}", p.describe());
     }
 
     #[test]

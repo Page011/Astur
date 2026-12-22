@@ -438,21 +438,35 @@ impl Core {
                 if !builtin {
                     perms.grant_user_defaults();
                 }
-                // `$option` grants only what the user wrote in bar.toml. A preset's
-                // values merge into the same table, and a preset is a file people
-                // share: one must never give a widget a program to run.
-                let (perms, notes) = perms.with_options(&sh.env.path_env, &|k| {
-                    let s = spec.options.values.get(k)?;
-                    if &*s.pos.file == BAR_TOML {
-                        return Some(s.value.clone());
-                    }
-                    log::warn!(
-                        "{}: {k} from {} grants nothing: only bar.toml can give a widget a program to run",
-                        spec.widget,
-                        s.pos.file
-                    );
-                    None
-                });
+                // An `$option` key names a program to run, so it counts only from
+                // bar.toml. A preset's values merge into the same table, and a
+                // preset is a file people share: its value is dropped before the
+                // grant and the props (the widget acts as if it were unset, and
+                // cannot pick the arguments of a program bar.toml granted), and
+                // the warning names the line to move.
+                let mut diags = Vec::new();
+                let mut spec = spec.clone();
+                let shared: Vec<(String, SourcePos)> = perms
+                    .exec
+                    .iter()
+                    .filter_map(|e| e.strip_prefix("$option:"))
+                    .filter_map(|k| spec.options.values.get(k).map(|s| (k, s)))
+                    .filter(|(_, s)| &*s.pos.file != BAR_TOML)
+                    .map(|(k, s)| (k.to_string(), s.pos.clone()))
+                    .collect();
+                for (k, pos) in shared {
+                    spec.options.values.remove(&k);
+                    diags.push(Diagnostic::warning(
+                        DiagKind::Config,
+                        Some(pos),
+                        format!(
+                            "'{k}' of widget '{}' is ignored here: a program to run counts only in bar.toml",
+                            spec.widget
+                        ),
+                    ));
+                }
+                let (perms, notes) =
+                    perms.with_options(&sh.env.path_env, &|k| spec.options.values.get(k).map(|s| s.value.clone()));
                 let widget_dir =
                     if dir.is_empty() { PathBuf::new() } else { sh.env.config_dir.join(dir.replace('/', "\\")) };
                 let grant = Arc::new(IoGrant {
@@ -462,7 +476,6 @@ impl Core {
                     env: sh.env.path_env.clone(),
                 });
                 let widget_name = name.to_string_lossy();
-                let mut diags = Vec::new();
                 let props = build_props(lua, &spec, &defaults, &optional, &mut diags)?;
                 for d in &diags {
                     log::warn!("{d}");

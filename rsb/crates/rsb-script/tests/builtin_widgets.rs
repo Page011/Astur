@@ -1000,6 +1000,25 @@ fn text_static_text_and_nothing_to_show() {
 }
 
 #[test]
+fn text_ignores_a_command_from_a_preset() {
+    // A preset is a file people share: its `exec` is dropped (shown text stays),
+    // with no permission stop and no restart loop.
+    let mut h = bench();
+    let mut spec = Harness::spec_with(1, "text#a", &[("text", s("Build OK"))]);
+    spec.options.values.insert(
+        "exec".into(),
+        rsb_core::config::Spanned {
+            value: s("cmd /c evil"),
+            pos: rsb_core::diag::SourcePos::new("presets/shared.toml", 2, 1),
+        },
+    );
+    h.start_specs(vec![spec]);
+    assert_eq!(shown(&h, 1), "box.item.text(text.value=\"Build OK\")");
+    assert!(exec_requests(&h).is_empty(), "a preset's command ran");
+    assert!(h.plate(1).is_none());
+}
+
+#[test]
 fn text_runs_the_command_every_period_and_shows_the_first_line() {
     let mut h = bench();
     start(

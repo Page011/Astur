@@ -20,7 +20,7 @@ On its own: `rsb eject --preset default`, then `preset = "custom"` in `bar.toml`
 
 | File | What it sets |
 |---|---|
-| `presets\custom.toml` | the layout: which widgets go where, the height, widget options |
+| `presets\custom.toml` | the layout: which widgets go where, the height, widget options (a program to run, `exec`, `click`, `command` or `record_command`, counts only in `bar.toml`) |
 | `presets\custom.css` | the whole look: every colour, gap, font and shape |
 | `widgets\` | widgets you write in Luau |
 

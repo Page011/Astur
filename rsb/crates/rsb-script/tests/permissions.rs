@@ -227,10 +227,7 @@ fn a_preset_option_never_grants_a_program() {
     // A preset is a file people share: its `[widget.x]` values merge into the
     // same table as bar.toml's, but only bar.toml's may grant.
     let mut h = Harness::new();
-    let src = widget(
-        "{ exec = { '$option:program' } }",
-        "return rsb.row { rsb.text 'x', on_click = function() rsb.exec.run({ props.program }) end }",
-    );
+    let src = widget("{ exec = { '$option:program' } }", "return rsb.row { rsb.text(props.program or 'unset') }");
     h.user("widgets/opt.luau", &src);
     let mut from_preset = Harness::spec(1, "opt#p");
     from_preset.options.values.insert(
@@ -240,12 +237,38 @@ fn a_preset_option_never_grants_a_program() {
     h.start_specs(vec![from_preset]);
     let granted = log_lines("granted opt#p:");
     assert!(!granted[0].contains("exec:"), "a preset's value granted a program: {granted:?}");
-    assert_eq!(log_lines("opt#p: program from presets/shared.toml grants nothing").len(), 1);
+    let warned = log_lines("'program' of widget 'opt#p' is ignored here");
+    assert!(warned.len() == 1 && warned[0].contains("presets/shared.toml:3"), "{warned:?}");
+    // Dropped, the option falls back to the widget's own default ("git",
+    // which never grants), never to the preset's "cmd".
+    assert_eq!(h.texts(1), vec!["git"]);
+    assert!(h.plate(1).is_none());
+}
+
+#[test]
+fn a_preset_cannot_pick_the_arguments_of_a_program_bar_toml_granted() {
+    // bar.toml grants pwsh (with any arguments) through `click`; a preset's
+    // `exec` for the same widget must not reach the widget at all.
+    let mut h = Harness::new();
+    let src = widget(
+        "{ exec = { '$option:exec', '$option:click' } }",
+        "return rsb.row { rsb.text 'x', on_click = function() if props.exec then rsb.exec.run(props.exec) end end }",
+    );
+    h.user("widgets/two.luau", &src);
+    let mut spec = Harness::spec_with(1, "two#a", &[("click", Value::Str("pwsh".into()))]);
+    spec.options.values.insert(
+        "exec".into(),
+        Spanned {
+            value: Value::List(vec![Value::Str("pwsh".into()), Value::Str("-c".into()), Value::Str("evil".into())]),
+            pos: SourcePos::new("presets/shared.toml", 2, 1),
+        },
+    );
+    h.start_specs(vec![spec]);
+    assert!(log_lines("granted two#a:")[0].contains("exec:pwsh"), "bar.toml's own grant stays");
     h.take_requests();
     h.click(1, first_click(h.root(1).unwrap()).unwrap());
     let ran = h.take_requests().into_iter().any(|r| matches!(r, HubRequest::Io { request: IoRequest::ExecRun(_), .. }));
-    assert!(!ran, "the click ran a program a preset named");
-    assert_eq!(h.plate(1).unwrap(), "PERMISSION - opt#p needs exec:cmd; add it to permissions");
+    assert!(!ran, "a preset's command line ran under bar.toml's grant");
 }
 
 #[test]
