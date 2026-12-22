@@ -5266,6 +5266,18 @@ impl Manager {
         true
     }
 
+    /// #56: the strip forgets `h` with its column when its app hides it;
+    /// keep the width for a re-show of the same window (restore_hidden_width).
+    fn save_hidden_width(&mut self, h: isize) {
+        let width = self.locate(h).and_then(|(mi, wi)| {
+            let strip = &self.monitors[mi].workspaces[wi].strip;
+            strip.col_meta(&[h]).map(|m| m.width)
+        });
+        if let Some(w) = width {
+            self.hidden_width.insert(h, w);
+        }
+    }
+
     /// #56: `h`, just adopted at (`mi`, `wi`), gets back the scrolling column
     /// width it had when its app hid it (Tabby's Ctrl+Space hides and shows
     /// the same window), scrolled into view at that width.
@@ -13519,6 +13531,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     // A hide that landed between is_manageable above and that
                     // push was filtered out: catch it here. Later ones queue.
                     if !IsWindowVisible(hwnd).as_bool() {
+                        mgr.save_hidden_width(h);
                         untrack_window(mgr, h);
                         return;
                     }
@@ -13593,15 +13606,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // The other order, a re-show landing during this untrack's own
             // retile, is covered in untrack_window.
             if !IsWindowVisible(hwnd_from(h)).as_bool() {
-                // #56: the strip forgets `h` with its column; keep the width
-                // for a re-show of the same window (restore_hidden_width).
-                let width = mgr.locate(h).and_then(|(mi, wi)| {
-                    let strip = &mgr.monitors[mi].workspaces[wi].strip;
-                    strip.col_meta(&[h]).map(|m| m.width)
-                });
-                if let Some(w) = width {
-                    mgr.hidden_width.insert(h, w);
-                }
+                mgr.save_hidden_width(h);
                 untrack_window(mgr, h);
             }
         }
