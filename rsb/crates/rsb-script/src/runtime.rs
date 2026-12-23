@@ -454,6 +454,7 @@ impl Core {
                     .filter(|(_, s)| &*s.pos.file != BAR_TOML)
                     .map(|(k, s)| (k.to_string(), s.pos.clone()))
                     .collect();
+                let mut ignored = Vec::new();
                 for (k, pos) in shared {
                     spec.options.values.remove(&k);
                     diags.push(Diagnostic::warning(
@@ -464,7 +465,11 @@ impl Core {
                             spec.widget
                         ),
                     ));
+                    ignored.push(k);
                 }
+                // `rsb inspect` reads the instance's spec, which keeps the dropped
+                // values (reloads compare it): it must not show them as in effect.
+                self.activity.ignored(id, ignored);
                 let (perms, notes) =
                     perms.with_options(&sh.env.path_env, &|k| spec.options.values.get(k).map(|s| s.value.clone()));
                 let widget_dir =

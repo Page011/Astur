@@ -250,11 +250,17 @@ fn a_preset_cannot_pick_the_arguments_of_a_program_bar_toml_granted() {
     // bar.toml grants pwsh (with any arguments) through `click`; a preset's
     // `exec` for the same widget must not reach the widget at all.
     let mut h = Harness::new();
-    let src = widget(
-        "{ exec = { '$option:exec', '$option:click' } }",
-        "return rsb.row { rsb.text 'x', on_click = function() if props.exec then rsb.exec.run(props.exec) end end }",
-    );
-    h.user("widgets/two.luau", &src);
+    // `exec` and `click` are declared, so without the drop the preset's line would reach props.
+    let src = "local rsb = require(\"@rsb\")
+return rsb.widget {
+  optional = { \"exec\", \"click\" },
+  permissions = { exec = { '$option:exec', '$option:click' } },
+  setup = function(props, ctx)
+    return rsb.row { rsb.text 'x', on_click = function() if props.exec then rsb.exec.run(props.exec) end end }
+  end,
+}
+";
+    h.user("widgets/two.luau", src);
     let mut spec = Harness::spec_with(1, "two#a", &[("click", Value::Str("pwsh".into()))]);
     spec.options.values.insert(
         "exec".into(),
