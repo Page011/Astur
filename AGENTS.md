@@ -3,6 +3,9 @@
 Guidance for AI agents (and humans) working on this repo. Read this first, then
 the relevant file in `plan/`.
 
+`plan/` is the maintainer's local notes folder: it is not in the repo. If you
+are contributing or reviewing a pull request, ignore the references to it.
+
 ## What Astur is
 
 A fast, free, portable **tiling window manager for Windows 10/11**, shipped as a
