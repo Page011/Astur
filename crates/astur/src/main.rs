@@ -97,9 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
-    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -123,12 +123,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    BHID_EnumItems, FOLDERID_Startup, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath,
+    ShellExecuteExW, ShellExecuteW, Shell_NotifyIconW, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -25804,6 +25805,27 @@ fn auto_launch_command(exe: &std::path::Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
+/// True when `stored` points to `exe` (with or without surrounding quotes).
+/// Used on disable so Astur only removes Run entries it owns and leaves
+/// unrelated user-created `Astur` values untouched.
+fn auto_launch_matches_exe(stored: &str, exe: &std::path::Path) -> bool {
+    let trimmed = stored.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
+/// Path of the per-user Startup folder shortcut created by Inno Setup
+/// (`{userstartup}\Astur.lnk`).
+unsafe fn installer_startup_shortcut() -> Option<std::path::PathBuf> {
+    let raw = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+    let dir = raw.to_string().ok();
+    CoTaskMemFree(Some(raw.0 as *const c_void));
+    dir.map(|d| std::path::PathBuf::from(d).join("Astur.lnk"))
+}
+
 /// Read the current `"Astur"` Run registry entry, if present.
 unsafe fn read_auto_launch_value() -> Option<String> {
     let mut size: u32 = 0;
@@ -25840,26 +25862,45 @@ unsafe fn read_auto_launch_value() -> Option<String> {
 /// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
 /// so unchanged configs perform zero registry writes.
 unsafe fn sync_auto_launch(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let current = read_auto_launch_value();
     if enabled {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
+        // If the Inno Setup startup shortcut exists, remove it so Windows does
+        // not launch two copies at sign-in and trigger the single-instance dialog.
+        if let Some(lnk) = installer_startup_shortcut().filter(|p| p.exists()) {
+            if let Err(e) = std::fs::remove_file(&lnk) {
+                log_error!(
+                    "auto_launch: cannot migrate existing startup shortcut {}: {e}; skipping Run registration to avoid duplicate launch",
+                    lnk.display()
+                );
+                return;
+            }
+            log_info!(
+                "auto_launch: migrated installer startup shortcut {}",
+                lnk.display()
+            );
+        }
         let desired = auto_launch_command(&exe);
         if current.as_deref() == Some(desired.as_str()) {
             return;
         }
         let mut key = HKEY::default();
-        if let Err(e) = RegOpenKeyExW(
+        if let Err(e) = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             AUTO_LAUNCH_SUBKEY,
             0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
             KEY_QUERY_VALUE | KEY_SET_VALUE,
+            None,
             &mut key,
+            None,
         )
         .ok()
         {
-            log_error!("auto_launch: cannot open Run registry key: {e}");
+            log_error!("auto_launch: cannot open or create Run registry key: {e}");
             return;
         }
         let wide: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
@@ -25871,7 +25912,10 @@ unsafe fn sync_auto_launch(enabled: bool) {
         } else {
             log_info!("auto_launch enabled: {desired}");
         }
-    } else if current.is_some() {
+    } else if current
+        .as_deref()
+        .is_some_and(|stored| auto_launch_matches_exe(stored, &exe))
+    {
         let mut key = HKEY::default();
         if let Err(e) = RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -25897,10 +25941,29 @@ unsafe fn sync_auto_launch(enabled: bool) {
     }
 }
 
+static AUTO_LAUNCH_WANT: AtomicBool = AtomicBool::new(false);
+static AUTO_LAUNCH_SYNC: Coalesce = Coalesce::new();
+
+/// Reconcile `auto_launch` on one serialized latest-wins worker so overlapping
+/// reloads cannot leave an older value applied after a newer config save.
 fn sync_auto_launch_async(enabled: bool) {
-    let _ = std::thread::Builder::new()
+    AUTO_LAUNCH_WANT.store(enabled, Ordering::Release);
+    if !AUTO_LAUNCH_SYNC.request() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
         .name("auto-launch".to_string())
-        .spawn(move || unsafe { sync_auto_launch(enabled) });
+        .spawn(|| {
+            AUTO_LAUNCH_SYNC.run(|| unsafe {
+                sync_auto_launch(AUTO_LAUNCH_WANT.load(Ordering::Acquire));
+            });
+        });
+    if spawned.is_err() {
+        AUTO_LAUNCH_SYNC.abandon();
+        if LOG_WORKER.get().is_some() {
+            log_error!("cannot start a thread to update auto_launch");
+        }
+    }
 }
 
 // =========================================================================
@@ -26528,7 +26591,9 @@ fn main() {
             load_launcher_mru();
         }
         BAR_HINST.store(hinst.0 as isize, Ordering::Relaxed);
-        sync_auto_launch(cfg.auto_launch);
+        if !cfg_unread {
+            sync_auto_launch_async(cfg.auto_launch);
+        }
         apply_bar_statics(&cfg);
         apply_theme(&cfg);
         // Seed the bar snapshot from the config before any bar exists (BAR-23):
@@ -32282,9 +32347,19 @@ mod tests {
 
     #[test]
     fn auto_launch_command_quotes_exe_path() {
+        let exe = std::path::Path::new(r"C:\Program Files\Astur\Astur.exe");
         assert_eq!(
-            auto_launch_command(std::path::Path::new(r"C:\Program Files\Astur\Astur.exe")),
+            auto_launch_command(exe),
             r#""C:\Program Files\Astur\Astur.exe""#
         );
+        assert!(auto_launch_matches_exe(
+            r#""C:\Program Files\Astur\Astur.exe""#,
+            exe
+        ));
+        assert!(auto_launch_matches_exe(
+            r"c:\program files\astur\astur.exe",
+            exe
+        ));
+        assert!(!auto_launch_matches_exe(r#""D:\Other\App.exe""#, exe));
     }
 }

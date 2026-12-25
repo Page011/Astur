@@ -3427,7 +3427,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
-            "auto_launch" | "autostart" | "start_at_login" => c.auto_launch = parse_bool(v),
+            "auto_launch" => c.auto_launch = parse_bool(v),
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -6701,11 +6701,9 @@ floating = true"
     }
 
     #[test]
-    fn auto_launch_config_defaults_and_aliases() {
+    fn auto_launch_config_defaults_and_parsing() {
         assert!(!Config::defaults().auto_launch);
         assert!(parse_text("auto_launch = true").auto_launch);
-        assert!(parse_text("autostart = true").auto_launch);
-        assert!(parse_text("start_at_login = true").auto_launch);
         assert!(!parse_text("auto_launch = false").auto_launch);
     }
 }
