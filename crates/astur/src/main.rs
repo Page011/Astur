@@ -19586,6 +19586,22 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
             .any(|z| z.iter().any(|x| x == w))
 }
 
+/// Which legacy bar stat workers should stay active for `cfg`.
+fn bar_stats_flags(cfg: &Config) -> (bool, bool, bool, bool) {
+    let active = legacy_bar(cfg) && cfg.bar_height > 0;
+    let net = active && cfg.bar_show_net;
+    let vol = active && cfg.bar_show_volume;
+    let media = active && cfg.media_enabled && cfg.bar_show_media;
+    let stats = active
+        && (cfg.bar_show_cpu
+            || cfg.bar_show_mem
+            || cfg.bar_show_battery
+            || cfg.bar_show_net
+            || cfg.bar_show_volume
+            || (cfg.media_enabled && cfg.bar_show_media));
+    (net, vol, media, stats)
+}
+
 /// Push the config values the bar paint path and stats worker read from atomics
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
@@ -19611,18 +19627,11 @@ fn apply_bar_statics(cfg: &Config) {
     BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
     BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
     BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
-    NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
-    VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
-    MEDIA_ON.store(cfg.media_enabled && cfg.bar_show_media, Ordering::Relaxed);
-    STATS_ON.store(
-        cfg.bar_show_cpu
-            || cfg.bar_show_mem
-            || cfg.bar_show_battery
-            || cfg.bar_show_net
-            || cfg.bar_show_volume
-            || (cfg.media_enabled && cfg.bar_show_media),
-        Ordering::Relaxed,
-    );
+    let (net_on, vol_on, media_on, stats_on) = bar_stats_flags(cfg);
+    NET_ON.store(net_on, Ordering::Relaxed);
+    VOL_ON.store(vol_on, Ordering::Relaxed);
+    MEDIA_ON.store(media_on, Ordering::Relaxed);
+    STATS_ON.store(stats_on, Ordering::Relaxed);
     let listed = |w: &str| bar_shows(cfg, w);
     DISK_ON.store(listed("disk"), Ordering::Relaxed);
     KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
@@ -24192,6 +24201,13 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 LA_CLIP_WATCH => clip_watch_sync(h),
                 LA_REFRESH => {
+                    if !LAUNCHER_ENABLED.load(Ordering::Relaxed) {
+                        let mut st = LAUNCHER_STATE.lock().unwrap();
+                        st.all.clear();
+                        st.filtered.clear();
+                        st.loaded = false;
+                        return LRESULT(0);
+                    }
                     let apps = launcher_enumerate();
                     let n = apps.len();
                     let sizes = launcher_icon_sizes();
@@ -24574,9 +24590,9 @@ fn launcher_thread() {
         );
         // COM for the shell enumeration + icon resolution this thread does.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Enumerate apps now, in the idle window before the first Alt+Space, so the
-        // first open is instant (AppsFolder enumeration can take a beat).
-        {
+        // Only scan Start Menu / AppsFolder and extract app icons when the
+        // launcher is enabled; otherwise stay idle until enabled.
+        if LAUNCHER_ENABLED.load(Ordering::Relaxed) {
             let apps = launcher_enumerate();
             let n = apps.len();
             {
@@ -32161,5 +32177,28 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn bar_stats_flags_disabled_when_legacy_bar_inactive() {
+        let mut c = Config::defaults();
+        c.bar_show_cpu = true;
+        c.bar_show_net = true;
+        c.bar_show_volume = true;
+        c.media_enabled = true;
+        c.bar_show_media = true;
+
+        c.status_bar = Some(config::StatusBar::Off);
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.status_bar = Some(config::StatusBar::Rsb);
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.status_bar = Some(config::StatusBar::Legacy);
+        c.bar_height = 0;
+        assert_eq!(bar_stats_flags(&c), (false, false, false, false));
+
+        c.bar_height = 32;
+        assert_eq!(bar_stats_flags(&c), (true, true, true, true));
     }
 }
