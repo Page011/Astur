@@ -121,7 +121,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
@@ -25655,16 +25655,50 @@ unsafe fn tray_remove(hwnd: HWND) {
 /// switches to its workspace, restores and focuses it. The exe check keeps
 /// a same-titled window (FindWindowW ignores case: the "Astur settings"
 /// error box below) from matching.
+/// Resolve `notepad.exe` from System32 so a planted `notepad.exe` beside a
+/// portable binary (e.g. Downloads) cannot shadow the system editor.
+fn notepad_exe() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return "notepad.exe".into();
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("notepad.exe")
+}
+
+/// Create `cfg_path` with `default_config_text()` only if it does not already
+/// exist. Uses `create_new(true)` so concurrent Settings clicks cannot race
+/// and overwrite edits the user already saved.
+fn ensure_config_file(cfg_path: &std::path::Path) {
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(cfg_path)
+    {
+        let _ = std::io::Write::write_all(&mut file, config::default_config_text().as_bytes());
+    }
+}
+
+/// True when Windows has a default application associated with `path`.
+unsafe fn has_associated_app(path: &std::path::Path) -> bool {
+    let wpath: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut exe_buf = [0u16; 260];
+    let res = FindExecutableW(PCWSTR(wpath.as_ptr()), PCWSTR::null(), &mut exe_buf);
+    (res.0 as usize) > 32
+}
+
 /// Open `astur.conf` in the user's default editor for `.conf`, falling back to
-/// `notepad.exe` when `.conf` has no file association.
+/// System32 `notepad.exe` when `.conf` has no file association.
 unsafe fn open_config_in_default_editor() {
     let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
-    if !cfg_path.exists() {
-        if let Some(parent) = cfg_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&cfg_path, config::default_config_text());
-    }
+    ensure_config_file(&cfg_path);
     log_info!("opening config in default editor: {}", cfg_path.display());
     let path_str = cfg_path.to_string_lossy();
     // Initialize STA COM and pass SEE_MASK_NOASYNC because this runs on the
@@ -25672,7 +25706,14 @@ unsafe fn open_config_in_default_editor() {
     // aborts when the thread exits before Explorer resolves the UserChoice app.
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     if uac_elevated() {
-        shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        if has_associated_app(&cfg_path) {
+            shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        } else {
+            log_info!("no default editor for .conf; falling back to notepad.exe (unelevated)");
+            let notepad = notepad_exe();
+            let args = format!("\"{path_str}\"");
+            shell_execute_unelevated(&notepad.to_string_lossy(), &args, SW_SHOW.0);
+        }
         if com.is_ok() {
             CoUninitialize();
         }
@@ -25694,7 +25735,7 @@ unsafe fn open_config_in_default_editor() {
     }
     if !ok {
         log_info!("no default editor for .conf; falling back to notepad.exe");
-        let _ = std::process::Command::new("notepad.exe")
+        let _ = std::process::Command::new(notepad_exe())
             .arg(&cfg_path)
             .spawn();
     }
@@ -32203,5 +32244,27 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn ensure_config_file_creates_once_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("astur-ensure-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("astur.conf");
+        ensure_config_file(&path);
+        assert!(path.is_file());
+        std::fs::write(&path, "custom = 1\n").unwrap();
+        ensure_config_file(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom = 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let np = notepad_exe();
+        assert!(np.is_absolute(), "expected System32 path, got {np:?}");
+        assert!(
+            np.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
+            "expected notepad.exe, got {np:?}"
+        );
     }
 }
