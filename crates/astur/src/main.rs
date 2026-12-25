@@ -15992,6 +15992,8 @@ fn stats_worker() {
             continue;
         }
         if !STATS_ON.load(Ordering::Relaxed) {
+            prev_idle = 0;
+            prev_total = 0;
             prev_net = None;
             next_poll = now + std::time::Duration::from_millis(500);
             continue;
@@ -19602,58 +19604,67 @@ fn bar_stats_flags(cfg: &Config) -> (bool, bool, bool, bool) {
     (net, vol, media, stats)
 }
 
+/// Serializes `apply_bar_statics` across `config_watcher` and `rsb_give_up`
+/// so an outer call cannot overwrite fallback flags applied by `rsb_give_up`.
+static BAR_STATICS_LOCK: Mutex<()> = Mutex::new(());
+
 /// Push the config values the bar paint path and stats worker read from atomics
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
-    BAR_HEIGHT.store(
-        if legacy_bar(cfg) {
-            cfg.bar_height as isize
-        } else {
-            0
-        },
-        Ordering::Relaxed,
-    );
-    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
-    BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
-    BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
-    BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
-    BAR_CELL.store(cfg.bar_workspace_width as isize, Ordering::Relaxed);
-    BAR_ICON_PX_CFG.store(cfg.bar_icon_size, Ordering::Relaxed);
-    BAR_WIDGET_GAP_CFG.store(cfg.bar_widget_gap, Ordering::Relaxed);
-    *BAR_FONT_NAME.lock().unwrap() = cfg.bar_font_name.clone();
-    BAR_FONT_WEIGHT.store(cfg.bar_font_weight as isize, Ordering::Relaxed);
-    BAR_FLOATING.store(cfg.effective_bar_shape() == "floating", Ordering::Relaxed);
-    BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
-    BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
-    BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
-    BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
-    let (net_on, vol_on, media_on, stats_on) = bar_stats_flags(cfg);
-    NET_ON.store(net_on, Ordering::Relaxed);
-    VOL_ON.store(vol_on, Ordering::Relaxed);
-    MEDIA_ON.store(media_on, Ordering::Relaxed);
-    STATS_ON.store(stats_on, Ordering::Relaxed);
-    let listed = |w: &str| bar_shows(cfg, w);
-    DISK_ON.store(listed("disk"), Ordering::Relaxed);
-    KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
-    *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
-    let custom = listed("custom") && !cfg.bar_custom_command.trim().is_empty();
-    // custom_command runs on a timer with no click: run as admin, writing
-    // navbar.conf would be admin code execution for any unelevated program.
-    // It needs stdout, which the unelevated route (Explorer) cannot return.
-    let refused = custom && unsafe { uac_elevated() };
-    if refused {
-        log_info!("custom widget off: Astur runs as administrator and custom_command comes from a file any unelevated program can write");
+    {
+        let _guard = BAR_STATICS_LOCK.lock().unwrap();
+        BAR_HEIGHT.store(
+            if legacy_bar(cfg) {
+                cfg.bar_height as isize
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
+        BAR_BOTTOM.store(cfg.bar_bottom, Ordering::Relaxed);
+        BAR_FONT_SIZE.store(cfg.bar_font_size as isize, Ordering::Relaxed);
+        BAR_PADDING.store(cfg.bar_padding as isize, Ordering::Relaxed);
+        BAR_CELL.store(cfg.bar_workspace_width as isize, Ordering::Relaxed);
+        BAR_ICON_PX_CFG.store(cfg.bar_icon_size, Ordering::Relaxed);
+        BAR_WIDGET_GAP_CFG.store(cfg.bar_widget_gap, Ordering::Relaxed);
+        *BAR_FONT_NAME.lock().unwrap() = cfg.bar_font_name.clone();
+        BAR_FONT_WEIGHT.store(cfg.bar_font_weight as isize, Ordering::Relaxed);
+        BAR_FLOATING.store(cfg.effective_bar_shape() == "floating", Ordering::Relaxed);
+        BAR_MARGIN.store(cfg.bar_margin as isize, Ordering::Relaxed);
+        BAR_RADIUS.store(cfg.bar_radius as isize, Ordering::Relaxed);
+        BAR_AUTOHIDE.store(cfg.bar_autohide, Ordering::Relaxed);
+        BAR_WHEEL_WS.store(cfg.bar_wheel_ws, Ordering::Relaxed);
+        let (net_on, vol_on, media_on, stats_on) = bar_stats_flags(cfg);
+        NET_ON.store(net_on, Ordering::Relaxed);
+        VOL_ON.store(vol_on, Ordering::Relaxed);
+        MEDIA_ON.store(media_on, Ordering::Relaxed);
+        STATS_ON.store(stats_on, Ordering::Relaxed);
+        let listed = |w: &str| bar_shows(cfg, w);
+        DISK_ON.store(listed("disk"), Ordering::Relaxed);
+        KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
+        *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
+        let custom = listed("custom") && !cfg.bar_custom_command.trim().is_empty();
+        // custom_command runs on a timer with no click: run as admin, writing
+        // navbar.conf would be admin code execution for any unelevated program.
+        // It needs stdout, which the unelevated route (Explorer) cannot return.
+        let refused = custom && unsafe { uac_elevated() };
+        if refused {
+            log_info!("custom widget off: Astur runs as administrator and custom_command comes from a file any unelevated program can write");
+        }
+        CUSTOM_ON.store(custom && !refused, Ordering::Relaxed);
+        *CUSTOM_CMD.lock().unwrap() = cfg.bar_custom_command.clone();
+        CUSTOM_EVERY.store(cfg.bar_custom_interval, Ordering::Relaxed);
+        BAR_MON_MASK.store(cfg.bar_monitor_mask(), Ordering::Relaxed);
+        BAR_SECONDS.store(
+            listed("clock") && cfg.bar_show_clock && cfg.bar_clock_format.contains("ss"),
+            Ordering::Relaxed,
+        );
+        *SLOW_WAKE.0.lock().unwrap() = true;
+        SLOW_WAKE.1.notify_one();
     }
-    CUSTOM_ON.store(custom && !refused, Ordering::Relaxed);
-    *CUSTOM_CMD.lock().unwrap() = cfg.bar_custom_command.clone();
-    CUSTOM_EVERY.store(cfg.bar_custom_interval, Ordering::Relaxed);
-    BAR_MON_MASK.store(cfg.bar_monitor_mask(), Ordering::Relaxed);
-    BAR_SECONDS.store(
-        listed("clock") && cfg.bar_show_clock && cfg.bar_clock_format.contains("ss"),
-        Ordering::Relaxed,
-    );
-    *SLOW_WAKE.0.lock().unwrap() = true;
-    SLOW_WAKE.1.notify_one();
+    // Signal RSB after storing the statics above so an immediate `rsb_give_up`
+    // fallback always runs after this call instead of racing with it.
+    rsb_want(cfg.bar_choice() == config::StatusBar::Rsb, cfg.yasb_port);
 }
 
 /// Startup config load. A file that exists but cannot be read is usually an
@@ -24201,16 +24212,34 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 }
                 LA_CLIP_WATCH => clip_watch_sync(h),
                 LA_REFRESH => {
+                    let sizes = launcher_icon_sizes();
                     if !LAUNCHER_ENABLED.load(Ordering::Relaxed) {
-                        let mut st = LAUNCHER_STATE.lock().unwrap();
-                        st.all.clear();
-                        st.filtered.clear();
-                        st.loaded = false;
+                        let switcher_open = {
+                            let mut st = LAUNCHER_STATE.lock().unwrap();
+                            st.all.clear();
+                            st.loaded = false;
+                            // Preserve active Alt+Tab window-picker rows: the switcher
+                            // shares `LauncherState.filtered` even when `launcher_enabled = false`.
+                            if !st.window_only {
+                                st.filtered.clear();
+                                st.sel = 0;
+                                st.scroll = 0;
+                            }
+                            st.window_only
+                        };
+                        // Still drop obsolete icon sizes and app icons while keeping
+                        // stamp-0 handles (switcher exes, UWP ids) at active sizes.
+                        ICON_CACHE.lock().unwrap().retain_live(
+                            |_, px, stamp| sizes.contains(&px) && stamp == 0,
+                            |icon| release_launcher_icon(icon),
+                        );
+                        if switcher_open {
+                            let _ = InvalidateRect(h, None, BOOL(0));
+                        }
                         return LRESULT(0);
                     }
                     let apps = launcher_enumerate();
                     let n = apps.len();
-                    let sizes = launcher_icon_sizes();
                     {
                         let mut st = LAUNCHER_STATE.lock().unwrap();
                         st.all = apps;
