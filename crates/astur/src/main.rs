@@ -25682,6 +25682,34 @@ fn ensure_config_file(cfg_path: &std::path::Path) {
     }
 }
 
+const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
+const ASSOCSTR_COMMAND: i32 = 1;
+const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
+
+/// Evaluate whether `path`'s extension has a registered `open` handler using
+/// an injected `AssocQueryStringW`-like probe `(dot_ext, assocstr) -> (hr, len)`.
+fn has_associated_app_with(
+    path: &std::path::Path,
+    mut query: impl FnMut(&str, i32) -> (i32, u32),
+) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext = format!(".{ext}");
+    [
+        ASSOCSTR_COMMAND,
+        ASSOCSTR_DELEGATEEXECUTE,
+        ASSOCSTR_FRIENDLYAPPNAME,
+    ]
+    .iter()
+    .any(|&kind| {
+        let (hr, len) = query(&dot_ext, kind);
+        // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
+        hr >= 0 && len > 1
+    })
+}
+
 /// True when Windows has a registered `open` handler (classic command or
 /// `DelegateExecute` / packaged app) for `path`'s extension. Uses
 /// `AssocQueryStringW` with `ASSOCF_INIT_IGNOREUNKNOWN` so Windows' "Pick an
@@ -25689,38 +25717,24 @@ fn ensure_config_file(cfg_path: &std::path::Path) {
 unsafe fn has_associated_app(path: &std::path::Path) -> bool {
     type AssocQueryFn =
         unsafe extern "system" fn(u32, i32, PCWSTR, PCWSTR, *mut u16, *mut u32) -> i32;
-    const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
-    const ASSOCSTR_COMMAND: i32 = 1;
-    const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
-    const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
 
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let dot_ext: Vec<u16> = format!(".{ext}\0").encode_utf16().collect();
     let Ok(shlwapi) = LoadLibraryW(w!("shlwapi.dll")) else {
         return false;
     };
     let found = if let Some(proc) = GetProcAddress(shlwapi, s!("AssocQueryStringW")) {
         let assoc_query: AssocQueryFn = core::mem::transmute(proc);
-        [
-            ASSOCSTR_COMMAND,
-            ASSOCSTR_DELEGATEEXECUTE,
-            ASSOCSTR_FRIENDLYAPPNAME,
-        ]
-        .iter()
-        .any(|&kind| {
+        has_associated_app_with(path, |dot_ext, kind| {
+            let ext_w: Vec<u16> = dot_ext.encode_utf16().chain(std::iter::once(0)).collect();
             let mut len: u32 = 0;
             let hr = assoc_query(
                 ASSOCF_INIT_IGNOREUNKNOWN,
                 kind,
-                PCWSTR(dot_ext.as_ptr()),
+                PCWSTR(ext_w.as_ptr()),
                 w!("open"),
                 core::ptr::null_mut(),
                 &mut len,
             );
-            // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
-            hr >= 0 && len > 1
+            (hr, len)
         })
     } else {
         false
@@ -32301,7 +32315,38 @@ mod tests {
                 .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
             "expected notepad.exe, got {np:?}"
         );
-        assert!(unsafe { has_associated_app(std::path::Path::new("sample.txt")) });
-        assert!(!unsafe { has_associated_app(std::path::Path::new("sample.astur_no_assoc_999")) });
+        let no_assoc = -2_147_023_741i32; // HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)
+                                          // Classic command handler.
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |ext, kind| {
+                assert_eq!(ext, ".conf");
+                if kind == ASSOCSTR_COMMAND {
+                    (1, 32)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        // Delegated-only handler (no classic command string).
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, kind| {
+                if kind == ASSOCSTR_DELEGATEEXECUTE {
+                    (1, 39)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        // Unassociated extension and extensionless file both return false.
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, _| (no_assoc, 0)
+        ));
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur"),
+            |_, _| (1, 10)
+        ));
     }
 }
