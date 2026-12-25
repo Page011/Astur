@@ -37,7 +37,7 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
   own bar.
 
-Quit: right-click the tray icon > **Quit**.
+Quit: right-click the tray icon > **Quit** (set `tray_icon = false` in `astur.conf` to hide the tray icon and run Astur quietly in the background).
 
 ## Keys
 

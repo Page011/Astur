@@ -158,6 +158,9 @@ pub struct Config {
     /// `home` (%USERPROFILE%\.astur). The WM moves the folder there at
     /// startup (`folder_move`); nothing applies it live.
     pub config_folder: String,
+    /// Show the Astur icon in the Windows notification area (system tray).
+    /// false runs Astur quietly in the background with no tray icon.
+    pub tray_icon: bool,
     /// Diagnostics verbosity: off | error | info | debug. Astur ships without a
     /// console, so this file log is the only way a user can report what broke.
     pub log_level: String,
@@ -1315,6 +1318,7 @@ impl Config {
             async_window_pos: true,
             persist_state: true,
             config_folder: "appdata".to_string(),
+            tray_icon: true,
             log_level: "error".to_string(),
             unknown_keys: Vec::new(),
             extra_hotkeys: vec![HotkeyDef {
@@ -1957,6 +1961,9 @@ persist_state = true
 # builds before 2.5.0 read only %USERPROFILE%\\.astur: set home and restart
 # Astur before switching to one.
 config_folder = appdata
+# Show the Astur icon in the system tray. Set false to run Astur quietly in
+# the background with no tray icon (hot-reloaded).  bool
+tray_icon = true
 # Diagnostics log: astur.log in Astur's folder (see Location at the top;
 # rotates at 1 MB).
 #   off   = write nothing
@@ -3421,6 +3428,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
+            "tray_icon" | "show_tray_icon" => c.tray_icon = parse_bool(v),
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -3939,6 +3947,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         async_window_pos,
         persist_state,
         config_folder,
+        tray_icon,
         log_level,
         unknown_keys,
         extra_hotkeys,
@@ -4108,6 +4117,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
+    diff!(live: tray_icon);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
@@ -6689,5 +6699,13 @@ floating = true"
             parse_text("custom_interval = 99999").bar_custom_interval,
             3600
         );
+    }
+
+    #[test]
+    fn tray_icon_config_defaults_and_alias() {
+        assert!(Config::defaults().tray_icon);
+        assert!(!parse_text("tray_icon = false").tray_icon);
+        assert!(!parse_text("show_tray_icon = false").tray_icon);
+        assert!(parse_text("tray_icon = true").tray_icon);
     }
 }
