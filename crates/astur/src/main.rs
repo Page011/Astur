@@ -25692,7 +25692,7 @@ unsafe fn has_associated_app(path: &std::path::Path) -> bool {
     const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
     const ASSOCSTR_COMMAND: i32 = 1;
     const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
-    const ASSOCSTR_DELEGATEEXECUTE: i32 = 16;
+    const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
 
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
