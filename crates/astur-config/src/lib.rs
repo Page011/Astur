@@ -3428,7 +3428,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
-            "tray_icon" | "show_tray_icon" => c.tray_icon = parse_bool(v),
+            "tray_icon" => c.tray_icon = parse_bool(v),
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -6702,10 +6702,9 @@ floating = true"
     }
 
     #[test]
-    fn tray_icon_config_defaults_and_alias() {
+    fn tray_icon_config_defaults_and_parsing() {
         assert!(Config::defaults().tray_icon);
         assert!(!parse_text("tray_icon = false").tray_icon);
-        assert!(!parse_text("show_tray_icon = false").tray_icon);
         assert!(parse_text("tray_icon = true").tray_icon);
     }
 }
