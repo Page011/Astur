@@ -19847,7 +19847,7 @@ fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
 /// config takes effect without restarting Astur. `unread` = startup could not
 /// read them and is running on defaults: treat the files as changed so the
 /// first check tries again instead of waiting for the user's next save.
-fn config_watcher(unread: bool) {
+fn config_watcher(mut unread: bool) {
     use std::time::SystemTime;
     let wm = config_path("ASTUR_CONFIG", "astur.conf");
     let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
@@ -19933,6 +19933,7 @@ fn config_watcher(unread: bool) {
         };
         last = seen;
         failed = None;
+        let recovered = std::mem::replace(&mut unread, false);
         // Diff before apply_theme overwrites UI_CFG (the last applied config),
         // so only the subsystems a save actually touched are redone: a colour
         // edit no longer re-enumerates the launcher or rebuilds the bars. The
@@ -19945,6 +19946,9 @@ fn config_watcher(unread: bool) {
                 config::reload_groups(old, &cfg)
             });
         if groups.is_empty() {
+            if recovered {
+                maybe_sync_auto_launch(&cfg);
+            }
             log_debug!("config file rewritten with identical settings — nothing to reload");
             continue;
         }
@@ -19955,7 +19959,7 @@ fn config_watcher(unread: bool) {
         apply_hook_config(&cfg);
         apply_theme(&cfg);
         apply_bar_statics(&cfg);
-        sync_auto_launch_async(cfg.auto_launch);
+        maybe_sync_auto_launch(&cfg);
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {
@@ -24928,7 +24932,7 @@ unsafe fn apply_config_full(cfg: Config) {
     }
     // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
     // is the user's recovery tool for windows left mis-styled.
-    sync_auto_launch_async(cfg.auto_launch);
+    maybe_sync_auto_launch(&cfg);
     push_cmd(Cmd::Reload(Box::new(cfg), true));
     let hm = MARKER_HWND.load(Ordering::Relaxed);
     if hm != 0 {
@@ -25800,9 +25804,17 @@ const AUTO_LAUNCH_SUBKEY: windows::core::PCWSTR =
     w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const AUTO_LAUNCH_VALUE: windows::core::PCWSTR = w!("Astur");
 
+/// Windows limits `HKCU\...\Run` command strings to 260 characters.
+const AUTO_LAUNCH_MAX_CHARS: usize = 260;
+
 /// Command string stored in HKCU\...\Run for `exe`.
 fn auto_launch_command(exe: &std::path::Path) -> String {
     format!("\"{}\"", exe.display())
+}
+
+/// True when `cmd` fits within Windows' 260-character Run value limit.
+fn auto_launch_command_valid(cmd: &str) -> bool {
+    !cmd.is_empty() && cmd.encode_utf16().count() <= AUTO_LAUNCH_MAX_CHARS
 }
 
 /// True when `stored` points to `exe` (with or without surrounding quotes).
@@ -25875,6 +25887,13 @@ unsafe fn sync_auto_launch(enabled: bool) {
     let current = read_auto_launch_value();
     if enabled {
         let desired = auto_launch_command(&exe);
+        if !auto_launch_command_valid(&desired) {
+            log_error!(
+                "auto_launch: executable path exceeds Windows Run 260-character limit ({} chars); leaving existing startup entries unchanged",
+                desired.encode_utf16().count()
+            );
+            return;
+        }
         let shortcut = installer_startup_shortcut().filter(|p| p.exists());
         let needs_write = current.as_deref() != Some(desired.as_str());
         if !needs_write && shortcut.is_none() {
@@ -25967,6 +25986,15 @@ unsafe fn sync_auto_launch(enabled: bool) {
 
 static AUTO_LAUNCH_WANT: AtomicBool = AtomicBool::new(false);
 static AUTO_LAUNCH_SYNC: Coalesce = Coalesce::new();
+
+/// Reconcile `auto_launch` only when the setting is enabled or explicitly
+/// configured in `astur.conf`, leaving hand-added Run entries intact for
+/// existing configs that never set `auto_launch`.
+fn maybe_sync_auto_launch(cfg: &Config) {
+    if cfg.auto_launch || cfg.auto_launch_set {
+        sync_auto_launch_async(cfg.auto_launch);
+    }
+}
 
 /// Reconcile `auto_launch` on one serialized latest-wins worker so overlapping
 /// reloads cannot leave an older value applied after a newer config save.
@@ -26616,7 +26644,7 @@ fn main() {
         }
         BAR_HINST.store(hinst.0 as isize, Ordering::Relaxed);
         if !cfg_unread {
-            sync_auto_launch_async(cfg.auto_launch);
+            maybe_sync_auto_launch(&cfg);
         }
         apply_bar_statics(&cfg);
         apply_theme(&cfg);
@@ -32385,5 +32413,11 @@ mod tests {
             exe
         ));
         assert!(!auto_launch_matches_exe(r#""D:\Other\App.exe""#, exe));
+        assert!(auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS)
+        ));
+        assert!(!auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS + 1)
+        ));
     }
 }

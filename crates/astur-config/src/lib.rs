@@ -160,6 +160,9 @@ pub struct Config {
     pub config_folder: String,
     /// Register/remove Astur in HKCU\...\CurrentVersion\Run so it launches on sign-in.
     pub auto_launch: bool,
+    /// True when `auto_launch` was explicitly present in the parsed config file.
+    /// Absent configs leave any user-created Run entry untouched.
+    pub auto_launch_set: bool,
     /// Diagnostics verbosity: off | error | info | debug. Astur ships without a
     /// console, so this file log is the only way a user can report what broke.
     pub log_level: String,
@@ -1318,6 +1321,7 @@ impl Config {
             persist_state: true,
             config_folder: "appdata".to_string(),
             auto_launch: false,
+            auto_launch_set: false,
             log_level: "error".to_string(),
             unknown_keys: Vec::new(),
             extra_hotkeys: vec![HotkeyDef {
@@ -1962,7 +1966,7 @@ persist_state = true
 config_folder = appdata
 # Launch Astur automatically when you sign in to Windows (manages the current
 # exe path in HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run).  bool
-auto_launch = false
+# auto_launch = false
 # Diagnostics log: astur.log in Astur's folder (see Location at the top;
 # rotates at 1 MB).
 #   off   = write nothing
@@ -3427,7 +3431,10 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
-            "auto_launch" => c.auto_launch = parse_bool(v),
+            "auto_launch" => {
+                c.auto_launch = parse_bool(v);
+                c.auto_launch_set = true;
+            }
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -3947,6 +3954,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         persist_state,
         config_folder,
         auto_launch,
+        auto_launch_set,
         log_level,
         unknown_keys,
         extra_hotkeys,
@@ -4116,7 +4124,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
-    diff!(live: auto_launch);
+    diff!(live: auto_launch, auto_launch_set);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
@@ -6702,8 +6710,17 @@ floating = true"
 
     #[test]
     fn auto_launch_config_defaults_and_parsing() {
-        assert!(!Config::defaults().auto_launch);
-        assert!(parse_text("auto_launch = true").auto_launch);
-        assert!(!parse_text("auto_launch = false").auto_launch);
+        let d = Config::defaults();
+        assert!(!d.auto_launch);
+        assert!(!d.auto_launch_set);
+        let omitted = parse_text("tray_icon = true");
+        assert!(!omitted.auto_launch);
+        assert!(!omitted.auto_launch_set);
+        let on = parse_text("auto_launch = true");
+        assert!(on.auto_launch);
+        assert!(on.auto_launch_set);
+        let off = parse_text("auto_launch = false");
+        assert!(!off.auto_launch);
+        assert!(off.auto_launch_set);
     }
 }
