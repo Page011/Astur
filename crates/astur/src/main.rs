@@ -25859,6 +25859,13 @@ unsafe fn read_auto_launch_value() -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Write a string value to an already-open Run registry key.
+unsafe fn write_run_reg_sz(key: HKEY, value: &str) -> Result<(), windows::core::Error> {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+    RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes)).ok()
+}
+
 /// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
 /// so unchanged configs perform zero registry writes.
 unsafe fn sync_auto_launch(enabled: bool) {
@@ -25867,14 +25874,57 @@ unsafe fn sync_auto_launch(enabled: bool) {
     };
     let current = read_auto_launch_value();
     if enabled {
-        // If the Inno Setup startup shortcut exists, remove it so Windows does
-        // not launch two copies at sign-in and trigger the single-instance dialog.
-        if let Some(lnk) = installer_startup_shortcut().filter(|p| p.exists()) {
+        let desired = auto_launch_command(&exe);
+        let shortcut = installer_startup_shortcut().filter(|p| p.exists());
+        let needs_write = current.as_deref() != Some(desired.as_str());
+        if !needs_write && shortcut.is_none() {
+            return;
+        }
+        // Write the Run value before removing `{userstartup}\Astur.lnk` so a
+        // registry failure never removes a working installer startup shortcut.
+        let mut key = HKEY::default();
+        if needs_write {
+            if let Err(e) = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                AUTO_LAUNCH_SUBKEY,
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            {
+                log_error!("auto_launch: cannot open or create Run registry key: {e}");
+                return;
+            }
+            if let Err(e) = write_run_reg_sz(key, &desired) {
+                let _ = RegCloseKey(key);
+                log_error!("auto_launch: failed to write Run value: {e}");
+                return;
+            }
+        }
+        // Migrate the Inno Setup startup shortcut so Windows does not launch
+        // two copies at sign-in. If removal fails, roll back the new Run value.
+        if let Some(lnk) = shortcut {
             if let Err(e) = std::fs::remove_file(&lnk) {
                 log_error!(
-                    "auto_launch: cannot migrate existing startup shortcut {}: {e}; skipping Run registration to avoid duplicate launch",
+                    "auto_launch: cannot migrate existing startup shortcut {}: {e}; rolling back Run registration",
                     lnk.display()
                 );
+                if needs_write {
+                    match current.as_deref() {
+                        Some(prev) => {
+                            let _ = write_run_reg_sz(key, prev);
+                        }
+                        None => {
+                            let _ = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+                        }
+                    }
+                    let _ = RegCloseKey(key);
+                }
                 return;
             }
             log_info!(
@@ -25882,34 +25932,8 @@ unsafe fn sync_auto_launch(enabled: bool) {
                 lnk.display()
             );
         }
-        let desired = auto_launch_command(&exe);
-        if current.as_deref() == Some(desired.as_str()) {
-            return;
-        }
-        let mut key = HKEY::default();
-        if let Err(e) = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            AUTO_LAUNCH_SUBKEY,
-            0,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            None,
-            &mut key,
-            None,
-        )
-        .ok()
-        {
-            log_error!("auto_launch: cannot open or create Run registry key: {e}");
-            return;
-        }
-        let wide: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-        let r = RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes));
-        let _ = RegCloseKey(key);
-        if let Err(e) = r.ok() {
-            log_error!("auto_launch: failed to write Run value: {e}");
-        } else {
+        if needs_write {
+            let _ = RegCloseKey(key);
             log_info!("auto_launch enabled: {desired}");
         }
     } else if current

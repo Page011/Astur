@@ -116,8 +116,24 @@ begin
   Result := '';
 end;
 
+procedure RemoveOwnedAutoLaunch;
+var
+  RunVal, ExePath, QuotedExe: String;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Astur', RunVal) then
+    Exit;
+  RunVal := Trim(RunVal);
+  ExePath := ExpandConstant('{app}\{#AppExe}');
+  QuotedExe := '"' + ExePath + '"';
+  if (CompareText(RunVal, QuotedExe) = 0) or (CompareText(RunVal, ExePath) = 0) then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Astur');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopAsturAndRsb;
+    RemoveOwnedAutoLaunch;
+  end;
 end;
