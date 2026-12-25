@@ -10,6 +10,8 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use common::*;
+use rsb_core::config::Spanned;
+use rsb_core::diag::SourcePos;
 use rsb_core::element::{Element, InstanceId};
 use rsb_core::msg::{HubEvent, ScriptIn};
 use rsb_core::services::{ServiceEvent, ServiceId, ServiceStatus};
@@ -247,6 +249,29 @@ return rsb.widget {
     assert_eq!(o["city"]["source"], "user");
     assert!(o.get("nope").is_none(), "an unknown option is not an option");
     assert_eq!(r["subscriptions"], serde_json::json!(["system"]));
+}
+
+#[test]
+fn a_program_a_preset_set_is_not_shown_as_in_effect() {
+    let mut h = Harness::new();
+    h.user(
+        "widgets/opt.luau",
+        "local rsb = require(\"@rsb\")
+return rsb.widget {
+  options = { program = \"git\" },
+  permissions = { exec = { '$option:program' } },
+  setup = function(props, ctx) return rsb.text(props.program) end,
+}
+",
+    );
+    let mut spec = Harness::spec(1, "opt");
+    spec.options.values.insert(
+        "program".into(),
+        Spanned { value: Value::Str("cmd".into()), pos: SourcePos::new("presets/shared.toml", 3, 1) },
+    );
+    h.start_specs(vec![spec]);
+    let o = &row(&mut h, 1)["options"];
+    assert_eq!(o["program"], serde_json::json!({"value": "git", "source": "default", "at": null}), "{o}");
 }
 
 fn big_limits() -> Limits {

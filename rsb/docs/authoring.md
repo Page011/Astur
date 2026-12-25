@@ -210,6 +210,9 @@ yours.
   a built-in name), with an optional `<name>.css` beside it. Its `[about]` is
   optional too; without one a gallery titles it by its name.
 - A changed built-in widget in `widgets\` applies to every preset, ours too.
+- A program to run (`exec` and `click` of `text`, `command` of `record`,
+  `record_command` of `dashboard`) counts only in `bar.toml`. In a preset, yours
+  too, it is ignored with a warning at its line: presets are files people share.
 
 ### Preset metadata: `[about]`
 
@@ -1716,6 +1719,10 @@ Time zones are `"local"`, `"utc"` or an offset like `"+10:00"`.
 
 ## 7. Permissions
 
+Nobody approves a declaration: a widget file in `widgets\` gets what it
+declares, so a widget someone shares is trusted like your own `bar.toml`. Read
+its `permissions` before you save it there.
+
 A widget can draw and read the services that need no permission. Everything else
 is declared in `permissions` and checked on every call:
 
@@ -1734,7 +1741,8 @@ permissions = {
   absolute `.exe` path. A `.bat` or `.cmd` file gets the message `use {"cmd",
   "/d", "/c", "x.bat"}`. An entry allows the program with any arguments.
   `"$option:<key>"` grants what the option names
-  **only when the user set it in bar.toml**: an option that is just a program
+  **only when the user set it in bar.toml** (never from a preset: presets are
+  files people share): an option that is just a program
   (`"git"`) grants that program with any arguments; an option with arguments
   (`"git status --short"`, or a list) grants exactly that command line and
   nothing else. A widget's own default never grants anything.

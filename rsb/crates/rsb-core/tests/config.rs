@@ -153,6 +153,16 @@ fn without_a_user_bar_list_the_preset_bars_are_used() {
 }
 
 #[test]
+fn a_merged_option_keeps_the_file_it_came_from() {
+    // The `$option` grant trusts only bar.toml's values: a preset is a file
+    // people share (rsb-script runtime, `with_options`).
+    let text = "preset = \"glass\"\n[widget.clock]\nformat = \"h:mm\"\n";
+    let c = load_config(Some((text, "bar.toml")), &presets).config.unwrap();
+    assert_eq!(&*c.widgets["clock"].values["format"].pos.file, "bar.toml");
+    assert_eq!(&*c.widgets["clock"].values["alt_format"].pos.file, "presets/glass.toml");
+}
+
+#[test]
 fn an_unknown_preset_falls_back_with_a_warning() {
     let l = load_config(Some(("preset = \"nope\"\n", "bar.toml")), &presets);
     assert_eq!(l.config.as_ref().unwrap().preset, "default");

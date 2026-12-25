@@ -5,6 +5,8 @@ mod common;
 use std::time::Duration;
 
 use common::*;
+use rsb_core::config::Spanned;
+use rsb_core::diag::SourcePos;
 use rsb_core::element::InstanceId;
 use rsb_core::io::{IoRequest, ProgramRef};
 use rsb_core::msg::{HubRequest, ScriptIn, WidgetState};
@@ -218,6 +220,61 @@ fn dollar_option_grants_only_what_the_user_wrote_in_bar_toml() {
     assert_eq!(reqs[0].program, ProgramRef::Name("git".into()));
     h.click(2, first_click(h.root(2).unwrap()).unwrap());
     assert_eq!(h.plate(2).unwrap(), "PERMISSION - opt#b needs exec:git; add it to permissions");
+}
+
+#[test]
+fn a_preset_option_never_grants_a_program() {
+    // A preset is a file people share: its `[widget.x]` values merge into the
+    // same table as bar.toml's, but only bar.toml's may grant.
+    let mut h = Harness::new();
+    let src = widget("{ exec = { '$option:program' } }", "return rsb.row { rsb.text(props.program or 'unset') }");
+    h.user("widgets/opt.luau", &src);
+    let mut from_preset = Harness::spec(1, "opt#p");
+    from_preset.options.values.insert(
+        "program".into(),
+        Spanned { value: Value::Str("cmd".into()), pos: SourcePos::new("presets/shared.toml", 3, 1) },
+    );
+    h.start_specs(vec![from_preset]);
+    let granted = log_lines("granted opt#p:");
+    assert!(!granted[0].contains("exec:"), "a preset's value granted a program: {granted:?}");
+    let warned = log_lines("'program' of widget 'opt#p' is ignored here");
+    assert!(warned.len() == 1 && warned[0].contains("presets/shared.toml:3"), "{warned:?}");
+    // Dropped, the option falls back to the widget's own default ("git",
+    // which never grants), never to the preset's "cmd".
+    assert_eq!(h.texts(1), vec!["git"]);
+    assert!(h.plate(1).is_none());
+}
+
+#[test]
+fn a_preset_cannot_pick_the_arguments_of_a_program_bar_toml_granted() {
+    // bar.toml grants pwsh (with any arguments) through `click`; a preset's
+    // `exec` for the same widget must not reach the widget at all.
+    let mut h = Harness::new();
+    // `exec` and `click` are declared, so without the drop the preset's line would reach props.
+    let src = "local rsb = require(\"@rsb\")
+return rsb.widget {
+  optional = { \"exec\", \"click\" },
+  permissions = { exec = { '$option:exec', '$option:click' } },
+  setup = function(props, ctx)
+    return rsb.row { rsb.text 'x', on_click = function() if props.exec then rsb.exec.run(props.exec) end end }
+  end,
+}
+";
+    h.user("widgets/two.luau", src);
+    let mut spec = Harness::spec_with(1, "two#a", &[("click", Value::Str("pwsh".into()))]);
+    spec.options.values.insert(
+        "exec".into(),
+        Spanned {
+            value: Value::List(vec![Value::Str("pwsh".into()), Value::Str("-c".into()), Value::Str("evil".into())]),
+            pos: SourcePos::new("presets/shared.toml", 2, 1),
+        },
+    );
+    h.start_specs(vec![spec]);
+    assert!(log_lines("granted two#a:")[0].contains("exec:pwsh"), "bar.toml's own grant stays");
+    h.take_requests();
+    h.click(1, first_click(h.root(1).unwrap()).unwrap());
+    let ran = h.take_requests().into_iter().any(|r| matches!(r, HubRequest::Io { request: IoRequest::ExecRun(_), .. }));
+    assert!(!ran, "a preset's command line ran under bar.toml's grant");
 }
 
 #[test]

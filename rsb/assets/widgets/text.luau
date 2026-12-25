@@ -10,6 +10,7 @@
 --   every   how often exec runs
 --   format  how the output shows: {output} and {text}
 --   click   program to run on a click, same forms as exec
+--   (exec and click run only when set in bar.toml, never from a preset)
 --   class   one more class on the widget, for style.css
 -- A failed command shows -- (class "stale"); nothing to show hides the widget.
 local rsb = require("@rsb")

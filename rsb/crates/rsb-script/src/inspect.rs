@@ -130,6 +130,9 @@ struct InstActivity {
     /// The option defaults and the names of the options that have none, as the
     /// widget file declared them.
     declared: Option<(Lv, Vec<String>)>,
+    /// Options set but dropped at load (a program to run from a preset): the
+    /// widget runs as if they were unset.
+    ignored: Vec<String>,
 }
 
 impl Activity {
@@ -149,6 +152,11 @@ impl Activity {
         self.per.entry(id).or_default().declared = Some((defaults, optional));
     }
 
+    /// The options of `id` that its last load dropped.
+    pub(crate) fn ignored(&mut self, id: InstanceId, keys: Vec<String>) {
+        self.per.entry(id).or_default().ignored = keys;
+    }
+
     /// The options `id` runs with: the value, where it came from (`default`,
     /// `user` for the user's `bar.toml`, `preset`) and where it was written.
     pub(crate) fn options(&self, id: InstanceId, set: &WidgetOptions) -> Value {
@@ -156,12 +164,16 @@ impl Activity {
         let declared = self.per.get(&id).and_then(|a| a.declared.as_ref());
         let defaults = declared.map(|(d, _)| d);
         let optional = declared.map_or(&[][..], |(_, o)| o.as_slice());
+        let ignored = self.per.get(&id).map_or(&[][..], |a| a.ignored.as_slice());
         if let Some(Lv::Map(m)) = defaults {
             for (k, v) in m {
                 out.insert(k.clone(), json!({"value": v.to_json(), "source": "default", "at": Value::Null}));
             }
         }
         for (k, sp) in &set.values {
+            if ignored.contains(k) {
+                continue;
+            }
             let accepted = match defaults.and_then(|d| d.get(k)) {
                 Some(d) => d.type_name() == sp.value.type_name(),
                 None => optional.contains(k),
