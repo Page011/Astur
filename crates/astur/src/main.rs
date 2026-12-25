@@ -97,7 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -19952,6 +19954,7 @@ fn config_watcher(unread: bool) {
         apply_hook_config(&cfg);
         apply_theme(&cfg);
         apply_bar_statics(&cfg);
+        sync_auto_launch_async(cfg.auto_launch);
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {
@@ -24924,6 +24927,7 @@ unsafe fn apply_config_full(cfg: Config) {
     }
     // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
     // is the user's recovery tool for windows left mis-styled.
+    sync_auto_launch_async(cfg.auto_launch);
     push_cmd(Cmd::Reload(Box::new(cfg), true));
     let hm = MARKER_HWND.load(Ordering::Relaxed);
     if hm != 0 {
@@ -25788,6 +25792,118 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
 }
 
 // =========================================================================
+// Auto-launch at login (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
+// =========================================================================
+
+const AUTO_LAUNCH_SUBKEY: windows::core::PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const AUTO_LAUNCH_VALUE: windows::core::PCWSTR = w!("Astur");
+
+/// Command string stored in HKCU\...\Run for `exe`.
+fn auto_launch_command(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Read the current `"Astur"` Run registry entry, if present.
+unsafe fn read_auto_launch_value() -> Option<String> {
+    let mut size: u32 = 0;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        None,
+        Some(&mut size),
+    );
+    if status.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        Some(&mut size),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
+/// so unchanged configs perform zero registry writes.
+unsafe fn sync_auto_launch(enabled: bool) {
+    let current = read_auto_launch_value();
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let desired = auto_launch_command(&exe);
+        if current.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        let mut key = HKEY::default();
+        if let Err(e) = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTO_LAUNCH_SUBKEY,
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        {
+            log_error!("auto_launch: cannot open Run registry key: {e}");
+            return;
+        }
+        let wide: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let r = RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes));
+        let _ = RegCloseKey(key);
+        if let Err(e) = r.ok() {
+            log_error!("auto_launch: failed to write Run value: {e}");
+        } else {
+            log_info!("auto_launch enabled: {desired}");
+        }
+    } else if current.is_some() {
+        let mut key = HKEY::default();
+        if let Err(e) = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTO_LAUNCH_SUBKEY,
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        {
+            log_error!("auto_launch: cannot open Run registry key: {e}");
+            return;
+        }
+        let r = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+        let _ = RegCloseKey(key);
+        if let Err(e) = r.ok() {
+            if r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                log_error!("auto_launch: failed to remove Run value: {e}");
+            }
+        } else {
+            log_info!("auto_launch disabled");
+        }
+    }
+}
+
+fn sync_auto_launch_async(enabled: bool) {
+    let _ = std::thread::Builder::new()
+        .name("auto-launch".to_string())
+        .spawn(move || unsafe { sync_auto_launch(enabled) });
+}
+
+// =========================================================================
 // Command line
 // =========================================================================
 // Astur is a GUI-subsystem process, so these answer through the console that
@@ -26412,6 +26528,7 @@ fn main() {
             load_launcher_mru();
         }
         BAR_HINST.store(hinst.0 as isize, Ordering::Relaxed);
+        sync_auto_launch(cfg.auto_launch);
         apply_bar_statics(&cfg);
         apply_theme(&cfg);
         // Seed the bar snapshot from the config before any bar exists (BAR-23):
@@ -32161,5 +32278,13 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn auto_launch_command_quotes_exe_path() {
+        assert_eq!(
+            auto_launch_command(std::path::Path::new(r"C:\Program Files\Astur\Astur.exe")),
+            r#""C:\Program Files\Astur\Astur.exe""#
+        );
     }
 }

@@ -2967,6 +2967,18 @@ impl App {
             &mut c.persist_state,
             d.persist_state,
         );
+        section(ui, f, "Background");
+        toggle(
+            ui,
+            f,
+            (
+                "Launch at login",
+                "Start Astur automatically when you sign in to Windows.",
+                "auto_launch",
+            ),
+            &mut c.auto_launch,
+            d.auto_launch,
+        );
         more(ui, f, "extras", |ui, f| {
             text(
                 ui,
@@ -6658,6 +6670,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
         ("config_folder", c.config_folder.clone()),
+        ("auto_launch", b(c.auto_launch)),
         ("log_level", c.log_level.clone()),
         ("main_key", c.main_key.name().to_string()),
         ("extra_hotkeys", format_hotkeys(&c.extra_hotkeys)),
