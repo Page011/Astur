@@ -42,9 +42,9 @@ use layout::{
 use windows::core::{w, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL, HANDLE,
-    HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE,
-    SYSTEMTIME, WPARAM,
+    CloseHandle, FreeLibrary, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL,
+    HANDLE, HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT,
+    SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
@@ -89,7 +89,7 @@ use windows::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
@@ -121,7 +121,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
@@ -25682,16 +25682,51 @@ fn ensure_config_file(cfg_path: &std::path::Path) {
     }
 }
 
-/// True when Windows has a default application associated with `path`.
+/// True when Windows has a registered `open` handler (classic command or
+/// `DelegateExecute` / packaged app) for `path`'s extension. Uses
+/// `AssocQueryStringW` with `ASSOCF_INIT_IGNOREUNKNOWN` so Windows' "Pick an
+/// app" fallback does not count as an existing association.
 unsafe fn has_associated_app(path: &std::path::Path) -> bool {
-    let wpath: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut exe_buf = [0u16; 260];
-    let res = FindExecutableW(PCWSTR(wpath.as_ptr()), PCWSTR::null(), &mut exe_buf);
-    (res.0 as usize) > 32
+    type AssocQueryFn =
+        unsafe extern "system" fn(u32, i32, PCWSTR, PCWSTR, *mut u16, *mut u32) -> i32;
+    const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
+    const ASSOCSTR_COMMAND: i32 = 1;
+    const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+    const ASSOCSTR_DELEGATEEXECUTE: i32 = 16;
+
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext: Vec<u16> = format!(".{ext}\0").encode_utf16().collect();
+    let Ok(shlwapi) = LoadLibraryW(w!("shlwapi.dll")) else {
+        return false;
+    };
+    let found = if let Some(proc) = GetProcAddress(shlwapi, s!("AssocQueryStringW")) {
+        let assoc_query: AssocQueryFn = core::mem::transmute(proc);
+        [
+            ASSOCSTR_COMMAND,
+            ASSOCSTR_DELEGATEEXECUTE,
+            ASSOCSTR_FRIENDLYAPPNAME,
+        ]
+        .iter()
+        .any(|&kind| {
+            let mut len: u32 = 0;
+            let hr = assoc_query(
+                ASSOCF_INIT_IGNOREUNKNOWN,
+                kind,
+                PCWSTR(dot_ext.as_ptr()),
+                w!("open"),
+                core::ptr::null_mut(),
+                &mut len,
+            );
+            // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
+            hr >= 0 && len > 1
+        })
+    } else {
+        false
+    };
+    let _ = FreeLibrary(shlwapi);
+    found
 }
 
 /// Open `astur.conf` in the user's default editor for `.conf`, falling back to
@@ -32266,5 +32301,7 @@ mod tests {
                 .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
             "expected notepad.exe, got {np:?}"
         );
+        assert!(unsafe { has_associated_app(std::path::Path::new("sample.txt")) });
+        assert!(!unsafe { has_associated_app(std::path::Path::new("sample.astur_no_assoc_999")) });
     }
 }
