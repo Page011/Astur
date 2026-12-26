@@ -2889,6 +2889,13 @@ fn apply_hook_config(cfg: &Config) {
         log_error!("config line not understood (ignored): {key}");
     }
     FOLLOW_MOUSE.store(cfg.focus_follows_mouse, Ordering::Relaxed);
+    let tray_was = TRAY_ICON_ENABLED.swap(cfg.tray_icon, Ordering::AcqRel);
+    if tray_was != cfg.tray_icon {
+        let th = TRAY_HWND.load(Ordering::Acquire);
+        if th != 0 {
+            unsafe { tray_sync_async(hwnd_from(th)) };
+        }
+    }
     // Logged at startup and on each reload: which placement mode ran is the
     // first question for a misplaced-window report.
     ASYNC_WINDOW_POS.store(cfg.async_window_pos, Ordering::Relaxed);
@@ -25541,6 +25548,9 @@ const WM_TRAY: u32 = WM_USER + 20;
 const TRAY_SETTINGS: usize = 1;
 const TRAY_QUIT: usize = 2;
 
+static TRAY_ICON_ENABLED: AtomicBool = AtomicBool::new(true);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
 // The Astur logo (site favicon, 32x32 transparent), embedded so the tray icon needs
 // no external file or resource compiler.
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
@@ -25614,26 +25624,34 @@ impl Coalesce {
 
 static TRAY_READDS: Coalesce = Coalesce::new();
 
-/// `tray_add` on a worker thread, for the tray window's own messages:
-/// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
-/// the main thread, which pumps the low-level hooks. A taskbar that has only
-/// just started may be slow, and Windows drops hooks that stall. Elevated, any
-/// process can send those messages: one worker however many arrive, and none
-/// if the thread cannot start, never an add on this thread.
-unsafe fn tray_add_async(hwnd: HWND) {
+unsafe fn tray_sync(hwnd: HWND) {
+    if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+        tray_add(hwnd);
+    } else {
+        tray_remove(hwnd);
+    }
+}
+
+/// Sync tray icon visibility on a worker thread, serialized through
+/// `TRAY_READDS`: Shell_NotifyIconW waits for the taskbar to answer, and this
+/// window lives on the main thread, which pumps the low-level hooks. A taskbar
+/// that has only just started may be slow, and Windows drops hooks that stall.
+/// Elevated, any process can send those messages: one worker however many
+/// arrive, and none if the thread cannot start, never an update on this thread.
+unsafe fn tray_sync_async(hwnd: HWND) {
     if !TRAY_READDS.request() {
         return;
     }
     let raw = hwnd.0 as isize;
     let spawned = std::thread::Builder::new()
-        .name("tray-add".to_string())
-        .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
+        .name("tray-sync".to_string())
+        .spawn(move || TRAY_READDS.run(|| unsafe { tray_sync(hwnd_from(raw)) }));
     if spawned.is_err() {
         TRAY_READDS.abandon();
         // With no log worker yet, logging would start one, and `spawn_named`
         // panics when it cannot.
         if LOG_WORKER.get().is_some() {
-            log_error!("cannot start a thread to add the tray icon again");
+            log_error!("cannot start a thread to update the tray icon");
         }
     }
 }
@@ -25705,8 +25723,10 @@ fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
 
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
-        // Refused, harmlessly, by a taskbar that still has the icon.
-        tray_add_async(h);
+        // Only re-add after Explorer restarts when the tray icon is enabled.
+        if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+            tray_sync_async(h);
+        }
         return LRESULT(0);
     }
     if msg == WM_TRAY {
@@ -25751,8 +25771,9 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     DefWindowProcW(h, msg, w, l)
 }
 
-/// Register + create the hidden tray window and add the tray icon. Returns its HWND.
-unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
+/// Register + create the hidden tray window and optionally add the tray icon.
+/// Always creates the hidden window so toggling `tray_icon` hot-reloads live.
+unsafe fn setup_tray(hinst: HINSTANCE, show_icon: bool) -> Option<HWND> {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wndproc),
         hInstance: hinst,
@@ -25775,6 +25796,8 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
         None,
     )
     .ok()?;
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
+    TRAY_ICON_ENABLED.store(show_icon, Ordering::Release);
     // The marker registers the same name later and gets the same number; this
     // window is made first and keeps its own copy. Elevated, UIPI would drop
     // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
@@ -25783,7 +25806,9 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
     if taskbar_created != 0 && process_elevated() {
         let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
     }
-    tray_add(hwnd);
+    if show_icon {
+        tray_add(hwnd);
+    }
     Some(hwnd)
 }
 
@@ -26579,9 +26604,9 @@ fn main() {
             );
         }
 
-        // System tray icon — the control surface for Astur Full (no console in
-        // release): left/double-click opens Settings, right-click menu = Settings/Quit.
-        let tray = setup_tray(hinst);
+        // System tray icon — hidden when `tray_icon = false` so Astur runs as a
+        // quiet background service (hot-reloaded).
+        let tray = setup_tray(hinst, cfg.tray_icon);
 
         // Focus-follows-mouse poll loop (no-op unless enabled in config).
         spawn_named("focus-follow", focus_follow_worker);
