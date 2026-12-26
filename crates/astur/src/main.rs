@@ -42,9 +42,9 @@ use layout::{
 use windows::core::{w, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL, HANDLE,
-    HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE,
-    SYSTEMTIME, WPARAM,
+    CloseHandle, FreeLibrary, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL,
+    HANDLE, HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT,
+    SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
@@ -89,7 +89,7 @@ use windows::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
@@ -25655,39 +25655,171 @@ unsafe fn tray_remove(hwnd: HWND) {
 /// switches to its workspace, restores and focuses it. The exe check keeps
 /// a same-titled window (FindWindowW ignores case: the "Astur settings"
 /// error box below) from matching.
+/// Resolve `notepad.exe` from System32 so a planted `notepad.exe` beside a
+/// portable binary (e.g. Downloads) cannot shadow the system editor.
+fn notepad_exe() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return "notepad.exe".into();
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("notepad.exe")
+}
+
+/// Create `cfg_path` with `default_config_text()` only if it does not already
+/// exist. Uses `create_new(true)` so concurrent Settings clicks cannot race
+/// and overwrite edits the user already saved.
+fn ensure_config_file(cfg_path: &std::path::Path) {
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(cfg_path)
+    {
+        let _ = std::io::Write::write_all(&mut file, config::default_config_text().as_bytes());
+    }
+}
+
+const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
+const ASSOCSTR_COMMAND: i32 = 1;
+const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
+
+/// Evaluate whether `path`'s extension has a registered `open` handler using
+/// an injected `AssocQueryStringW`-like probe `(dot_ext, assocstr) -> (hr, len)`.
+fn has_associated_app_with(
+    path: &std::path::Path,
+    mut query: impl FnMut(&str, i32) -> (i32, u32),
+) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext = format!(".{ext}");
+    [
+        ASSOCSTR_COMMAND,
+        ASSOCSTR_DELEGATEEXECUTE,
+        ASSOCSTR_FRIENDLYAPPNAME,
+    ]
+    .iter()
+    .any(|&kind| {
+        let (hr, len) = query(&dot_ext, kind);
+        // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
+        hr >= 0 && len > 1
+    })
+}
+
+/// True when Windows has a registered `open` handler (classic command or
+/// `DelegateExecute` / packaged app) for `path`'s extension. Uses
+/// `AssocQueryStringW` with `ASSOCF_INIT_IGNOREUNKNOWN` so Windows' "Pick an
+/// app" fallback does not count as an existing association.
+unsafe fn has_associated_app(path: &std::path::Path) -> bool {
+    type AssocQueryFn =
+        unsafe extern "system" fn(u32, i32, PCWSTR, PCWSTR, *mut u16, *mut u32) -> i32;
+
+    let Ok(shlwapi) = LoadLibraryW(w!("shlwapi.dll")) else {
+        return false;
+    };
+    let found = if let Some(proc) = GetProcAddress(shlwapi, s!("AssocQueryStringW")) {
+        let assoc_query: AssocQueryFn = core::mem::transmute(proc);
+        has_associated_app_with(path, |dot_ext, kind| {
+            let ext_w: Vec<u16> = dot_ext.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut len: u32 = 0;
+            let hr = assoc_query(
+                ASSOCF_INIT_IGNOREUNKNOWN,
+                kind,
+                PCWSTR(ext_w.as_ptr()),
+                w!("open"),
+                core::ptr::null_mut(),
+                &mut len,
+            );
+            (hr, len)
+        })
+    } else {
+        false
+    };
+    let _ = FreeLibrary(shlwapi);
+    found
+}
+
+/// Open `astur.conf` in the user's default editor for `.conf`, falling back to
+/// System32 `notepad.exe` when `.conf` has no file association.
+unsafe fn open_config_in_default_editor() {
+    let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
+    ensure_config_file(&cfg_path);
+    log_info!("opening config in default editor: {}", cfg_path.display());
+    let path_str = cfg_path.to_string_lossy();
+    // Initialize STA COM and pass SEE_MASK_NOASYNC because this runs on the
+    // short-lived `tray-settings` worker thread; without them, ShellExecute
+    // aborts when the thread exits before Explorer resolves the UserChoice app.
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if uac_elevated() {
+        if has_associated_app(&cfg_path) {
+            shell_execute_unelevated(&path_str, "", SW_SHOW.0);
+        } else {
+            log_info!("no default editor for .conf; falling back to notepad.exe (unelevated)");
+            let notepad = notepad_exe();
+            let args = format!("\"{path_str}\"");
+            shell_execute_unelevated(&notepad.to_string_lossy(), &args, SW_SHOW.0);
+        }
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        return;
+    }
+    let wpath: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(op.as_ptr()),
+        lpFile: PCWSTR(wpath.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    let ok = ShellExecuteExW(&mut sei).is_ok();
+    if com.is_ok() {
+        CoUninitialize();
+    }
+    if !ok {
+        log_info!("no default editor for .conf; falling back to notepad.exe");
+        let _ = std::process::Command::new(notepad_exe())
+            .arg(&cfg_path)
+            .spawn();
+    }
+}
+
+/// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
+/// or bring the open one forward. When `astur-settings.exe` is not present
+/// (standalone portable install), open `astur.conf` in the default editor.
 unsafe fn tray_open_settings() {
     let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
     if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
         push_cmd(Cmd::ActivateWindow(open.0 as isize));
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else { return };
-    let path = dir.join("astur-settings.exe");
-    let Err(error) = std::process::Command::new(&path).spawn() else {
-        return;
-    };
-    let message = format!(
-        "Could not open settings GUI.\r\n\r\nExpected:\r\n{}\r\n\r\n{}\r\n\r\nSource build:\r\ncargo build --release",
-        path.display(),
-        error
-    );
-    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = MessageBoxW(
-        None,
-        PCWSTR(text.as_ptr()),
-        w!("Astur settings"),
-        MB_OK | MB_ICONERROR,
-    );
+    let settings_exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("astur-settings.exe")));
+    if let Some(path) = settings_exe.filter(|p| p.is_file()) {
+        match std::process::Command::new(&path).spawn() {
+            Ok(_) => return,
+            Err(error) => {
+                log_error!(
+                    "could not launch {}: {error}; opening astur.conf instead",
+                    path.display()
+                );
+            }
+        }
+    }
+    open_config_in_default_editor();
 }
 
 /// `tray_open_settings` on its own thread. The tray window lives on the main
 /// thread, which pumps the low-level hooks: process creation there (image
 /// load, AV scan; an estimated 5-50 ms, not measured) stalled every mouse and
-/// key event for its duration. The error MessageBox runs its own modal loop,
-/// so it is fine on the worker.
+/// key event for its duration.
 unsafe fn tray_open_settings_async() {
     let spawned = std::thread::Builder::new()
         .name("tray-settings".to_string())
@@ -32161,5 +32293,60 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn ensure_config_file_creates_once_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("astur-ensure-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("astur.conf");
+        ensure_config_file(&path);
+        assert!(path.is_file());
+        std::fs::write(&path, "custom = 1\n").unwrap();
+        ensure_config_file(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom = 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let np = notepad_exe();
+        assert!(np.is_absolute(), "expected System32 path, got {np:?}");
+        assert!(
+            np.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
+            "expected notepad.exe, got {np:?}"
+        );
+        let no_assoc = -2_147_023_741i32; // HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)
+                                          // Classic command handler.
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |ext, kind| {
+                assert_eq!(ext, ".conf");
+                if kind == ASSOCSTR_COMMAND {
+                    (1, 32)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        // Delegated-only handler (no classic command string).
+        assert!(has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, kind| {
+                if kind == ASSOCSTR_DELEGATEEXECUTE {
+                    (1, 39)
+                } else {
+                    (no_assoc, 0)
+                }
+            }
+        ));
+        // Unassociated extension and extensionless file both return false.
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur.conf"),
+            |_, _| (no_assoc, 0)
+        ));
+        assert!(!has_associated_app_with(
+            std::path::Path::new("astur"),
+            |_, _| (1, 10)
+        ));
     }
 }

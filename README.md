@@ -24,7 +24,8 @@ A free, portable tiling window manager for Windows 10 and 11, written in Rust.
   or none. Upgrading from 2.5 keeps the bar you had.
 - A launcher with file search, and a system menu for power and Settings.
 - A Settings app: changes apply at once. Or edit the commented config,
-  `%APPDATA%\Astur\astur.conf`.
+  `%APPDATA%\Astur\astur.conf`. When `astur-settings.exe` is absent (portable
+  build), opening Settings opens `astur.conf` in your default editor.
 
 ## Install
 
