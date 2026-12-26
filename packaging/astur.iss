@@ -73,7 +73,8 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\Astur"; Filename: "{app}\{#AppExe}"
 Name: "{group}\Uninstall Astur"; Filename: "{uninstallexe}"
 ; Optional autostart: a shortcut in the user's Startup folder (no registry, easy to see/remove).
-Name: "{userstartup}\Astur"; Filename: "{app}\{#AppExe}"; Tasks: startup
+; Skip recreating it on reinstall/upgrade when this installation already owns the Run value.
+Name: "{userstartup}\Astur"; Filename: "{app}\{#AppExe}"; Tasks: startup; Check: not HasOwnedAutoLaunch
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Astur now"; Flags: nowait postinstall skipifsilent
@@ -116,8 +117,30 @@ begin
   Result := '';
 end;
 
+function HasOwnedAutoLaunch: Boolean;
+var
+  RunVal, ExePath, QuotedExe: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Astur', RunVal) then
+    Exit;
+  RunVal := Trim(RunVal);
+  ExePath := ExpandConstant('{app}\{#AppExe}');
+  QuotedExe := '"' + ExePath + '"';
+  Result := (CompareText(RunVal, QuotedExe) = 0) or (CompareText(RunVal, ExePath) = 0);
+end;
+
+procedure RemoveOwnedAutoLaunch;
+begin
+  if HasOwnedAutoLaunch then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Astur');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopAsturAndRsb;
+    RemoveOwnedAutoLaunch;
+  end;
 end;

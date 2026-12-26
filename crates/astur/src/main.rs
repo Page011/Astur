@@ -97,7 +97,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -121,12 +123,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    BHID_EnumItems, FOLDERID_Startup, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath,
+    ShellExecuteExW, ShellExecuteW, Shell_NotifyIconW, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -19844,7 +19847,7 @@ fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
 /// config takes effect without restarting Astur. `unread` = startup could not
 /// read them and is running on defaults: treat the files as changed so the
 /// first check tries again instead of waiting for the user's next save.
-fn config_watcher(unread: bool) {
+fn config_watcher(mut unread: bool) {
     use std::time::SystemTime;
     let wm = config_path("ASTUR_CONFIG", "astur.conf");
     let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
@@ -19930,6 +19933,7 @@ fn config_watcher(unread: bool) {
         };
         last = seen;
         failed = None;
+        let recovered = std::mem::replace(&mut unread, false);
         // Diff before apply_theme overwrites UI_CFG (the last applied config),
         // so only the subsystems a save actually touched are redone: a colour
         // edit no longer re-enumerates the launcher or rebuilds the bars. The
@@ -19942,6 +19946,9 @@ fn config_watcher(unread: bool) {
                 config::reload_groups(old, &cfg)
             });
         if groups.is_empty() {
+            if recovered {
+                maybe_sync_auto_launch(&cfg);
+            }
             log_debug!("config file rewritten with identical settings — nothing to reload");
             continue;
         }
@@ -19952,6 +19959,7 @@ fn config_watcher(unread: bool) {
         apply_hook_config(&cfg);
         apply_theme(&cfg);
         apply_bar_statics(&cfg);
+        maybe_sync_auto_launch(&cfg);
         let launcher = LAUNCHER_HWND.load(Ordering::Relaxed);
         if launcher != 0 && groups.launcher {
             unsafe {
@@ -24924,6 +24932,7 @@ unsafe fn apply_config_full(cfg: Config) {
     }
     // Full, never diffed: an explicit reload (IPC, system menu, extra hotkey)
     // is the user's recovery tool for windows left mis-styled.
+    maybe_sync_auto_launch(&cfg);
     push_cmd(Cmd::Reload(Box::new(cfg), true));
     let hm = MARKER_HWND.load(Ordering::Relaxed);
     if hm != 0 {
@@ -25788,6 +25797,228 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
 }
 
 // =========================================================================
+// Auto-launch at login (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
+// =========================================================================
+
+const AUTO_LAUNCH_SUBKEY: windows::core::PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const AUTO_LAUNCH_VALUE: windows::core::PCWSTR = w!("Astur");
+
+/// Windows limits `HKCU\...\Run` command strings to 260 characters.
+const AUTO_LAUNCH_MAX_CHARS: usize = 260;
+
+/// Command string stored in HKCU\...\Run for `exe`.
+fn auto_launch_command(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// True when `cmd` fits within Windows' 260-character Run value limit.
+fn auto_launch_command_valid(cmd: &str) -> bool {
+    !cmd.is_empty() && cmd.encode_utf16().count() <= AUTO_LAUNCH_MAX_CHARS
+}
+
+/// True when `stored` points to `exe` (with or without surrounding quotes).
+/// Used on disable so Astur only removes Run entries it owns and leaves
+/// unrelated user-created `Astur` values untouched.
+fn auto_launch_matches_exe(stored: &str, exe: &std::path::Path) -> bool {
+    let trimmed = stored.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
+/// Path of the per-user Startup folder shortcut created by Inno Setup
+/// (`{userstartup}\Astur.lnk`).
+unsafe fn installer_startup_shortcut() -> Option<std::path::PathBuf> {
+    let raw = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+    let dir = raw.to_string().ok();
+    CoTaskMemFree(Some(raw.0 as *const c_void));
+    dir.map(|d| std::path::PathBuf::from(d).join("Astur.lnk"))
+}
+
+/// Read the current `"Astur"` Run registry entry, if present.
+unsafe fn read_auto_launch_value() -> Option<String> {
+    let mut size: u32 = 0;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        None,
+        Some(&mut size),
+    );
+    if status.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        AUTO_LAUNCH_SUBKEY,
+        AUTO_LAUNCH_VALUE,
+        RRF_RT_REG_SZ,
+        None,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        Some(&mut size),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Write a string value to an already-open Run registry key.
+unsafe fn write_run_reg_sz(key: HKEY, value: &str) -> Result<(), windows::core::Error> {
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+    RegSetValueExW(key, AUTO_LAUNCH_VALUE, 0, REG_SZ, Some(bytes)).ok()
+}
+
+/// Synchronize HKCU\...\Run\"Astur" with `enabled`. Checks existing value first
+/// so unchanged configs perform zero registry writes.
+unsafe fn sync_auto_launch(enabled: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let current = read_auto_launch_value();
+    if enabled {
+        let desired = auto_launch_command(&exe);
+        if !auto_launch_command_valid(&desired) {
+            log_error!(
+                "auto_launch: executable path exceeds Windows Run 260-character limit ({} chars); leaving existing startup entries unchanged",
+                desired.encode_utf16().count()
+            );
+            return;
+        }
+        let shortcut = installer_startup_shortcut().filter(|p| p.exists());
+        let needs_write = current.as_deref() != Some(desired.as_str());
+        if !needs_write && shortcut.is_none() {
+            return;
+        }
+        // Write the Run value before removing `{userstartup}\Astur.lnk` so a
+        // registry failure never removes a working installer startup shortcut.
+        let mut key = HKEY::default();
+        if needs_write {
+            if let Err(e) = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                AUTO_LAUNCH_SUBKEY,
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+            .ok()
+            {
+                log_error!("auto_launch: cannot open or create Run registry key: {e}");
+                return;
+            }
+            if let Err(e) = write_run_reg_sz(key, &desired) {
+                let _ = RegCloseKey(key);
+                log_error!("auto_launch: failed to write Run value: {e}");
+                return;
+            }
+        }
+        // Migrate the Inno Setup startup shortcut so Windows does not launch
+        // two copies at sign-in. If removal fails, roll back the new Run value.
+        if let Some(lnk) = shortcut {
+            if let Err(e) = std::fs::remove_file(&lnk) {
+                log_error!(
+                    "auto_launch: cannot migrate existing startup shortcut {}: {e}; rolling back Run registration",
+                    lnk.display()
+                );
+                if needs_write {
+                    match current.as_deref() {
+                        Some(prev) => {
+                            let _ = write_run_reg_sz(key, prev);
+                        }
+                        None => {
+                            let _ = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+                        }
+                    }
+                    let _ = RegCloseKey(key);
+                }
+                return;
+            }
+            log_info!(
+                "auto_launch: migrated installer startup shortcut {}",
+                lnk.display()
+            );
+        }
+        if needs_write {
+            let _ = RegCloseKey(key);
+            log_info!("auto_launch enabled: {desired}");
+        }
+    } else if current
+        .as_deref()
+        .is_some_and(|stored| auto_launch_matches_exe(stored, &exe))
+    {
+        let mut key = HKEY::default();
+        if let Err(e) = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            AUTO_LAUNCH_SUBKEY,
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+        .ok()
+        {
+            log_error!("auto_launch: cannot open Run registry key: {e}");
+            return;
+        }
+        let r = RegDeleteValueW(key, AUTO_LAUNCH_VALUE);
+        let _ = RegCloseKey(key);
+        if let Err(e) = r.ok() {
+            if r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                log_error!("auto_launch: failed to remove Run value: {e}");
+            }
+        } else {
+            log_info!("auto_launch disabled");
+        }
+    }
+}
+
+static AUTO_LAUNCH_WANT: AtomicBool = AtomicBool::new(false);
+static AUTO_LAUNCH_SYNC: Coalesce = Coalesce::new();
+
+/// Reconcile `auto_launch` only when the setting is enabled or explicitly
+/// configured in `astur.conf`, leaving hand-added Run entries intact for
+/// existing configs that never set `auto_launch`.
+fn maybe_sync_auto_launch(cfg: &Config) {
+    if cfg.auto_launch || cfg.auto_launch_set {
+        sync_auto_launch_async(cfg.auto_launch);
+    }
+}
+
+/// Reconcile `auto_launch` on one serialized latest-wins worker so overlapping
+/// reloads cannot leave an older value applied after a newer config save.
+fn sync_auto_launch_async(enabled: bool) {
+    AUTO_LAUNCH_WANT.store(enabled, Ordering::Release);
+    if !AUTO_LAUNCH_SYNC.request() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("auto-launch".to_string())
+        .spawn(|| {
+            AUTO_LAUNCH_SYNC.run(|| unsafe {
+                sync_auto_launch(AUTO_LAUNCH_WANT.load(Ordering::Acquire));
+            });
+        });
+    if spawned.is_err() {
+        AUTO_LAUNCH_SYNC.abandon();
+        if LOG_WORKER.get().is_some() {
+            log_error!("cannot start a thread to update auto_launch");
+        }
+    }
+}
+
+// =========================================================================
 // Command line
 // =========================================================================
 // Astur is a GUI-subsystem process, so these answer through the console that
@@ -26412,6 +26643,9 @@ fn main() {
             load_launcher_mru();
         }
         BAR_HINST.store(hinst.0 as isize, Ordering::Relaxed);
+        if !cfg_unread {
+            maybe_sync_auto_launch(&cfg);
+        }
         apply_bar_statics(&cfg);
         apply_theme(&cfg);
         // Seed the bar snapshot from the config before any bar exists (BAR-23):
@@ -32161,5 +32395,29 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn auto_launch_command_quotes_exe_path() {
+        let exe = std::path::Path::new(r"C:\Program Files\Astur\Astur.exe");
+        assert_eq!(
+            auto_launch_command(exe),
+            r#""C:\Program Files\Astur\Astur.exe""#
+        );
+        assert!(auto_launch_matches_exe(
+            r#""C:\Program Files\Astur\Astur.exe""#,
+            exe
+        ));
+        assert!(auto_launch_matches_exe(
+            r"c:\program files\astur\astur.exe",
+            exe
+        ));
+        assert!(!auto_launch_matches_exe(r#""D:\Other\App.exe""#, exe));
+        assert!(auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS)
+        ));
+        assert!(!auto_launch_command_valid(
+            &"a".repeat(AUTO_LAUNCH_MAX_CHARS + 1)
+        ));
     }
 }
