@@ -3614,6 +3614,9 @@ fn sys_accent(light: bool) -> u32 {
 
 /// Re-read the accent; true when either shade changed.
 fn store_sys_accent() -> bool {
+    // Two registry watchers call this: an older read must not land last.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
     let now = read_sys_accent();
     let dark = SYS_ACCENT[0].swap(now[0], Ordering::Relaxed) != now[0];
     let light = SYS_ACCENT[1].swap(now[1], Ordering::Relaxed) != now[1];
@@ -3640,7 +3643,7 @@ fn read_sys_accent() -> [u32; 2] {
     let base = read_dwm_accent();
     [false, true].map(|light| {
         read.is_ok()
-            .then(|| config::accent_shade(&palette, light))
+            .then(|| config::accent_shade(&palette[..cb as usize], light))
             .flatten()
             .unwrap_or(base)
     })

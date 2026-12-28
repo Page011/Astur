@@ -3610,7 +3610,7 @@ fn accent_row(ui: &mut Ui, f: &mut Find, v: &mut bool, d: bool) {
     seg_row(
         ui,
         f,
-        ("Accent colour", "For the launcher, menus, bar, this window and the active window's border. A colour you set yourself still wins.", "accent_source"),
+        ("Accent colour", "For the launcher, menus, this window and the active window's border. A colour you set yourself still wins.", "accent_source"),
         &mut s,
         &name(d),
         &[("astur", "Astur"), ("windows", "Windows")],

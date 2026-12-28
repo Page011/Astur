@@ -1884,7 +1884,7 @@ window_anim = glide
 theme = dark
 
 # Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
-# bar and the focused window's border. A colour you set yourself still wins; for
+# legacy bar (not RSB) and the focused window's border. A colour you set yourself still wins; for
 # the border that is any colour but the shipped #66AAFF.
 #   astur   = Astur's own blue (default)
 #   windows = the Windows accent colour
