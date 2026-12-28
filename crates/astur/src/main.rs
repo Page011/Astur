@@ -26,6 +26,7 @@ use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 mod layout;
+mod win_colours;
 mod yasb;
 // Config now lives in the shared `astur-config` crate (the settings GUI parses the
 // same model). Aliased to `config` so the rest of this file is unchanged.
@@ -39,7 +40,7 @@ use layout::{
     Center, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL, HANDLE,
@@ -78,8 +79,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -97,7 +98,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Search::{
     IAccessor, ICommand, ICommandText, IDBCreateCommand, IDBCreateSession, IDBInitialize,
@@ -121,12 +122,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory, IShellLinkW,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_LARGE, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    ShellLink, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS,
+    SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -154,11 +155,11 @@ use core::ffi::c_void;
 use std::collections::{HashMap, VecDeque};
 use windows::core::s;
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetColorizationColor, DwmGetWindowAttribute, DwmRegisterThumbnail,
-    DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
-    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-    DWM_TNP_VISIBLE,
+    DwmFlush, DwmGetWindowAttribute, DwmRegisterThumbnail, DwmSetWindowAttribute,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Threading::{
@@ -1189,6 +1190,16 @@ fn last_sent_forget(h: isize) {
     }
 }
 
+/// The effective DPI of the screen `h` is on.
+unsafe fn screen_dpi(h: HWND) -> u32 {
+    monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
+}
+
+/// The effective DPI of the screen `r` is mostly on.
+unsafe fn rect_dpi(r: &RECT) -> u32 {
+    monitor_dpi(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST).0 as isize)
+}
+
 /// Move a window with no activation/zorder side effects (instant tile placement
 /// and the workspace-slide reveal). Posted when async placement is on. Skipped
 /// when the window is already at `r` (placement_unchanged): each move wakes
@@ -1204,7 +1215,7 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
     let live = GetWindowRect(hwnd_from(h), &mut live)
         .is_ok()
         .then_some(live);
-    {
+    let prev = {
         let mut sent = LAST_SENT.lock().unwrap();
         let sent = sent.get_or_insert_with(HashMap::new);
         if placement_unchanged(live, sent.get(&h).copied(), r) {
@@ -1213,21 +1224,30 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
         }
         // Recorded before the call. If it fails the window is elsewhere, and
         // the live half keeps the next placement from being skipped.
-        sent.insert(h, r);
+        sent.insert(h, r)
+    };
+    // Sent twice onto a screen of another scale: the app gets WM_DPICHANGED on
+    // the way and applies its own rescaled size over the one asked. A second,
+    // identical request, queued behind the first, finds it there. From where
+    // it is, or from where a move still queued (`prev`) takes it first.
+    let to = rect_dpi(&r);
+    let crosses = screen_dpi(hwnd_from(h)) != to || prev.is_some_and(|p| rect_dpi(&p) != to);
+    let sends = 1 + usize::from(crosses);
+    for _ in 0..sends {
+        SWP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let _ = SetWindowPos(
+            hwnd_from(h),
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            foreign_swp_flags(
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
+        );
     }
-    SWP_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _ = SetWindowPos(
-        hwnd_from(h),
-        None,
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        foreign_swp_flags(
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-            ASYNC_WINDOW_POS.load(Ordering::Relaxed),
-        ),
-    );
 }
 
 // Set by the keyboard hook while the reserved main key (MAIN_VK: Left Alt or
@@ -1697,7 +1717,9 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         push_cmd(Cmd::RefreshMonitors);
         return LRESULT(0);
     } else if msg == WM_TAB_BARS {
+        // This first: it clears the pending flag before either reads.
         tab_bars_sync();
+        peek_ghosts_sync();
         return LRESULT(0);
     } else if msg == WM_RELOAD {
         // Config changed: drop the per-DPI fonts and rebuild bars (must happen
@@ -2666,6 +2688,9 @@ enum Cmd {
     /// it is still on its monitor's active workspace (a click queued behind
     /// a switch away must not switch back).
     PeekClick(isize),
+    /// A cold tile's warm-up is over (place_warmup): park it now that its
+    /// surface holds a frame.
+    WarmupDone(isize),
     FocusDir(i32),
     SwapDir(i32),
     PromoteMaster,
@@ -2726,6 +2751,9 @@ enum Cmd {
     /// normal title rates the queue never grows; it bounds kHz title spam and
     /// renames piling up behind a long command (BAR-10).
     BarRefresh,
+    /// Windows' accent colour changed (windows_accent_worker): repaint what
+    /// uses it and owe every window its border again.
+    AccentChanged,
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -2767,6 +2795,7 @@ impl Cmd {
             Cmd::Focused(_) => "Focused",
             Cmd::ActivateWindow(_) => "ActivateWindow",
             Cmd::PeekClick(_) => "PeekClick",
+            Cmd::WarmupDone(_) => "WarmupDone",
             Cmd::FocusDir(_) => "FocusDir",
             Cmd::SwapDir(_) => "SwapDir",
             Cmd::PromoteMaster => "PromoteMaster",
@@ -2799,6 +2828,7 @@ impl Cmd {
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
+            Cmd::AccentChanged => "AccentChanged",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -2896,6 +2926,14 @@ fn apply_hook_config(cfg: &Config) {
         log_error!("config line not understood (ignored): {key}");
     }
     FOLLOW_MOUSE.store(cfg.focus_follows_mouse, Ordering::Relaxed);
+    // With the power menu off too there would be no Quit left.
+    let tray = cfg.tray_icon || !cfg.system_menu_enabled;
+    if TRAY_ICON_ENABLED.swap(tray, Ordering::AcqRel) != tray {
+        let th = TRAY_HWND.load(Ordering::Acquire);
+        if th != 0 {
+            unsafe { tray_sync_async(hwnd_from(th)) };
+        }
+    }
     // Logged at startup and on each reload: which placement mode ran is the
     // first question for a misplaced-window report.
     ASYNC_WINDOW_POS.store(cfg.async_window_pos, Ordering::Relaxed);
@@ -3556,49 +3594,45 @@ fn bar_colors(cfg: &Config, light: bool) -> (u32, u32, u32, u32) {
     (r.bg, r.fg, r.accent, r.muted)
 }
 
-/// The Windows accent colour (COLORREF) for `palette = system`; NO_ACCENT
-/// until read or when DWM does not say. apply_theme reads it, at startup and
-/// on every reload, as `theme = auto` reads the light/dark switch: neither
-/// follows a later change in Windows by itself.
-static SYS_ACCENT: AtomicU32 = AtomicU32::new(NO_ACCENT);
+/// The Windows accent colour (COLORREF) for `accent_source = windows` and
+/// `palette = system`, as [on dark, on light]; NO_ACCENT until read or when
+/// Windows does not say.
+/// apply_theme reads it at startup and on every reload, and
+/// windows_accent_worker when Windows changes it.
+static SYS_ACCENT: [AtomicU32; 2] = [AtomicU32::new(NO_ACCENT), AtomicU32::new(NO_ACCENT)];
 const NO_ACCENT: u32 = u32::MAX;
+/// Windows' apps mode is light: the shade a window border takes, which has no
+/// surface of its own.
+static APPS_LIGHT: AtomicBool = AtomicBool::new(false);
 
-/// DwmGetColorizationColor as a COLORREF (it answers 0xAARRGGBB; the alpha
-/// is a blend weight for the frame, not part of the colour).
-fn read_sys_accent() -> u32 {
-    let mut argb = 0u32;
-    let mut opaque = BOOL(0);
-    // SAFETY: both out-params point at live locals.
-    match unsafe { DwmGetColorizationColor(&mut argb, &mut opaque) } {
-        Ok(()) => ((argb & 0xFF) << 16) | (argb & 0xFF00) | ((argb >> 16) & 0xFF),
-        Err(_) => NO_ACCENT,
-    }
+fn sys_accent(light: bool) -> u32 {
+    SYS_ACCENT[light as usize].load(Ordering::Relaxed)
+}
+
+/// Re-read the accent; true when either shade changed.
+fn store_sys_accent() -> bool {
+    // The watcher and a reload both call this: an older read must not land last.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let now = [false, true].map(|light| win_colours::accent(light).unwrap_or(NO_ACCENT));
+    let dark = SYS_ACCENT[0].swap(now[0], Ordering::Relaxed) != now[0];
+    let light = SYS_ACCENT[1].swap(now[1], Ordering::Relaxed) != now[1];
+    dark || light
 }
 
 /// Every bar colour for `cfg` at a theme: the palette's roles under the
 /// pinned keys (astur-config), then the Windows accent for `palette = system`.
 fn bar_roles(cfg: &Config, light: bool) -> config::BarRoles {
-    system_roles(
-        cfg,
-        cfg.bar_roles(light),
-        SYS_ACCENT.load(Ordering::Relaxed),
-    )
+    system_roles(cfg, cfg.bar_roles(light), sys_accent(light))
 }
 
-/// `palette = system` with the Windows accent `sys` known: it replaces the
-/// palette's accent unless `accent` is pinned, and the text on it is black
-/// or white by its luminance unless `accent_fg` is pinned. Pure.
-fn system_roles(cfg: &Config, mut r: config::BarRoles, sys: u32) -> config::BarRoles {
-    if cfg.bar_palette != "system" || sys == NO_ACCENT {
-        return r;
-    }
-    if cfg.bar_accent.is_none() {
-        r.accent = sys;
-    }
-    if cfg.bar_accent_fg.is_none() {
-        r.accent_fg = config::text_on(r.accent);
-    }
-    r
+/// `Config::with_windows_accent` for the accent as SYS_ACCENT holds it.
+fn system_roles(cfg: &Config, r: config::BarRoles, sys: u32) -> config::BarRoles {
+    cfg.with_windows_accent(r, known_accent(sys))
+}
+
+fn known_accent(sys: u32) -> Option<u32> {
+    (sys != NO_ACCENT).then_some(sys)
 }
 
 /// How the active workspace is marked (navbar `workspace_style`).
@@ -3825,7 +3859,8 @@ const WM_REARM_HOOKS: u32 = WM_USER + 6;
 // the message that asked for it. See `request_bar_rebuild`.
 const WM_REBUILD_BARS: u32 = WM_USER + 7;
 // Custom message (to the marker window): the manager published new tab bars
-// (TAB_SNAPSHOT); create, move, repaint and destroy them on the main thread.
+// (TAB_SNAPSHOT) or peek ghosts (GHOST_SNAPSHOT); make the windows match on
+// the main thread.
 const WM_TAB_BARS: u32 = WM_USER + 8;
 // SetTimer id for the bar clock tick.
 const BAR_TIMER_ID: usize = 1;
@@ -5492,6 +5527,7 @@ const BLOCK_CLASSES: &[&str] = &[
     "astur_bar",
     "astur_slide",
     "astur_tabs",
+    "astur_peek",
 ];
 
 /// Is an already-tracked handle still worth re-homing on a display change?
@@ -5809,17 +5845,20 @@ fn floats_by_default(exe_path: &str) -> bool {
 
 /// Compute the visible-frame correction: Win32 GetWindowRect includes an
 /// invisible DWM shadow border, so we expand the target by that padding to make
-/// the *visible* edges line up flush, giving even gaps.
-unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
+/// the *visible* edges line up flush, giving even gaps. The border is scaled
+/// for the monitor `screen` is on, which need not be the one `target` is on.
+unsafe fn adjust_for_border(hwnd: HWND, target: RECT, screen: RECT) -> RECT {
     // The insets are the difference of two reads, GetWindowRect and the DWM
     // frame bounds. With posted placement (TILE-1) this window's own earlier
     // SetWindowPos can land between them (back-to-back retiles in an Add
     // burst, a drop's commit then its retile), and the "insets" are then the
     // move distance: the window would sit that far off its tile until the next
-    // retile. Such a pair is re-read once (the move has landed by then);
-    // still implausible, the target is used uncorrected, a few px off at worst.
+    // retile. Such a pair is re-read once (the move has landed by then), as is
+    // one whose window changed scale meanwhile; still unusable, the target is
+    // used uncorrected, a few px off at worst.
     let max = dpi_px(BORDER_INSET_MAX, border_dpi(hwnd));
     for _ in 0..2 {
+        let before = screen_dpi(hwnd);
         let mut wr = RECT::default();
         if GetWindowRect(hwnd, &mut wr).is_err() {
             return target;
@@ -5827,13 +5866,18 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         let Some(fr) = frame_bounds(hwnd) else {
             return target;
         };
-        if let Some((lp, tp, rp, bp)) = bounded_insets(
+        let insets = bounded_insets(
             fr.left - wr.left,
             fr.top - wr.top,
             wr.right - fr.right,
             wr.bottom - fr.bottom,
             max,
-        ) {
+        );
+        // Read at one scale: a posted move landing in between leaves unknown
+        // which one they are at.
+        if let Some(insets) = insets.filter(|_| before == screen_dpi(hwnd)) {
+            // The frame the window will have where it lands.
+            let (lp, tp, rp, bp) = rescaled_insets(insets, before, rect_dpi(&screen));
             return RECT {
                 left: target.left - lp,
                 top: target.top - tp,
@@ -5857,7 +5901,7 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         };
         if first {
             log_debug!(
-                "border insets of {:#x} out of 0..={max} px; placed uncorrected",
+                "border insets of {:#x} unusable (0..={max} px, one scale); placed uncorrected",
                 hwnd.0 as isize
             );
         }
@@ -5892,8 +5936,15 @@ const BORDER_REJECTED_CAP: usize = 1024;
 /// app on any monitor, while its border is drawn scaled to the monitor's DPI in
 /// the physical pixels this process reads, so take the larger of the two.
 unsafe fn border_dpi(hwnd: HWND) -> u32 {
-    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
+    window_dpi(hwnd).max(screen_dpi(hwnd))
+}
+
+/// Border insets measured at `from` DPI, as the same window draws them at
+/// `to`, rounded to the nearest pixel.
+fn rescaled_insets(insets: (i32, i32, i32, i32), from: u32, to: u32) -> (i32, i32, i32, i32) {
+    let (from, to) = (from.max(1) as i32, to as i32);
+    let at = |v: i32| (v * to + from / 2) / from;
+    (at(insets.0), at(insets.1), at(insets.2), at(insets.3))
 }
 
 /// The border insets (left, top, right, bottom) when every one is a plausible
@@ -7350,24 +7401,36 @@ fn slot_forget(h: isize) {
 /// off). Absent = cold, so an unknown window is never thumbnailed blank: a
 /// false cold costs a snapshot, a false warm a white slide. Manager thread
 /// only (a static because placement takes `&Manager`, like LAST_SLOT);
-/// pruned in sync_managed.
-static WARM: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+/// pruned in sync_managed. The value: when its warm-up ends (place_warmup),
+/// already past for a window placed the normal way.
+static WARM: Mutex<Option<HashMap<isize, Instant>>> = Mutex::new(None);
 
 /// `h` was placed on screen while shown: it paints there, so its surface is
-/// current again and any snapshot of it is not needed any more.
+/// current again and any snapshot of it is not needed any more. `until`: the
+/// end of its warm-up, or now.
 // ponytail: warm from the placement on, not from the first paint (~11 ms
 // later for a trivial app). A cold column placed on screen and parked again
 // before it painted reads warm and would slide in blank; mark warm from a
 // later look at its frame if that shows.
-fn warm_note(h: isize) {
+fn warm_note(h: isize, until: Instant) {
     let newly = WARM
         .lock()
         .unwrap()
         .get_or_insert_with(Default::default)
-        .insert(h);
+        .insert(h, until)
+        .is_none();
     if newly {
         cold_evict(h);
     }
+}
+
+/// `h` is still painting at its warm-up spot (place_warmup).
+fn is_warming(h: isize) -> bool {
+    WARM.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.get(&h))
+        .is_some_and(|end| *end > Instant::now())
 }
 
 /// `h` is cold from now on (hidden, minimised). A snapshot of it predates
@@ -7383,7 +7446,7 @@ fn is_warm(h: isize) -> bool {
     WARM.lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|s| s.contains(&h))
+        .is_some_and(|s| s.contains_key(&h))
 }
 
 /// Send tile `h` to its layout slot `raw` through `map` (call it after any
@@ -7396,25 +7459,107 @@ unsafe fn place_slot(h: isize, raw: RECT, map: &PlaceMap) -> RECT {
     if app_keeps(h, raw, map) {
         return window_rect_of(h);
     }
-    let to = map.target(h, raw);
-    // Debug (#31): a column that would peek on a lone monitor but parks,
-    // because its off-screen part lands on another monitor. The `monitor`
-    // lines (log_monitors) say which.
-    if let Some(own) = map.own.filter(|_| log_on(LOG_DEBUG)) {
-        if map.parks(h, raw) && !map.hidden.contains(&h) && classify(raw, own, &[]) == Vis::Peek {
-            log_debug!("strip bleed-park {h:#x} raw={raw:?} -> {to:?}");
-        }
-    }
     LAST_SLOT
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(h, raw);
+    if let Some(to) = map.warmup(h, raw) {
+        place_warmup(h, to, &map.peers);
+        return to;
+    }
+    let to = map.target(h, raw);
+    // Debug (#31): a column that would peek on a lone monitor but parks,
+    // because its off-screen part lands on another monitor. The `monitor`
+    // lines (log_monitors) say which.
+    if map.vis(h, raw) == Vis::Bleed {
+        log_debug!("strip bleed-park {h:#x} raw={raw:?} -> {to:?}");
+    }
     set_pos_raw(h, to);
     if !map.parks(h, raw) && IsWindowVisible(hwnd_from(h)).as_bool() {
-        warm_note(h);
+        warm_note(h, Instant::now());
+    } else if is_warming(h) {
+        warm_forget(h); // parked before it had time to paint
     }
     to
+}
+
+/// How long a cold bleed-parked tile stays on screen to paint before it
+/// parks (place_warmup). A Chromium app takes ~100 ms to present once it
+/// reads as visible again (measured on a 1080p recording); the rest is
+/// margin.
+const WARMUP_MS: u64 = 300;
+
+/// Warm cold tile `h` up at `to` (PlaceMap::warmup): first below every other
+/// window of its workspace (`peers`), so the tiles on screen cover it and
+/// only its slot's on-screen part shows, which its peek ghost covers (a
+/// layered ghost, so Chromium does not count it as covering the tile); then
+/// on screen, where it paints. Warm from now on, so its ghost shows its live
+/// thumbnail; WARMUP_MS later Cmd::WarmupDone parks it, keeping its frame.
+/// A retile meanwhile only moves it along. Known limit: a dimmed tile above
+/// it lets it show through faintly for that moment.
+unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
+    if is_warming(h) {
+        set_pos_raw(h, to);
+        return;
+    }
+    // The lowest of them. Never below a topmost one: that would make `h`
+    // topmost too.
+    let low = z_ranks(peers)
+        .into_iter()
+        .zip(peers)
+        .filter(|&(z, &p)| z != usize::MAX && p != h)
+        .max()
+        .map(|(_, &p)| hwnd_from(p))
+        .filter(|&w| !is_topmost(w));
+    if let Some(after) = low {
+        let _ = SetWindowPos(
+            hwnd_from(h),
+            after,
+            0,
+            0,
+            0,
+            0,
+            foreign_swp_flags(
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
+        );
+    }
+    set_pos_raw(h, to);
+    let time = std::time::Duration::from_millis(WARMUP_MS);
+    warm_note(h, Instant::now() + time);
+    log_debug!("strip warm-up {h:#x} at {to:?}");
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        push_cmd(Cmd::WarmupDone(h));
+    });
+}
+
+unsafe fn is_topmost(h: HWND) -> bool {
+    GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+}
+
+/// Cmd::WarmupDone: park tile `h` at its slot, now warm, if it is still on
+/// its monitor's active workspace and still parks there; a retile since
+/// (a scroll, a switch) has placed it already. Only `h` moves, with no
+/// motion: one under way is left alone. A timer from an earlier visit finds
+/// the present warm-up still running and leaves it.
+unsafe fn warmup_done(mgr: &Manager, h: isize) {
+    if is_warming(h) {
+        return;
+    }
+    // Never out of the user's hand: the retile after the drag parks it.
+    if ANY_DRAG.load(Ordering::Relaxed) || NATIVE_DRAG.load(Ordering::Relaxed) != 0 {
+        RETILE_AFTER_DRAG.store(true, Ordering::Relaxed);
+        return;
+    }
+    let Some((raw, Vis::Bleed | Vis::Park)) = tile_slot(mgr, h) else {
+        return;
+    };
+    if let Some((mi, wi)) = mgr.locate(h) {
+        place_slot(h, raw, &PlaceMap::new(mgr, mi, wi));
+    }
 }
 
 /// The windows workspace_layout tiles, in order: alive, not floating, not
@@ -7445,6 +7590,8 @@ struct PlaceMap {
     others: Vec<RECT>,  // every other monitor's full rect
     all: Vec<RECT>,     // every monitor's full rect
     hidden: Vec<isize>, // inactive tabs: parked whatever their rect
+    peers: Vec<isize>,  // the workspace's windows (a warm-up goes below them all)
+    ghosts: bool,       // scroll_peek > 0: bleed-parked tiles show peek ghosts
 }
 
 impl PlaceMap {
@@ -7471,7 +7618,33 @@ impl PlaceMap {
                 .get(wi)
                 .map(|ws| ws.strip.hidden_tabs(&tiled_windows(ws), ws.focused))
                 .unwrap_or_default(),
+            peers: mon
+                .workspaces
+                .get(wi)
+                .map(|ws| ws.windows.clone())
+                .unwrap_or_default(),
+            ghosts: mgr.cfg.scroll_peek > 0,
         }
+    }
+
+    /// Where cold tile `h` (slot `raw`) warms up, if it parks only for the
+    /// bleed, so its peek ghost would show a blank surface (WARM: every tile
+    /// of a workspace switched back to is cold, and a Chromium app paints
+    /// nothing at a park spot, not even for PrintWindow). Its slot moved
+    /// inside the monitor (clamp_into), border-corrected. Never one
+    /// pinned on top: going below the others would unpin it. Only a
+    /// shown window: a hidden workspace's are laid out unseen.
+    unsafe fn warmup(&self, h: isize, raw: RECT) -> Option<RECT> {
+        let own = self.own?;
+        if !self.ghosts
+            || self.vis(h, raw) != Vis::Bleed
+            || (is_warm(h) && !is_warming(h))
+            || is_topmost(hwnd_from(h))
+            || !IsWindowVisible(hwnd_from(h)).as_bool()
+        {
+            return None;
+        }
+        Some(self.framed(h, clamp_into(raw, own)))
     }
 
     /// Does `h`'s layout slot `raw` go to a park spot? Judged on the raw
@@ -7479,10 +7652,10 @@ impl PlaceMap {
     /// and its invisible edge reaching a neighbour monitor is no bleed: with
     /// outer_gap 0 it would park every edge column of a side-by-side pair.
     fn parks(&self, h: isize, raw: RECT) -> bool {
-        self.vis(h, raw) == Vis::Park
+        matches!(self.vis(h, raw), Vis::Bleed | Vis::Park)
     }
 
-    /// Full, Peek or Park for `h`'s slot `raw` (an inactive tab parks). Off a
+    /// Full, Peek, Bleed or Park for `h`'s slot `raw` (an inactive tab parks). Off a
     /// scrolling monitor every tile is Full.
     fn vis(&self, h: isize, raw: RECT) -> Vis {
         match self.own {
@@ -7492,12 +7665,19 @@ impl PlaceMap {
         }
     }
 
+    /// `r` border-corrected for `h`. A strip's tile keeps its own monitor's
+    /// scale: a slot mostly over a neighbour of another scale is parked, never
+    /// shown there.
+    unsafe fn framed(&self, h: isize, r: RECT) -> RECT {
+        adjust_for_border(hwnd_from(h), r, self.own.unwrap_or(r))
+    }
+
     /// The rect a placement sends `h` for its layout slot `raw`:
     /// border-corrected, then moved to a park spot when it parks, size kept so
     /// coming back is a pure move. Call it after any SW_RESTORE: a maximised
     /// window's border insets differ from a restored one's.
     unsafe fn target(&self, h: isize, raw: RECT) -> RECT {
-        let to = adjust_for_border(hwnd_from(h), raw);
+        let to = self.framed(h, raw);
         match self.own {
             Some(own) if self.parks(h, raw) => park_rect(to, own, &self.all),
             _ => to,
@@ -7547,7 +7727,11 @@ unsafe fn show_focus(mgr: &mut Manager, mi: usize, wi: usize, snap: bool) {
         vertical,
         snap,
     ) {
-        ws.strip.offset = off;
+        if ws.strip.offset != off {
+            ws.strip.offset = off;
+            // Its picture shows the strip where it was.
+            snap_remove(mgr.monitors[mi].hmon, wi);
+        }
     }
 }
 
@@ -7774,6 +7958,11 @@ unsafe fn retile_drop(mgr: &Manager, mi: usize) {
 /// the live frames, so a posted drop rect still in flight costs at most one
 /// drag sample at frame 0.
 unsafe fn retile_monitor_opts(mgr: &Manager, mi: usize, force_instant: bool) {
+    // The layout changed since a slide brought this workspace in: the picture
+    // it came with must not be kept (snap_keep).
+    if let Some(m) = mgr.monitors.get(mi) {
+        snap_remove(m.hmon, m.active);
+    }
     // Every way out without a motion cancels the running one first: a new
     // layout must never remain hidden beneath an obsolete overlay.
     if ANY_DRAG.load(Ordering::Relaxed) || NATIVE_DRAG.load(Ordering::Relaxed) != 0 {
@@ -8038,13 +8227,21 @@ unsafe fn motion_tiles(
         // On no monitor at all = at its park spot (unpark_window's test).
         let parked = MonitorFromRect(&frame, MONITOR_DEFAULTTONULL).0.is_null();
         let from = match (parked, slot) {
+            // Warming up (place_warmup): on screen, but at no place of its own.
+            (false, Some(s)) if is_warming(h) => s,
             (false, _) => frame,
             (true, Some(s)) => s,
             (true, None) => continue,
         };
         let tab_hidden = map.own.is_some() && map.hidden.contains(&h);
-        let Some((a0, a1)) = motion_alphas(parked, from, map.parks(h, raw), tab_hidden, raw, wa)
-        else {
+        let was = match map.own {
+            Some(own) => classify(from, own, &map.others),
+            // Just left scrolling, so the map knows no other monitor: a slot
+            // wholly on screen was a tab's, one hanging off a parked column's.
+            None if rect_contains(&wa, &from) => Vis::Full,
+            None => Vis::Park,
+        };
+        let Some((a0, a1)) = motion_alphas(parked, was, tab_hidden) else {
             continue;
         };
         // On screen it paints, whatever WARM says; only a parked one can be
@@ -8504,6 +8701,16 @@ unsafe fn apply_styles(mgr: &Manager) {
     }
 }
 
+/// The border colour (COLORREF) with the Windows accent at `accent`. Pure.
+fn border_color(cfg: &Config, focused: bool, accent: u32) -> u32 {
+    match cfg.focused_border {
+        _ if !focused => cfg.unfocused_border,
+        Some(own) => own,
+        None if cfg.accent_windows && accent != NO_ACCENT => accent,
+        None => config::DEFAULT_FOCUSED_BORDER,
+    }
+}
+
 /// The DWM border colour alone: style_window's border half, and the whole of
 /// the #19.1 re-assert (reassert_borders), which must not touch the alpha.
 unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
@@ -8512,11 +8719,11 @@ unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
-    let color = COLORREF(if focused {
-        cfg.focused_border
-    } else {
-        cfg.unfocused_border
-    });
+    let color = COLORREF(border_color(
+        cfg,
+        focused,
+        sys_accent(APPS_LIGHT.load(Ordering::Relaxed)),
+    ));
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_BORDER_COLOR,
@@ -8619,7 +8826,7 @@ unsafe fn reassert_borders(mgr: &Manager, windows: &[isize]) {
 unsafe fn center_cursor_on(mgr: &Manager, h: isize) {
     let mut r = RECT::default();
     let r = match tile_slot(mgr, h) {
-        Some((_, Vis::Park)) => return,
+        Some((_, Vis::Bleed | Vis::Park)) => return,
         Some((t, _)) => t,
         None if GetWindowRect(hwnd_from(h), &mut r).is_ok() => r,
         None => return,
@@ -8988,17 +9195,16 @@ unsafe fn assign_existing_windows(mgr: &mut Manager) {
 /// purely a visual overlay, so losing or dropping it never affects windows.
 struct SlideReq {
     // Frozen outgoing workspace, handed over uncopied: the worker hands it back
-    // (SNAP_RETURNS) as `old_ws`'s snapshot when done with it.
-    out_bmp: Bmp,
-    // Frozen incoming workspace (worker frees); None = first visit, no
-    // snapshot: the worker holds the outgoing frame, then reveals.
-    in_bmp: Option<Bmp>,
-    out_rects: Vec<RECT>, // work-area-local rects of the outgoing windows
-    in_rects: Vec<RECT>,  // work-area-local rects of the incoming windows
-    hmon: isize,          // monitor, with `rect` the wallpaper-crop key
-    old_ws: usize,        // workspace `out_bmp` shows: its snapshot key, with hmon
-    rect: RECT,           // work-area rect (overlay geometry)
-    dir: i32,             // +1 = new ws came from the right, -1 from the left
+    // (SNAP_RETURNS) as that workspace's snapshot when done with it.
+    out: SnapReturn,
+    // Frozen incoming workspace. None = no snapshot: the worker holds the
+    // outgoing frame, then reveals, unless the workspace is empty.
+    inc: Option<SnapReturn>,
+    in_empty: bool, // no windows there: it can slide in as the bare wallpaper
+    hmon: isize,    // monitor, with `rect` the wallpaper-crop key
+    rect: RECT,     // work-area rect (overlay geometry)
+    dir: i32,       // +1 = new ws came from the right (below), -1 from the left (above)
+    vertical: bool, // slide along y (workspace_slide_axis = vertical)
     dur_ms: u64,
     mode: WsAnim,              // slide / fade (off never reaches the worker)
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
@@ -9154,9 +9360,9 @@ impl Drop for GlassGuard {
     }
 }
 
-/// Hands the outgoing capture back to the manager when dropped: every exit
-/// path of run_transition, early returns included, where it is still a valid
-/// capture of the workspace just left. Every path deselects it first.
+/// Hands a slide's picture back to the manager when dropped: every exit path
+/// of run_transition, early returns included, where it is still a valid
+/// capture of its workspace. Every path deselects it first.
 struct SnapHome(Option<SnapReturn>);
 impl SnapHome {
     fn raw(&self) -> isize {
@@ -9259,7 +9465,8 @@ fn bmp_delete(h: isize) {
 /// switch. HBITMAPs are GPU-backed DDBs (~no process RAM). The map is touched
 /// only on the manager thread, and every bitmap moves by single-owner
 /// hand-off, never shared (`Bmp`): the incoming image leaves the map through
-/// `snap_take` and the SlideReq carries it to the worker, which frees it; the
+/// `snap_take` and the SlideReq carries it to the worker, which returns it
+/// after the slide (kept only if a held switch still wants it); the
 /// outgoing capture goes to the worker uncopied (no dup_ddb: a full-frame
 /// copy, ~7 ms at 1080p per the ANIM audit, on the manager's pre-switch path)
 /// and comes back through SNAP_RETURNS, which the manager drains into the map.
@@ -9278,11 +9485,11 @@ type SnapMap = HashMap<(isize, usize), Snap>;
 #[derive(Default)]
 struct SnapCache {
     map: SnapMap,
-    /// Per (hmon, ws): the SLIDE_GEN of the one outgoing capture of that
-    /// workspace still out with the worker that should become its snapshot.
-    /// Set when the manager leaves the workspace with a keepable capture;
-    /// removed when it leaves without one, or the snapshot is dropped. A
-    /// returning capture is stored only if it matches, so a late or
+    /// Per (hmon, ws): the SLIDE_GEN of the one picture of that workspace
+    /// still out with the worker that should become its snapshot. Set when the
+    /// manager leaves the workspace with a keepable capture, and for the one a
+    /// slide brings in; removed when it leaves without one, or the snapshot is
+    /// dropped. A returning capture is stored only if it matches, so a late or
     /// superseded one (a newer departure since, an overlay in the capture, a
     /// reload or display change: snap_clear empties this) can never land as
     /// a stale snapshot after the fact.
@@ -9290,7 +9497,7 @@ struct SnapCache {
 }
 static SNAP: Mutex<Option<SnapCache>> = Mutex::new(None);
 
-/// An outgoing capture handed back to the manager: by the worker once its
+/// A slide's picture handed back to the manager: by the worker once its
 /// slide is done with it (every exit path, see SnapHome), or by the manager
 /// itself for a request that never reached the worker.
 struct SnapReturn {
@@ -9326,7 +9533,7 @@ fn snap_take_from(
 /// workspace: ownership moves to the caller, no copy. Only called for a
 /// workspace about to become active, whose snapshot is re-created from the
 /// outgoing capture when it is next left.
-unsafe fn snap_take(hmon: isize, ws: usize, w: i32, h: i32) -> Option<(Bmp, Vec<RECT>)> {
+unsafe fn snap_take(hmon: isize, ws: usize, w: i32, h: i32) -> Option<Snap> {
     let mut wrong_size = None;
     let got = SNAP
         .lock()
@@ -9334,7 +9541,7 @@ unsafe fn snap_take(hmon: isize, ws: usize, w: i32, h: i32) -> Option<(Bmp, Vec<
         .as_mut()
         .and_then(|c| snap_take_from(&mut c.map, (hmon, ws), w, h, |b| wrong_size = Some(b)));
     drop(wrong_size); // freed after the lock is released
-    got.map(|s| (s.bmp, s.rects))
+    got
 }
 
 /// Remove `key`'s snapshot from `map`, handing its bitmap to `free` (the caller
@@ -9368,7 +9575,8 @@ unsafe fn snap_remove(hmon: isize, ws: usize) -> bool {
 /// The manager is leaving (hmon, ws) with outgoing capture `gen`, handed to
 /// the worker: that capture, once back, is ws's snapshot. Any entry stored
 /// before this departure predates the visit just ending, so it goes now; an
-/// older capture still out with the worker no longer matches `newest`.
+/// older capture still out with the worker no longer matches `newest`. Also
+/// called for the workspace a slide brings in, with that slide's gen.
 unsafe fn snap_keep(hmon: isize, ws: usize, gen: u64) {
     let old = {
         // get_or_insert, not as_mut: the first switch after startup or a
@@ -9395,7 +9603,7 @@ fn snap_apply_returns(cache: &mut SnapCache, rets: Vec<SnapReturn>, dead: &mut V
     }
 }
 
-/// Hand an outgoing capture back to the manager. The bitmap must already be
+/// Hand a slide's picture back to the manager. The bitmap must already be
 /// deselected; the flush then makes the GDI batch that drew it visible to the
 /// thread that selects it next (GdiFlush docs, objects shared across threads).
 fn snap_return(ret: SnapReturn) {
@@ -9977,19 +10185,8 @@ fn wallpaper_capture_worker() {
 /// outgoing capture when it is next left. Manager thread, no GDI on the
 /// bitmaps here, so nothing to flush.
 fn slide_rehome(req: SlideReq) {
-    let w = req.rect.right - req.rect.left;
-    let h = req.rect.bottom - req.rect.top;
-    SNAP_RETURNS.lock().unwrap().push(SnapReturn {
-        key: (req.hmon, req.old_ws),
-        gen: req.gen,
-        snap: Snap {
-            bmp: req.out_bmp,
-            rects: req.out_rects,
-            w,
-            h,
-        },
-    });
-    // req.in_bmp drops here, after the lock.
+    SNAP_RETURNS.lock().unwrap().push(req.out);
+    // req.inc drops here, after the lock.
 }
 
 /// Hand a slide to the transition thread, replacing any request it hasn't
@@ -10070,9 +10267,8 @@ enum MotionRole {
 /// what a thumbnail shows) now and at the end, in screen coordinates. Either
 /// may lie outside the overlay: a column scrolling in or out is clipped by
 /// its edge. `a0` / `a1` = visibility at the start / end, 0 for an end that
-/// is hidden although its rect is inside the overlay (an inactive tab, a
-/// column parked for bleeding onto another monitor), so it fades instead of
-/// popping. `d0` / `d1` = its layered dim (unfocused_opacity) at the start /
+/// is hidden although its rect is inside the overlay (an inactive tab), so
+/// it fades instead of popping (motion_alphas). `d0` / `d1` = its layered dim (unfocused_opacity) at the start /
 /// end: a thumbnail leaves its source's layered alpha out (measured), so the
 /// motion applies it. Kept apart from a0/a1: a dim change alone is no
 /// motion (motion_changes). `slot_same` = a tile whose slot (LAST_SLOT) is
@@ -10466,17 +10662,17 @@ fn motion_order(items: &mut Vec<MotionItem>, rank: &[usize]) {
     }
 }
 
-/// Each item's place in the real z-order (0 = the top; usize::MAX = not
+/// Each window's place in the real z-order (0 = the top; usize::MAX = not
 /// found), from one walk of the top-level windows. No messages.
-unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
-    let mut rank = vec![usize::MAX; items.len()];
-    let mut left = items.len();
+unsafe fn z_ranks(wins: &[isize]) -> Vec<usize> {
+    let mut rank = vec![usize::MAX; wins.len()];
+    let mut left = wins.len();
     let mut w = GetTopWindow(None).ok();
     let mut z = 0;
     // Bounded: a GetWindow walk can loop while windows re-raise themselves
     // (MSDN). Far above any real top-level count; unreached = the bottom.
     while let Some(h) = w.filter(|_| left > 0 && z < 4096) {
-        if let Some(i) = items.iter().position(|it| it.hwnd == h.0 as isize) {
+        if let Some(i) = wins.iter().position(|&x| x == h.0 as isize) {
             rank[i] = z;
             left -= 1;
         }
@@ -10487,30 +10683,19 @@ unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
 }
 
 /// Start and end opacity of a tile, or None for one never shown (an inactive
-/// tab before and after). An end is hidden (0) when it is an inactive tab, or
-/// parked although its rect overlaps the work area `wa` (bled onto another
-/// monitor): it fades instead of popping. A column scrolling off or on stays
-/// opaque and is clipped by the overlay's edge. `parked` = the window is at a
-/// park spot now, so `from` is its last slot rather than its real rect.
-fn motion_alphas(
-    parked: bool,
-    from: RECT,
-    parks: bool,
-    tab_hidden: bool,
-    to: RECT,
-    wa: RECT,
-) -> Option<(u8, u8)> {
+/// tab before and after). An end is hidden (0) when it is an inactive tab: the
+/// old tab fades out in place, the new one in. A window parked now (`parked`)
+/// although its last slot (`was`) shows was one. A column scrolling off or on
+/// stays opaque and is clipped by the overlay's edge, and so does one parked
+/// for bleeding onto another monitor (Vis::Bleed): its sliver shows as a peek
+/// ghost, so it slides in from the edge instead of fading in (#59).
+fn motion_alphas(parked: bool, was: Vis, tab_hidden: bool) -> Option<(u8, u8)> {
     if parked && tab_hidden {
         return None;
     }
-    let shows = |r: RECT| rects_overlap(&r, &wa);
-    let a0 = if parked && shows(from) { 0 } else { 255 };
-    let a1 = if tab_hidden || (parks && shows(to)) {
-        0
-    } else {
-        255
-    };
-    (a0 != 0 || a1 != 0).then_some((a0, a1))
+    let was_tab = parked && matches!(was, Vis::Full | Vis::Peek);
+    let alpha = |hidden: bool| if hidden { 0 } else { 255 };
+    Some((alpha(was_tab), alpha(tab_hidden)))
 }
 
 /// Shadow opacity `d` px out from an item's edge for reach `r`: SHADOW_ALPHA
@@ -11151,7 +11336,8 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
     let snapdc = CreateCompatibleDC(odc);
     // Stacked as the screen is (thumbnails stack in registration order),
     // read here, before the manager places anything.
-    let rank = z_ranks(&req.items);
+    let hwnds: Vec<isize> = req.items.iter().map(|it| it.hwnd).collect();
+    let rank = z_ranks(&hwnds);
     motion_order(&mut req.items, &rank);
     // Registered while the overlay is still hidden; frame 0's properties
     // make them visible, and they appear with it.
@@ -11539,7 +11725,7 @@ unsafe fn cold_request(mgr: &Manager) {
                 continue;
             };
             for &h in ws.windows.iter().filter(|h| !ws.floating.contains(h)) {
-                if warm.as_ref().is_some_and(|w| w.contains(&h)) {
+                if warm.as_ref().is_some_and(|w| w.contains_key(&h)) {
                     continue;
                 }
                 if let (Some(&r), Some(&s)) = (sent.get(&h), slots.get(&h)) {
@@ -11740,14 +11926,14 @@ const COVER_HOLD_MS: u64 = 48;
 /// onto an adjacent monitor; everything is GDI blits the eye sees as one motion.
 /// Both snapshots are screen BitBlts (gaps/dimming baked in) so the reveal at the
 /// end is pixel-identical to the real windows already placed underneath. The
-/// worker frees the incoming bitmap and hands the outgoing one back to the
-/// manager (SnapHome). When `in_bmp` is None (first visit to the destination,
-/// no cached snapshot) the overlay instead HOLDS the outgoing frame for
-/// `COVER_HOLD_MS` to cover the switch + first paint, then reveals. The
-/// wallpaper crop, when one is used, stays owned by `wpc`.
+/// worker hands both bitmaps back to the manager (SnapHome). With no incoming
+/// one (first visit to the destination, no cached snapshot) the overlay instead
+/// HOLDS the outgoing frame for `COVER_HOLD_MS` to cover the switch + first
+/// paint, then reveals. The wallpaper crop, when one is used, stays owned by
+/// `wpc`.
 unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let mut probe = Probe::start("slide");
-    probe.note(format_args!("first_visit={}", req.in_bmp.is_none()));
+    probe.note(format_args!("first_visit={}", req.inc.is_none()));
     if let Some(q) = req.queued {
         probe.note(format_args!("pickup={}us", q.elapsed().as_micros()));
     }
@@ -11755,21 +11941,12 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let w = full.right - full.left;
     let h = full.bottom - full.top;
     let k = req.gen;
-    // From here on, every return hands `out` back; `req.in_bmp` drops with
-    // `req`. Both are deselected on every path before that.
-    let home = SnapHome(Some(SnapReturn {
-        key: (req.hmon, req.old_ws),
-        gen: k,
-        snap: Snap {
-            bmp: req.out_bmp,
-            rects: req.out_rects,
-            w,
-            h,
-        },
-    }));
-    let out_raw = home.raw();
-    let out_rects = home.rects();
-    let in_raw = req.in_bmp.as_ref().map_or(0, Bmp::raw);
+    // From here on, every return hands both back. Both are deselected on every
+    // path before that.
+    let home = SnapHome(Some(req.out));
+    let mut in_home = SnapHome(req.inc);
+    let (out_raw, in_raw) = (home.raw(), in_home.raw());
+    let (out_rects, in_rects) = (home.rects(), in_home.rects());
     if w <= 0 || h <= 0 {
         signal_slide_overlay_up(k, false); // unblock the manager (no overlay this time)
         return;
@@ -11789,16 +11966,18 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // switch + the destination's first paint happen underneath it, hidden, then
     // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
-    let have_incoming = in_raw != 0;
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
     // captures, so neither touches it. It comes ready-made from the capture
     // thread, never rendered here: this used to be a PrintWindow right here,
     // squarely on the manager's critical path, since the manager waits for our
     // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
-    let wants_wp = slide_wants_wallpaper(req.mode, have_incoming);
+    let wants_wp = slide_wants_wallpaper(req.mode, in_raw != 0 || req.in_empty);
     let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
     probe.mark("wallpaper");
+    // An empty destination with no picture slides in as the bare wallpaper (no
+    // window rects, so `indc` is never read); without a crop it covers.
+    let have_incoming = in_raw != 0 || wp != 0;
     if wants_wp && wp == 0 {
         probe.note(format_args!("no-wallpaper=flat"));
     }
@@ -11848,7 +12027,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // wallpaper capture + window rects; if that wallpaper differs even slightly
     // from the live DWM-composited desktop (acrylic/transparency, sub-pixel
     // crop), the gaps flash on raise. So frame 0 is the EXACT live screen
-    // capture (`out_bmp`, grabbed by `capture_monitor` a moment ago), presented
+    // capture (`req.out`, grabbed by `capture_monitor` a moment ago), presented
     // straight from outdc to the window: a guaranteed match, and one full-frame
     // blit before the signal instead of two (there is no back-buffer hop; the
     // back buffer does not exist yet). The wallpaper-composited path only
@@ -11940,51 +12119,44 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         None
     };
 
-    // Compose one frame into the back buffer at horizontal offset `off`. With a
-    // wallpaper backdrop, the still wallpaper is laid down first and only the
-    // window rects are blitted on top (sliding), so the gaps stay put. Without
-    // one (capture failed) it falls back to a flat full-frame filmstrip.
+    // Compose one frame into the back buffer at offset `off` along the slide's
+    // axis (x, or y for workspace_slide_axis = vertical). With a wallpaper
+    // backdrop, the still wallpaper is laid down first and only the window
+    // rects are blitted on top (sliding), so the gaps stay put. Without one
+    // (capture failed) it falls back to a flat full-frame filmstrip.
+    let span = if req.vertical { h } else { w };
+    let at = |off: i32| if req.vertical { (0, off) } else { (off, 0) };
     let compose = |off: i32| {
         if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
-            for r in out_rects {
+        }
+        let ins = at(off + req.dir * span);
+        for (src, rects, (dx, dy)) in [(outdc, out_rects, at(off)), (indc, in_rects, ins)] {
+            if wp == 0 {
+                let _ = BitBlt(backdc, dx, dy, w, h, src, 0, 0, SRCCOPY);
+                continue;
+            }
+            for r in rects {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                 let _ = BitBlt(
                     backdc,
-                    r.left + off,
-                    r.top,
+                    r.left + dx,
+                    r.top + dy,
                     rw,
                     rh,
-                    outdc,
+                    src,
                     r.left,
                     r.top,
                     SRCCOPY,
                 );
             }
-            for r in &req.in_rects {
-                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-                let _ = BitBlt(
-                    backdc,
-                    r.left + off + req.dir * w,
-                    r.top,
-                    rw,
-                    rh,
-                    indc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-            }
-        } else {
-            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
-            let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
         }
     };
 
-    // The new ws came from the `dir` side, so the outgoing leaves the opposite
-    // way; the incoming sits in the adjacent filmstrip slot (off + dir*w) and is
-    // contiguous with it (no seam).
-    let target = -req.dir * w;
+    // The new ws came from the `dir` side (right, or below when vertical), so
+    // the outgoing leaves the opposite way; the incoming sits in the adjacent
+    // filmstrip slot (off + dir*span) and is contiguous with it (no seam).
+    let target = -req.dir * span;
     let dur = req.dur_ms.max(1) as f64;
     // Timer pacing for iterations that present nothing (see the loop's end).
     let frame_dur = std::time::Duration::from_micros(8_333);
@@ -12161,11 +12333,15 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let _ = DeleteDC(outdc);
     let _ = DeleteDC(wpdc);
     ReleaseDC(overlay, odc);
-    // Both deselected: `out` back to the manager now rather than after the
-    // DwmFlush, `in` freed (it was the destination's snapshot, re-created
-    // from the outgoing capture when that workspace is next left).
+    // Both deselected: back to the manager now rather than after the DwmFlush.
+    // The incoming one only if a switch came back under this slide (`held` in
+    // switch_monitor_workspace): otherwise its workspace is on screen now, and
+    // is captured afresh when it is next left.
     drop(home);
-    drop(req.in_bmp);
+    if holds == 0 {
+        in_home.0 = None;
+    }
+    drop(in_home);
     // Sync the reveal to a DWM composition pass. The real windows were placed
     // (and styled) under the overlay long ago, but tearing the overlay down
     // off-vblank can expose a frame before DWM has recomposited them — the
@@ -12387,6 +12563,14 @@ unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) ->
             GetWindowRect(hwnd_from(hwin), &mut r).ok()?;
             clip_local(r, origin, w, h)
         })
+        // The slivers of parked columns (peek ghosts) are Astur's own windows.
+        .chain(
+            GHOST_SNAPSHOT
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|g| clip_local(g.rect, origin, w, h)),
+        )
         .collect()
 }
 
@@ -12503,24 +12687,32 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // one it briefly holds the outgoing frame to cover the switch + first paint,
     // then reveals. Either way the destination never flashes its background
     // before it repaints.
-    if let Some(out) = out {
-        let out_rects = ws_window_rects(mgr, mi, old, full);
+    if let Some(bmp) = out {
+        let k = SLIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let out = SnapReturn {
+            key: (hmon, old),
+            gen: k,
+            snap: Snap {
+                bmp,
+                rects: ws_window_rects(mgr, mi, old, full),
+                w,
+                h,
+            },
+        };
         // TAKE, not copy (and `out` goes over uncopied too): each full-frame
         // dup_ddb (7 ms at 1080p per the ANIM audit) came off the manager's
         // pre-switch path. `n` becomes active now
         // and its snapshot is re-created from the outgoing capture when it is
         // next left, so removing it loses nothing. The same holds if
         // dispatch_slide supersedes this request and frees it unplayed.
-        let (in_bmp, in_rects) = match snap_take(hmon, n, w, h) {
-            Some((b, r)) => (Some(b), r),
-            None => (None, Vec::new()), // first visit: cover-and-reveal, no slide image
-        };
+        let inc = snap_take(hmon, n, w, h).map(|snap| SnapReturn {
+            key: (hmon, n),
+            gen: k,
+            snap,
+        });
         // Both bitmaps are selected on the worker thread next: flush this
         // thread's GDI batch first (GdiFlush docs, objects shared across threads).
         let _ = GdiFlush();
-        // The worker takes its still wallpaper backdrop from the capture
-        // thread's cache (flat filmstrip when none is current).
-        let k = SLIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         // Decide `old`'s snapshot before the capture can come back. Never an
         // image that may hold one of our overlays (a mid-slide or mid-glide
         // frame): it would slide in as `old` next time, so that drops the
@@ -12531,15 +12723,21 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         } else {
             snap_keep(hmon, old, k);
         }
+        // `n`'s picture too, for a switch that comes back while this slide is
+        // on the glass (`held`): it captures nothing, and `n` was on screen only
+        // for the moment since. Any other way out of `n` replaces it, and
+        // whatever changes `n` meanwhile disowns it (snap_remove, snap_clear).
+        snap_keep(hmon, n, k);
+        // The worker takes its still wallpaper backdrop from the capture
+        // thread's cache (flat filmstrip when none is current).
         dispatch_slide(SlideReq {
-            out_bmp: out,
-            in_bmp,
-            out_rects,
-            in_rects,
+            out,
+            inc,
+            in_empty: mgr.monitors[mi].workspaces[n].windows.is_empty(),
             hmon,
-            old_ws: old,
             rect: full,
             dir,
+            vertical: mgr.cfg.workspace_slide_axis == "vertical",
             // Floor the duration so a full-monitor push is never too steppy. Fade
             // has no positional steppiness, so it can use the raw configured ms.
             dur_ms: if mode == WsAnim::Fade {
@@ -12573,16 +12771,6 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     probe.mark("plain");
     queue_workspace_wallpaper(mgr, mi, n);
     queue_manager_state(mgr);
-
-    // A captured switch settled `old`'s snapshot before its dispatch (the
-    // capture comes back from the worker and is kept then). First visit to a
-    // ws has no snapshot, so its first entry is a cover-hold, not a slide. A
-    // held switch captured nothing, so `old`'s previous snapshot predates this
-    // visit, which may have changed it: drop it.
-    if held.is_some() {
-        let dropped = snap_remove(hmon, old);
-        probe.note(format_args!("nostore=held snap_removed={dropped}"));
-    }
 
     // Resolve the new workspace's focus, then style every window to its resting
     // opacity/border NOW. This is what stops the reveal from popping in at 100%
@@ -13396,6 +13584,8 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
                     focus_window(f);
                 }
             }
+        } else {
+            snap_remove(mgr.monitors[mi].hmon, wi); // still shows the window
         }
     }
 }
@@ -13559,6 +13749,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         SUPPRESS.store(true, Ordering::Relaxed);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         SUPPRESS.store(false, Ordering::Relaxed);
+                        snap_remove(mgr.monitors[mi].hmon, wi); // without the window
                     }
                 }
                 None => {
@@ -13722,6 +13913,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 process(mgr, Cmd::ActivateWindow(h));
             }
         }
+        Cmd::WarmupDone(h) => warmup_done(mgr, h),
         Cmd::FocusMouse(h) => {
             // Queued before a programmatic focus change (a switch, keyboard
             // focus) but processed after it: the poll's own settle check ran
@@ -14071,11 +14263,11 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             if !to_shown {
                 switch_monitor_workspace(mgr, to_mi, to_local);
+                // Any picture of either workspace, the capture the switch just
+                // took included, is from before the move: never slide it in.
+                snap_remove(mgr.monitors[from_mi].hmon, from_a);
+                snap_remove(mgr.monitors[to_mi].hmon, to_local);
                 if !reflow_now {
-                    // The capture the switch just took of from_a (its snapshot
-                    // once the worker hands it back) still shows h in its old
-                    // slot: never slide that in. Then lay out what is left.
-                    snap_remove(mgr.monitors[from_mi].hmon, from_a);
                     place_hidden_workspace(mgr, from_mi, from_a);
                 }
             } else {
@@ -14151,6 +14343,8 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // its top). Cleared here too, before any title is read, so a rename
         // from now on queues exactly one more refresh.
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
+        // All of it is the loop's tail: the border pass and update_bar.
+        Cmd::AccentChanged => {}
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -14450,7 +14644,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 if let Some((mut slot, _)) = tile_slot(mgr, h) {
                     let (tile, v) = mgr.strip_tile(mi, wi);
                     let tr = |r: RECT| if v { transpose(r) } else { r };
-                    let placed = tr(adjust_for_border(hwnd_from(h), slot));
+                    let placed = tr(PlaceMap::new(mgr, mi, wi).framed(h, slot));
                     let tiled = tiled_windows(&mgr.monitors[mi].workspaces[wi]);
                     if v {
                         // strip_layout_v cuts a tabbed row's bar off the
@@ -14511,7 +14705,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         // The hook's rect has the invisible borders: take
                         // off the insets the slot was placed with.
                         Some(r) => {
-                            let a = adjust_for_border(hwnd_from(h), slot);
+                            let a = PlaceMap::new(mgr, mi, wi).framed(h, slot);
                             RECT {
                                 left: r.left + slot.left - a.left,
                                 top: r.top + slot.top - a.top,
@@ -15875,7 +16069,7 @@ fn stats_wake() {
     STATS_WAKE.1.notify_one();
 }
 
-/// Sleep up to `timeout`, or until the bar queues a volume change.
+/// Sleep up to `timeout`, or until the bar queues a volume change or a reload.
 fn stats_wait(timeout: std::time::Duration) {
     let guard = STATS_WAKE.0.lock().unwrap();
     let (mut pending, _) = STATS_WAKE
@@ -16000,7 +16194,8 @@ fn stats_worker() {
         }
         if !STATS_ON.load(Ordering::Relaxed) {
             prev_net = None;
-            next_poll = now + std::time::Duration::from_millis(500);
+            // apply_bar_statics wakes it; the timeout is only a backstop.
+            stats_wait(std::time::Duration::from_secs(60));
             continue;
         }
         unsafe {
@@ -18846,8 +19041,8 @@ fn tab_bar_slots(
         };
         if bar.right > bar.left
             && bar.bottom > bar.top
-            && map.vis(col[active], tile) != Vis::Park
-            && classify(bar, own, &map.others) != Vis::Park
+            && !map.parks(col[active], tile)
+            && matches!(classify(bar, own, &map.others), Vis::Full | Vis::Peek)
         {
             slots.push((ci, bar, active));
         }
@@ -18926,17 +19121,21 @@ unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
     bars
 }
 
-/// Hand the tab bars to the main thread, after every command and at
-/// startup: stored only when they changed, and one WM_TAB_BARS however many
-/// publishes land before the main thread gets to it (it reads the latest).
+/// Hand the tab bars to the main thread, after every command and at startup.
 unsafe fn tab_bars_publish(mgr: &Manager) {
-    let bars = tab_bars_build(mgr);
+    strip_publish(&TAB_SNAPSHOT, tab_bars_build(mgr));
+}
+
+/// Hand new tab bars or peek ghosts to the main thread: stored only when they
+/// changed, and one WM_TAB_BARS however many publishes land before the main
+/// thread gets to it (it reads the latest).
+unsafe fn strip_publish<T: PartialEq>(snap: &Mutex<T>, new: T) {
     {
-        let mut snap = TAB_SNAPSHOT.lock().unwrap();
-        if *snap == bars {
+        let mut snap = snap.lock().unwrap();
+        if *snap == new {
             return;
         }
-        *snap = bars;
+        *snap = new;
     }
     // SeqCst pairs with tab_bars_sync's clear-then-read (see there).
     if TAB_SYNC_PENDING.swap(true, Ordering::SeqCst) {
@@ -18945,8 +19144,8 @@ unsafe fn tab_bars_publish(mgr: &Manager) {
     let marker = MARKER_HWND.load(Ordering::Relaxed);
     if marker == 0 || PostMessageW(hwnd_from(marker), WM_TAB_BARS, WPARAM(0), LPARAM(0)).is_err() {
         TAB_SYNC_PENDING.store(false, Ordering::SeqCst);
-        // Cosmetic only: the bars stay one change behind until the next one.
-        log_error!("tab bar update dropped: could not post to the main thread");
+        // Cosmetic only: one change behind until the next one.
+        log_error!("tab bar or peek ghost update dropped: could not post to the main thread");
     }
 }
 
@@ -18986,19 +19185,26 @@ fn tab_at(x: i32, n: usize, w: i32) -> Option<usize> {
 
 /// Where a tab bar goes in the z-order: right above its column's shown tab,
 /// so whatever is stacked over the column (a floating window, a fullscreen
-/// app) stays over its bar too. HWND_TOP when the tab tops the normal band:
-/// the window above it is then topmost, and a window placed among the
+/// app) stays over its bar too. A peek ghost sits above its owner the same
+/// way, where the real sliver would be. HWND_TOP when the tab tops the normal
+/// band: the window above it is then topmost, and a window placed among the
 /// topmost ones can become topmost itself. None: it is there already.
 unsafe fn tab_z_after(shown: isize, bar: isize) -> Option<HWND> {
     match GetWindow(hwnd_from(shown), GW_HWNDPREV) {
         Ok(a) if a.0 as isize == bar => None,
-        Ok(a)
-            if !a.0.is_null()
-                && GetWindowLongPtrW(a, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 =>
-        {
-            Some(a)
-        }
+        Ok(a) if !a.0.is_null() && !is_topmost(a) => Some(a),
         _ => Some(HWND_TOP),
+    }
+}
+
+/// Show Astur's own window `h` at `r`, right below `after` in the z-order
+/// (None: where it is). A refused insert-after (that window just went away)
+/// must not leave it where it was: it is placed without the z-order then.
+unsafe fn place_own(h: HWND, after: Option<HWND>, r: RECT) {
+    let (w, ht) = (r.right - r.left, r.bottom - r.top);
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if after.is_none_or(|a| SetWindowPos(h, a, r.left, r.top, w, ht, flags).is_err()) {
+        let _ = SetWindowPos(h, None, r.left, r.top, w, ht, flags | SWP_NOZORDER);
     }
 }
 
@@ -19125,25 +19331,7 @@ unsafe fn tab_bars_sync() {
             continue;
         }
         if moved {
-            let (w, ht) = (r.right - r.left, r.bottom - r.top);
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let (after, z) = match tab_z_after(shown, h) {
-                Some(a) => (a, SET_WINDOW_POS_FLAGS(0)),
-                None => (HWND::default(), SWP_NOZORDER),
-            };
-            // A refused insert-after (that window just went away) must not
-            // leave the bar where it was: place it without the z-order.
-            if SetWindowPos(hb, after, r.left, r.top, w, ht, flags | z).is_err() {
-                let _ = SetWindowPos(
-                    hb,
-                    HWND::default(),
-                    r.left,
-                    r.top,
-                    w,
-                    ht,
-                    flags | SWP_NOZORDER,
-                );
-            }
+            place_own(hb, tab_z_after(shown, h), r);
         }
         if repaint {
             let _ = InvalidateRect(hb, None, BOOL(0));
@@ -19320,6 +19508,200 @@ unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             LRESULT(0)
         }
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+// =========================================================================
+// Peek ghosts (scrolling layout, #57)
+// =========================================================================
+//
+// A column that would peek past its monitor's edge parks instead when the
+// overhang lands on a neighbouring monitor (layout::classify: a strip never
+// bleeds onto a neighbour). Its sliver went missing with it: with a monitor
+// to the right, the next column never showed at the right edge, while the
+// left edge (no monitor there) showed its sliver. A ghost puts the sliver
+// back without the bleed: an Astur window (class `astur_peek`) over the
+// sliver's on-screen part, showing that part of the parked window as a live
+// DWM thumbnail. The manager builds them after every command
+// (strip_after_command); the main thread owns the windows and makes them
+// match (peek_ghosts_sync), the same split as the tab bars. Cosmetic: no
+// placement reads them, and a lost update leaves a stale ghost, never a
+// misplaced window. Only a warm window gets one: a cold parked surface is
+// blank (WARM), so a cold one first warms up on screen under its ghost
+// (place_warmup). A click on a ghost is a sliver click (Cmd::PeekClick).
+
+/// One ghost, built by the manager.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GhostData {
+    owner: isize, // the parked tile it shows
+    rect: RECT,   // physical screen rect: the sliver's on-screen part
+    src: RECT,    // the same part in the owner's window coordinates (its thumbnail source)
+    alpha: u8,    // the unfocused dimming the real sliver would have
+}
+
+/// The manager's latest ghosts, read by peek_ghosts_sync.
+static GHOST_SNAPSHOT: Mutex<Vec<GhostData>> = Mutex::new(Vec::new());
+
+/// A ghost window, its thumbnail and what it shows (None: not placed yet).
+struct GhostWin {
+    hwnd: isize,
+    thumb: isize, // HTHUMBNAIL of `owner` on `hwnd`
+    owner: isize,
+    data: Option<GhostData>,
+}
+/// The live ghosts. Main thread only, and never held across a window call.
+static GHOST_WINS: Mutex<Vec<GhostWin>> = Mutex::new(Vec::new());
+
+/// The ghost of tile `h` (slot `raw`, Vis::Bleed), if its surface holds a
+/// frame (warm).
+unsafe fn ghost_for(map: &PlaceMap, h: isize, raw: RECT, alpha: u8) -> Option<GhostData> {
+    let own = map.own?;
+    if !is_warm(h) {
+        return None;
+    }
+    let rect = RECT {
+        left: raw.left.max(own.left),
+        top: raw.top.max(own.top),
+        right: raw.right.min(own.right),
+        bottom: raw.bottom.min(own.bottom),
+    };
+    // The window's rect around its visible frame `raw` (the invisible resize
+    // borders), wherever it is parked: the thumbnail source is in window
+    // coordinates.
+    let win = map.framed(h, raw);
+    Some(GhostData {
+        owner: h,
+        rect,
+        src: rect_offset(rect, -win.left, -win.top),
+        alpha,
+    })
+}
+
+/// A fresh ghost window with `owner`'s thumbnail registered on it, hidden
+/// until placed. NOACTIVATE + TOOLWINDOW like a tab bar: no focus, no
+/// taskbar or Alt+Tab entry. None if either step fails.
+unsafe fn ghost_create(owner: isize) -> Option<GhostWin> {
+    let hinst = HINSTANCE(BAR_HINST.load(Ordering::Relaxed) as *mut c_void);
+    // Layered one step short of opaque: Chromium's occlusion tracking then
+    // does not count the ghost as covering what is under it, and a tile
+    // warming up there (place_warmup) paints. The 1/255 showing through is
+    // invisible.
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        w!("astur_peek"),
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .ok()?;
+    if SetLayeredWindowAttributes(h, COLORREF(0), 254, LWA_ALPHA).is_err() {
+        let _ = DestroyWindow(h);
+        return None;
+    }
+    let Ok(thumb) = DwmRegisterThumbnail(h, hwnd_from(owner)) else {
+        let _ = DestroyWindow(h);
+        return None;
+    };
+    // For the click (ghost_wndproc).
+    SetWindowLongPtrW(h, GWLP_USERDATA, owner);
+    Some(GhostWin {
+        hwnd: h.0 as isize,
+        thumb,
+        owner,
+        data: None,
+    })
+}
+
+/// Point `g`'s thumbnail at `d.src` and put its window on `d.rect`, right
+/// above its owner in the z-order. False if the thumbnail is gone (its source
+/// destroyed).
+unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
+    let (w, ht) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION
+            | DWM_TNP_RECTSOURCE
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_OPACITY
+            | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: ht,
+        },
+        rcSource: d.src,
+        opacity: 255,
+        fVisible: BOOL(1),
+        fSourceClientAreaOnly: BOOL(0),
+    };
+    if DwmUpdateThumbnailProperties(g.thumb, &props).is_err() {
+        return false;
+    }
+    let hg = hwnd_from(g.hwnd);
+    // The dimming on the window, not the thumbnail: under that is the class's
+    // black, not the wallpaper a dimmed tile shows. 254: see ghost_create.
+    let _ = SetLayeredWindowAttributes(hg, COLORREF(0), d.alpha.min(254), LWA_ALPHA);
+    place_own(hg, tab_z_after(d.owner, g.hwnd), d.rect);
+    true
+}
+
+unsafe fn ghost_destroy(g: GhostWin) {
+    let _ = DwmUnregisterThumbnail(g.thumb);
+    let _ = DestroyWindow(hwnd_from(g.hwnd));
+}
+
+/// Main thread (WM_TAB_BARS): make the ghost windows match GHOST_SNAPSHOT.
+/// A ghost keeps its window while its owner keeps a ghost;
+/// the rest are destroyed, so no ghost outlives its bleed (scrolled, moved,
+/// closed, workspace hidden, layout or tiling off).
+unsafe fn peek_ghosts_sync() {
+    let new = GHOST_SNAPSHOT.lock().unwrap().clone();
+    let mut old: Vec<GhostWin> = std::mem::take(&mut *GHOST_WINS.lock().unwrap());
+    let mut live = Vec::new();
+    for d in new {
+        let g = match old.iter().position(|g| g.owner == d.owner) {
+            Some(i) => Some(old.swap_remove(i)),
+            None => ghost_create(d.owner),
+        };
+        // Left out until the ghosts change again or a tab bar syncs.
+        let Some(mut g) = g else {
+            log_debug!("peek ghost of {:#x} left out", d.owner);
+            continue;
+        };
+        if g.data != Some(d) {
+            if !ghost_place(&g, &d) {
+                ghost_destroy(g);
+                continue;
+            }
+            g.data = Some(d);
+        }
+        live.push(g);
+    }
+    for g in old {
+        ghost_destroy(g);
+    }
+    *GHOST_WINS.lock().unwrap() = live;
+}
+
+unsafe extern "system" fn ghost_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        // The sliver click: reveal the column, as on a real sliver.
+        WM_LBUTTONDOWN => {
+            let owner = GetWindowLongPtrW(h, GWLP_USERDATA);
+            if owner != 0 {
+                push_cmd(Cmd::PeekClick(owner));
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => close_to_marker(),
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
@@ -19596,6 +19978,9 @@ fn bar_shows(cfg: &Config, w: &str) -> bool {
 /// Push the config values the bar paint path and stats worker read from atomics
 /// (so they need no Config in hand). Call at startup and on every reload.
 fn apply_bar_statics(cfg: &Config) {
+    // The config watcher and rsb_give_up both call this: one at a time.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
     BAR_HEIGHT.store(
         if legacy_bar(cfg) {
             cfg.bar_height as isize
@@ -19621,16 +20006,16 @@ fn apply_bar_statics(cfg: &Config) {
     NET_ON.store(cfg.bar_show_net, Ordering::Relaxed);
     VOL_ON.store(cfg.bar_show_volume, Ordering::Relaxed);
     MEDIA_ON.store(cfg.media_enabled && cfg.bar_show_media, Ordering::Relaxed);
+    let listed = |w: &str| bar_shows(cfg, w);
     STATS_ON.store(
-        cfg.bar_show_cpu
-            || cfg.bar_show_mem
-            || cfg.bar_show_battery
-            || cfg.bar_show_net
-            || cfg.bar_show_volume
-            || (cfg.media_enabled && cfg.bar_show_media),
+        (cfg.bar_show_cpu && listed("cpu"))
+            || (cfg.bar_show_mem && listed("mem"))
+            || (cfg.bar_show_battery && listed("battery"))
+            || (cfg.bar_show_net && listed("net"))
+            || (cfg.bar_show_volume && listed("volume"))
+            || (cfg.media_enabled && cfg.bar_show_media && listed("media")),
         Ordering::Relaxed,
     );
-    let listed = |w: &str| bar_shows(cfg, w);
     DISK_ON.store(listed("disk"), Ordering::Relaxed);
     KBD_ON.store(listed("keyboard"), Ordering::Relaxed);
     *DISK_ROOT.lock().unwrap() = cfg.bar_disk_drive.clone();
@@ -19652,6 +20037,7 @@ fn apply_bar_statics(cfg: &Config) {
     );
     *SLOW_WAKE.0.lock().unwrap() = true;
     SLOW_WAKE.1.notify_one();
+    stats_wake();
 }
 
 /// Startup config load. A file that exists but cannot be read is usually an
@@ -19851,7 +20237,7 @@ fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
 /// config takes effect without restarting Astur. `unread` = startup could not
 /// read them and is running on defaults: treat the files as changed so the
 /// first check tries again instead of waiting for the user's next save.
-fn config_watcher(unread: bool) {
+fn config_watcher(unread: bool, mut login: Option<bool>) {
     use std::time::SystemTime;
     let wm = config_path("ASTUR_CONFIG", "astur.conf");
     let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
@@ -19892,6 +20278,7 @@ fn config_watcher(unread: bool) {
     if unread {
         debounce.event(Instant::now());
     }
+    unsafe { login_item_sync(login) };
     loop {
         let idle = if failed.is_some() || !CONFIG_NOTIFY_OK.load(Ordering::Relaxed) {
             CONFIG_POLL
@@ -19937,6 +20324,10 @@ fn config_watcher(unread: bool) {
         };
         last = seen;
         failed = None;
+        if cfg.auto_launch != login {
+            login = cfg.auto_launch;
+            unsafe { login_item_sync(login) };
+        }
         // Diff before apply_theme overwrites UI_CFG (the last applied config),
         // so only the subsystems a save actually touched are redone: a colour
         // edit no longer re-enumerates the launcher or rebuilds the bars. The
@@ -20115,6 +20506,7 @@ fn manager_loop(cfg: Config) {
         let styled_before = STYLED_FOCUS.load(Ordering::Relaxed);
         let focus_before = mgr.focused();
         let foreground = matches!(cmd, Cmd::Focused(_));
+        let accent = matches!(cmd, Cmd::AccentChanged);
         // Per-command probe: time in `process` and in the fixed tail (styles,
         // bar, index sync), SetWindowPos calls issued and skipped as already in
         // place, queue depth left behind. Everything here is skipped unless
@@ -20178,6 +20570,19 @@ fn manager_loop(cfg: Config) {
             if mgr.cfg.border_enabled && (styled != styled_before || foreground) {
                 recheck.note(Instant::now(), styled_before, styled);
             }
+            // A new accent: the focused border may be it, and apps that
+            // follow it (#19.1) rewrite every window's border. The pass sets
+            // each again a moment later.
+            if mgr.cfg.border_enabled && accent {
+                for h in mgr
+                    .monitors
+                    .iter()
+                    .flat_map(|m| &m.workspaces)
+                    .flat_map(|ws| &ws.windows)
+                {
+                    recheck.note(Instant::now(), *h, 0);
+                }
+            }
             update_bar(&mgr);
             tab_bars_publish(&mgr);
         }
@@ -20221,7 +20626,9 @@ fn strip_after_command(mgr: &mut Manager) {
         .collect();
     scrollmon_publish(&rects);
     let mut slivers = Vec::new();
-    // SAFETY: manager thread; visibility reads of tracked windows only.
+    let mut ghosts = Vec::new();
+    let alpha = styled_alpha(false, mgr.cfg.unfocused_opacity).unwrap_or(255);
+    // SAFETY: manager thread; visibility and frame reads of tracked windows only.
     unsafe {
         for (mi, m) in mgr.monitors.iter().enumerate() {
             if !mgr.tiling || !config::is_strip(mgr.active_layout(mi)) {
@@ -20231,12 +20638,19 @@ fn strip_after_command(mgr: &mut Manager) {
             let p = peek_px(strip_len(area, v), peek, outer, mgr.cfg.inner_gap);
             let map = PlaceMap::new(mgr, mi, m.active);
             for (h, raw) in workspace_layout(mgr, mi, m.active) {
-                if map.vis(h, raw) == Vis::Peek {
-                    slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
+                match map.vis(h, raw) {
+                    Vis::Peek => {
+                        slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
+                    }
+                    // Parked for the bleed alone (#31): its sliver as a ghost.
+                    // Peek 0 shows no slivers, so no ghosts either.
+                    Vis::Bleed if p > 0 => ghosts.extend(ghost_for(&map, h, raw, alpha)),
+                    _ => {}
                 }
             }
         }
         cold_request(mgr);
+        strip_publish(&GHOST_SNAPSHOT, ghosts);
     }
     peek_publish(&slivers);
 }
@@ -20265,7 +20679,7 @@ fn sync_managed(mgr: &Manager) {
         slots.retain(|h, _| map.contains_key(h));
     }
     if let Some(warm) = WARM.lock().unwrap().as_mut() {
-        warm.retain(|h| map.contains_key(h));
+        warm.retain(|h, _| map.contains_key(h));
     }
     if let Some(exe) = EXE_CACHE.lock().unwrap().as_mut() {
         exe.retain(|h, _| map.contains_key(h));
@@ -21080,55 +21494,52 @@ fn pal() -> Pal {
     };
     let cfg = UI_CFG.lock().unwrap();
     let Some(cfg) = cfg.as_ref() else { return base };
+    let (selbg, selfg) = cfg.popup_accent_pair(
+        base.selbg,
+        base.selfg,
+        known_accent(sys_accent(THEME_LIGHT.load(Ordering::Relaxed))),
+    );
     Pal {
         bg: cfg.popup_bg.unwrap_or(base.bg),
         fg: cfg.popup_fg.unwrap_or(base.fg),
         dim: cfg.popup_muted.unwrap_or(base.dim),
-        selbg: cfg.popup_accent.unwrap_or(base.selbg),
-        selfg: cfg.popup_accent_fg.unwrap_or(base.selfg),
+        selbg,
+        selfg,
         frame: cfg.popup_border.unwrap_or(base.frame),
         divider: cfg.popup_border.unwrap_or(base.divider),
     }
 }
 
-/// Windows "apps use light theme" flag (Settings > Personalisation > Colours).
-fn windows_apps_light() -> bool {
-    unsafe {
-        let sub: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let val: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut data: u32 = 0;
-        let mut cb: u32 = core::mem::size_of::<u32>() as u32;
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            PCWSTR(val.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as *mut c_void),
-            Some(&mut cb),
-        )
-        .is_ok()
-            && data == 1
+/// Is `theme` light, with Windows' apps mode at `apps_light`? Pure.
+fn theme_light(theme: &str, apps_light: bool) -> bool {
+    match theme {
+        "light" => true,
+        "auto" => apps_light,
+        _ => false,
+    }
+}
+
+/// Windows' apps mode may have changed. Only flags move: popups read them on
+/// their next paint, and the command repaints the bar and tab bars whose
+/// colours differ and gives the borders the other shade. No reload, so no
+/// window is re-tiled.
+fn follow_apps_theme() {
+    let changed = {
+        // Held from the read to the store: a reload must not land in between.
+        let ui = UI_CFG.lock().unwrap();
+        let apps = win_colours::apps_light();
+        if ui.as_ref().is_some_and(|c| c.theme == "auto") {
+            THEME_LIGHT.store(apps, Ordering::Relaxed);
+        }
+        APPS_LIGHT.swap(apps, Ordering::Relaxed) != apps
+    };
+    if changed {
+        push_cmd(Cmd::AccentChanged);
     }
 }
 
 /// Resolve `theme = dark|light|auto` into THEME_LIGHT (startup + hot-reload).
 fn apply_theme(cfg: &Config) {
-    let light = match cfg.theme.as_str() {
-        "light" => true,
-        "auto" => windows_apps_light(),
-        _ => false,
-    };
-    THEME_LIGHT.store(light, Ordering::Relaxed);
-    if cfg.bar_palette == "system" {
-        SYS_ACCENT.store(read_sys_accent(), Ordering::Relaxed);
-    }
     ACRYLIC_ON.store(cfg.acrylic, Ordering::Relaxed);
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
@@ -21149,7 +21560,18 @@ fn apply_theme(cfg: &Config) {
             || old.popup_font_size != cfg.popup_font_size
             || old.popup_font_weight != cfg.popup_font_weight
     });
-    *UI_CFG.lock().unwrap() = Some(cfg.clone());
+    let changed = {
+        // As in follow_apps_theme, the other writer of both flags.
+        let mut ui = UI_CFG.lock().unwrap();
+        let apps = win_colours::apps_light();
+        THEME_LIGHT.store(theme_light(&cfg.theme, apps), Ordering::Relaxed);
+        *ui = Some(cfg.clone());
+        APPS_LIGHT.swap(apps, Ordering::Relaxed) != apps
+    };
+    // Whoever sees the change first says so: the watcher will find none.
+    if store_sys_accent() || changed {
+        push_cmd(Cmd::AccentChanged);
+    }
     // clipboard_history may have flipped; the launcher thread owns the
     // listener. 0 at startup: launcher_thread syncs once its window exists.
     let la = LAUNCHER_HWND.load(Ordering::Relaxed);
@@ -22088,6 +22510,10 @@ fn launcher_enumerate() -> Vec<AppEntry> {
         .unwrap()
         .clone()
         .unwrap_or_else(Config::defaults);
+    // Off: nothing to scan. Switching it on refreshes.
+    if !cfg.launcher_enabled {
+        return Vec::new();
+    }
     let mut map = std::collections::HashMap::new();
     if cfg.launcher_source_apps {
         // Per-user first so it wins the dedup, then all-users.
@@ -24659,6 +25085,7 @@ enum SysAct {
     OpenSettings,
     Reload,
     RestartAstur,
+    QuitAstur,
     Screenshot,
     SetWallpaper(String),
     Command(String),
@@ -24787,6 +25214,10 @@ fn build_system_root() -> Vec<SysItem> {
         .iter()
         .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
         .collect();
+    // The tray's Quit goes with its icon, so the menu has one then.
+    if !cfg.tray_icon {
+        setup.push(sys_action("Quit Astur", "power", SysAct::QuitAstur, true));
+    }
     let mut extras: Vec<(String, Vec<SysItem>)> = Vec::new();
     for action in cfg.system_actions {
         let category = action.category.clone();
@@ -25007,6 +25438,7 @@ unsafe fn sysmenu_exec(act: SysAct) {
                 }
             }
         }
+        SysAct::QuitAstur => quit_astur(),
         SysAct::Screenshot => launcher_launch("ms-screenclip:"),
         SysAct::SetWallpaper(path) => queue_wallpaper(&path),
         SysAct::Command(target) => launcher_launch(&target),
@@ -25550,14 +25982,29 @@ const WM_TRAY: u32 = WM_USER + 20;
 const TRAY_SETTINGS: usize = 1;
 const TRAY_QUIT: usize = 2;
 
+static TRAY_ICON_ENABLED: AtomicBool = AtomicBool::new(true);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
 // The Astur logo (site favicon, 32x32 transparent), embedded so the tray icon needs
-// no external file or resource compiler.
+// no external file or resource compiler. The white one is the same bird (same
+// alpha) for a dark taskbar.
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
+const TRAY_ICON_WHITE_PNG: &[u8] = include_bytes!("../assets/tray-icon-white.png");
+
+/// The bird that shows against the taskbar: black on light, white on dark.
+fn tray_png(light_taskbar: bool) -> &'static [u8] {
+    if light_taskbar {
+        TRAY_ICON_PNG
+    } else {
+        TRAY_ICON_WHITE_PNG
+    }
+}
 
 /// Build the tray HICON from the embedded PNG (Win10/11 accept PNG icon bits).
 /// Falls back to the stock application icon if creation fails.
 unsafe fn tray_icon() -> HICON {
-    CreateIconFromResourceEx(TRAY_ICON_PNG, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+    let png = tray_png(win_colours::taskbar_light());
+    CreateIconFromResourceEx(png, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
         .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
 }
 
@@ -25585,9 +26032,40 @@ unsafe fn tray_add(hwnd: HWND) {
     for (i, c) in "Astur".encode_utf16().enumerate().take(127) {
         nid.szTip[i] = c;
     }
-    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    // Refused when it is there already (a theme change): change it instead.
+    if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
     // The shell keeps its own copy.
     tray_icon_free(nid.hIcon);
+}
+
+/// Follows Windows switching between light and dark: the tray bird with the
+/// taskbar's mode, and `theme = auto` with the apps' mode. `tray` is 0 with no
+/// tray window.
+fn windows_theme_worker(tray: isize) {
+    let mut light = None;
+    win_colours::watch_user_key(win_colours::PERSONALIZE, move || {
+        let now = Some(win_colours::taskbar_light());
+        if now != light {
+            light = now;
+            if tray != 0 {
+                unsafe { tray_sync_async(hwnd_from(tray)) };
+            }
+        }
+        follow_apps_theme();
+    });
+    log_error!("cannot watch Windows' light / dark mode; a later change is not followed");
+}
+
+/// Follows the Windows accent colour.
+fn windows_accent_worker() {
+    win_colours::watch_user_key(win_colours::ACCENT, || {
+        if store_sys_accent() {
+            push_cmd(Cmd::AccentChanged);
+        }
+    });
+    log_error!("cannot watch Windows' accent colour; a later change is not followed");
 }
 
 /// Requests for a job that one worker at a time serves: any number made while
@@ -25623,26 +26101,90 @@ impl Coalesce {
 
 static TRAY_READDS: Coalesce = Coalesce::new();
 
-/// `tray_add` on a worker thread, for the tray window's own messages:
-/// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
-/// the main thread, which pumps the low-level hooks. A taskbar that has only
-/// just started may be slow, and Windows drops hooks that stall. Elevated, any
-/// process can send those messages: one worker however many arrive, and none
-/// if the thread cannot start, never an add on this thread.
-unsafe fn tray_add_async(hwnd: HWND) {
+/// Make the Startup shortcut match `auto_launch`; empty leaves it as it is.
+/// On the config watcher's thread: it writes a file.
+unsafe fn login_item_sync(on: Option<bool>) {
+    let (Some(on), Some(link), Ok(exe)) = (on, config::login_link(), std::env::current_exe())
+    else {
+        return;
+    };
+    // Any program of the user's can point that folder somewhere else, and
+    // Astur would write or delete a file there with admin rights.
+    if uac_elevated() {
+        log_info!("auto_launch: left alone, Astur runs as administrator");
+        return;
+    }
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if let Err(e) = login_link_set(&link, &exe, on) {
+        log_error!("auto_launch: could not update {}: {e}", link.display());
+    }
+    if com.is_ok() {
+        CoUninitialize();
+    }
+}
+
+/// Make `link` a shortcut to `exe` (`on`), or remove it. One that points there
+/// already is not written again. Needs COM on the calling thread.
+unsafe fn login_link_set(
+    link: &std::path::Path,
+    exe: &std::path::Path,
+    on: bool,
+) -> windows::core::Result<()> {
+    if !on {
+        return match std::fs::remove_file(link) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    let file: IPersistFile = shortcut.cast()?;
+    let link = HSTRING::from(link);
+    let mut now = [0u16; 1024];
+    if file.Load(&link, STGM_READ).is_ok()
+        && shortcut
+            .GetPath(&mut now, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_ok()
+        && String::from_utf16_lossy(&now)
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case(&exe.to_string_lossy())
+    {
+        return Ok(());
+    }
+    shortcut.SetPath(&HSTRING::from(exe))?;
+    if let Some(dir) = exe.parent() {
+        shortcut.SetWorkingDirectory(&HSTRING::from(dir))?;
+    }
+    file.Save(&link, true)
+}
+
+unsafe fn tray_sync(hwnd: HWND) {
+    if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
+        tray_add(hwnd);
+    } else {
+        tray_remove(hwnd);
+    }
+}
+
+/// Sync tray icon visibility on a worker thread, serialized through
+/// `TRAY_READDS`: Shell_NotifyIconW waits for the taskbar to answer, and this
+/// window lives on the main thread, which pumps the low-level hooks. A taskbar
+/// that has only just started may be slow, and Windows drops hooks that stall.
+/// Elevated, any process can send those messages: one worker however many
+/// arrive, and none if the thread cannot start, never an update on this thread.
+unsafe fn tray_sync_async(hwnd: HWND) {
     if !TRAY_READDS.request() {
         return;
     }
     let raw = hwnd.0 as isize;
     let spawned = std::thread::Builder::new()
-        .name("tray-add".to_string())
-        .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
+        .name("tray-sync".to_string())
+        .spawn(move || TRAY_READDS.run(|| unsafe { tray_sync(hwnd_from(raw)) }));
     if spawned.is_err() {
         TRAY_READDS.abandon();
         // With no log worker yet, logging would start one, and `spawn_named`
         // panics when it cannot.
         if LOG_WORKER.get().is_some() {
-            log_error!("cannot start a thread to add the tray icon again");
+            log_error!("cannot start a thread to update the tray icon");
         }
     }
 }
@@ -25657,46 +26199,67 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+/// Quit, from the tray or the power menu: the marker's WM_CLOSE is the exit.
+/// The icon goes here, so an app that holds up the restore cannot leave it.
+unsafe fn quit_astur() {
+    rsb_close();
+    close_to_marker();
+    tray_remove(hwnd_from(TRAY_HWND.load(Ordering::Acquire)));
+}
+
+/// Open `astur.conf` in the app Windows has for .conf files, or Notepad when
+/// there is none. Asked first: for a file with no app, Windows shows "Pick an
+/// application" and reports success (measured on Windows 11).
+unsafe fn open_config_in_editor() {
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME,
+    };
+    let path = config_path("ASTUR_CONFIG", "astur.conf");
+    let path = path.display();
+    let mut len = 0;
+    let has_app = AssocQueryStringW(
+        ASSOCF_INIT_IGNOREUNKNOWN,
+        ASSOCSTR_FRIENDLYAPPNAME,
+        w!(".conf"),
+        w!("open"),
+        windows::core::PWSTR::null(),
+        &mut len,
+    )
+    .is_ok();
+    if has_app {
+        launch(&path.to_string());
+    } else {
+        let notepad = cmd_exe().with_file_name("notepad.exe");
+        launch(&format!("\"{}\" \"{path}\"", notepad.display()));
+    }
+}
+
 /// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
 /// or bring the open one forward: a second instance exits on its
 /// single-instance lock with no window, so with Settings on another
 /// workspace, minimised or behind, the click looked dead. ActivateWindow
 /// switches to its workspace, restores and focuses it. The exe check keeps
-/// a same-titled window (FindWindowW ignores case: the "Astur settings"
-/// error box below) from matching.
+/// a same-titled window (FindWindowW ignores case) from matching. Without the
+/// GUI (the portable exe alone), open `astur.conf` in an editor.
 unsafe fn tray_open_settings() {
     let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
     if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
         push_cmd(Cmd::ActivateWindow(open.0 as isize));
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else { return };
-    let path = dir.join("astur-settings.exe");
-    let Err(error) = std::process::Command::new(&path).spawn() else {
-        return;
-    };
-    let message = format!(
-        "Could not open settings GUI.\r\n\r\nExpected:\r\n{}\r\n\r\n{}\r\n\r\nSource build:\r\ncargo build --release",
-        path.display(),
-        error
-    );
-    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = MessageBoxW(
-        None,
-        PCWSTR(text.as_ptr()),
-        w!("Astur settings"),
-        MB_OK | MB_ICONERROR,
-    );
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe.with_file_name("astur-settings.exe")).spawn()
+    });
+    if let Err(e) = started {
+        log_error!("astur-settings.exe not started ({e}); opening astur.conf instead");
+        open_config_in_editor();
+    }
 }
 
 /// `tray_open_settings` on its own thread. The tray window lives on the main
 /// thread, which pumps the low-level hooks: process creation there (image
 /// load, AV scan; an estimated 5-50 ms, not measured) stalled every mouse and
-/// key event for its duration. The error MessageBox runs its own modal loop,
-/// so it is fine on the worker.
+/// key event for its duration.
 unsafe fn tray_open_settings_async() {
     let spawned = std::thread::Builder::new()
         .name("tray-settings".to_string())
@@ -25714,8 +26277,7 @@ fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
 
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
-        // Refused, harmlessly, by a taskbar that still has the icon.
-        tray_add_async(h);
+        tray_sync_async(h);
         return LRESULT(0);
     }
     if msg == WM_TRAY {
@@ -25745,12 +26307,7 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = DestroyMenu(menu);
                 match cmd.0 as usize {
                     TRAY_SETTINGS => tray_open_settings_async(),
-                    TRAY_QUIT => {
-                        tray_remove(h);
-                        rsb_close();
-                        restore_all_windows();
-                        PostQuitMessage(0);
-                    }
+                    TRAY_QUIT => quit_astur(),
                     _ => {}
                 }
             }
@@ -25760,7 +26317,8 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     DefWindowProcW(h, msg, w, l)
 }
 
-/// Register + create the hidden tray window and add the tray icon. Returns its HWND.
+/// Register + create the hidden tray window, and its icon unless `tray_icon`
+/// is off: the window is there either way, so switching that works live.
 unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wndproc),
@@ -25784,6 +26342,7 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
         None,
     )
     .ok()?;
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
     // The marker registers the same name later and gets the same number; this
     // window is made first and keeps its own copy. Elevated, UIPI would drop
     // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
@@ -25792,7 +26351,7 @@ unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
     if taskbar_created != 0 && process_elevated() {
         let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
     }
-    tray_add(hwnd);
+    tray_sync_async(hwnd);
     Some(hwnd)
 }
 
@@ -26369,7 +26928,7 @@ fn main() {
             attach_parent_console();
             console_write("Astur is already running.\n");
             message_box(
-                "Astur is already running.\n\nUse the tray icon to open Settings or quit it.",
+                "Astur is already running.\n\nOpen Settings or quit it from the tray icon, or press Alt+Shift+Space.",
             );
             std::process::exit(0);
         }
@@ -26473,6 +27032,18 @@ fn main() {
             ..Default::default()
         };
         RegisterClassW(&tabs_wc);
+
+        // Peek ghosts (peek_ghosts_sync): a black class brush under the
+        // thumbnail, which covers the whole client once placed.
+        let peek_wc = WNDCLASSW {
+            lpfnWndProc: Some(ghost_wndproc),
+            hInstance: hinst,
+            hCursor: arrow_cursor(),
+            hbrBackground: CreateSolidBrush(COLORREF(0)),
+            lpszClassName: w!("astur_peek"),
+            ..Default::default()
+        };
+        RegisterClassW(&peek_wc);
 
         let marker = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -26591,9 +27162,10 @@ fn main() {
             );
         }
 
-        // System tray icon — the control surface for Astur Full (no console in
-        // release): left/double-click opens Settings, right-click menu = Settings/Quit.
         let tray = setup_tray(hinst);
+        let tray_hwnd = tray.map_or(0, |h| h.0 as isize);
+        spawn_named("windows-theme", move || windows_theme_worker(tray_hwnd));
+        spawn_named("windows-accent", windows_accent_worker);
 
         // Focus-follows-mouse poll loop (no-op unless enabled in config).
         spawn_named("focus-follow", focus_follow_worker);
@@ -26648,7 +27220,9 @@ fn main() {
         // Hidden window that holds the keyboard when focus is on nothing (#25).
         spawn_named("focus-sink", focus_sink_thread);
         // Hot-reload config files on save.
-        spawn_named("config-watcher", move || config_watcher(cfg_unread));
+        spawn_named("config-watcher", move || {
+            config_watcher(cfg_unread, cfg.auto_launch)
+        });
         // Put the input hooks back if Windows silently drops them.
         spawn_named("hook-watchdog", hook_watchdog);
         // Optional local-only named-pipe command API; blocks on its own worker.
@@ -26924,6 +27498,13 @@ mod tests {
             foreign_swp_flags(park, true).0 & !SWP_ASYNCWINDOWPOS.0,
             park.0
         );
+    }
+
+    #[test]
+    fn border_insets_follow_a_window_to_its_new_scale() {
+        assert_eq!(rescaled_insets((12, 0, 12, 12), 168, 96), (7, 0, 7, 7));
+        assert_eq!(rescaled_insets((7, 0, 7, 7), 96, 168), (12, 0, 12, 12));
+        assert_eq!(rescaled_insets((7, 1, 7, 7), 96, 96), (7, 1, 7, 7));
     }
 
     #[test]
@@ -27781,42 +28362,19 @@ mod tests {
     }
 
     #[test]
-    fn motion_alphas_fade_only_ends_hidden_inside_the_work_area() {
-        let wa = rc(0, 0, 1920, 1040);
-        let on = rc(100, 0, 900, 1040);
-        let off = rc(2000, 0, 2800, 1040);
-        let bleed = rc(1500, 0, 2300, 1040);
-        // Plain move on screen.
-        assert_eq!(
-            motion_alphas(false, on, false, false, on, wa),
-            Some((255, 255))
-        );
-        // Scrolling off or in from a park spot: opaque, clipped by the edge.
-        assert_eq!(
-            motion_alphas(false, on, true, false, off, wa),
-            Some((255, 255))
-        );
-        assert_eq!(
-            motion_alphas(true, off, false, false, on, wa),
-            Some((255, 255))
-        );
-        // Parked for bleeding onto another monitor: fades out, or in.
-        assert_eq!(
-            motion_alphas(false, on, true, false, bleed, wa),
-            Some((255, 0))
-        );
-        assert_eq!(
-            motion_alphas(true, bleed, false, false, on, wa),
-            Some((0, 255))
-        );
-        // A tab switch: the old shown tab fades out in place, the new one in.
-        assert_eq!(motion_alphas(false, on, true, true, on, wa), Some((255, 0)));
-        assert_eq!(
-            motion_alphas(true, on, false, false, on, wa),
-            Some((0, 255))
-        );
-        // An inactive tab before and after is never drawn, even crossing.
-        assert_eq!(motion_alphas(true, off, true, true, on, wa), None);
+    fn motion_alphas_fade_only_inactive_tabs() {
+        let opaque = Some((255, 255));
+        // On screen, or coming in from a park spot: opaque, cut by the edge.
+        // Vis::Bleed is parked too, but its sliver shows as a peek ghost (#59).
+        assert_eq!(motion_alphas(false, Vis::Full, false), opaque);
+        assert_eq!(motion_alphas(true, Vis::Park, false), opaque);
+        assert_eq!(motion_alphas(true, Vis::Bleed, false), opaque);
+        // A tab switch, in a column half off the screen too.
+        assert_eq!(motion_alphas(false, Vis::Full, true), Some((255, 0)));
+        assert_eq!(motion_alphas(true, Vis::Full, false), Some((0, 255)));
+        assert_eq!(motion_alphas(true, Vis::Peek, false), Some((0, 255)));
+        // An inactive tab before and after is never drawn.
+        assert_eq!(motion_alphas(true, Vis::Park, true), None);
     }
 
     #[test]
@@ -28381,7 +28939,8 @@ mod tests {
 
     #[test]
     fn the_first_capture_after_a_clear_comes_back_as_the_snapshot() {
-        // The only test touching the SNAP / SNAP_RETURNS statics. No real
+        // The only test storing into SNAP / SNAP_RETURNS (a retile in another
+        // only removes, for monitors 0x1000 and up). No real
         // GDI object is involved (the test deleter records; GdiFlush is a
         // no-op without a batch).
         unsafe {
@@ -28393,9 +28952,9 @@ mod tests {
             snap_return(ret((0x20, 2), 4, 0xD2));
             snap_drain();
             assert_eq!(freed(), vec![0xD2]);
-            let (bmp, rects) = snap_take(0x20, 1, 1920, 1040).expect("kept on its return");
-            assert_eq!((bmp.raw(), rects.len()), (0xD1, 1));
-            drop(bmp);
+            let got = snap_take(0x20, 1, 1920, 1040).expect("kept on its return");
+            assert_eq!((got.bmp.raw(), got.rects.len()), (0xD1, 1));
+            drop(got);
             // Left again without a keepable capture: the next one is disowned.
             snap_keep(0x20, 1, 6);
             assert!(!snap_remove(0x20, 1));
@@ -29433,6 +29992,47 @@ mod tests {
         // Fitted to the bar, never enlarged.
         let (lw, lh) = logo_dims(36);
         assert!(lw <= *w as i32 && lh <= 18 && lw > lh, "{lw}x{lh}");
+    }
+
+    #[test]
+    fn only_theme_auto_follows_the_windows_apps_switch() {
+        for apps_light in [false, true] {
+            assert!(theme_light("light", apps_light));
+            assert!(!theme_light("dark", apps_light));
+            assert_eq!(theme_light("auto", apps_light), apps_light);
+        }
+    }
+
+    #[test]
+    fn a_border_left_alone_takes_the_windows_accent() {
+        let sys = 0x00D4_7800;
+        let auto = config::parse_text("accent_source = windows\nunfocused_border = #445566");
+        assert_eq!(border_color(&auto, true, sys), sys);
+        assert_eq!(border_color(&auto, false, sys), 0x0066_5544);
+        let unread = border_color(&auto, true, NO_ACCENT);
+        assert_eq!(unread, config::DEFAULT_FOCUSED_BORDER);
+        let own = config::parse_text("accent_source = windows\nfocused_border = #112233");
+        assert_eq!(border_color(&own, true, sys), 0x0033_2211);
+        let astur = config::parse_text("focused_border = auto");
+        assert_eq!(
+            border_color(&astur, true, sys),
+            config::DEFAULT_FOCUSED_BORDER
+        );
+    }
+
+    #[test]
+    fn the_tray_bird_contrasts_with_the_taskbar() {
+        assert_eq!(tray_png(true), TRAY_ICON_PNG, "light taskbar: black");
+        assert_eq!(tray_png(false), TRAY_ICON_WHITE_PNG, "dark taskbar: white");
+        // Both decode as icons.
+        for png in [TRAY_ICON_PNG, TRAY_ICON_WHITE_PNG] {
+            unsafe {
+                let icon =
+                    CreateIconFromResourceEx(png, BOOL(1), 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)
+                        .expect("the tray PNG decodes");
+                let _ = DestroyIcon(icon);
+            }
+        }
     }
 
     #[test]
@@ -30846,6 +31446,7 @@ mod tests {
             all: [vec![area], others.clone()].concat(),
             others,
             hidden: s.hidden_tabs(&t, focused),
+            ..Default::default()
         };
         let slots = |s: &Strip, focused, others: Vec<RECT>, tab_h| {
             let out = strip_out(s, &t, focused, (area, 8, 0), &cfg, tab_h, false);
@@ -31017,6 +31618,7 @@ mod tests {
             others: vec![right],
             all: vec![left, right],
             hidden: vec![B],
+            ..Default::default()
         };
         let inside = rect(100, 8, 1000, 1072);
         assert!(!map.parks(A, inside));
@@ -31813,10 +32415,11 @@ mod tests {
             others: vec![right],
             all: vec![left, right],
             hidden: vec![B],
+            ..Default::default()
         };
         assert_eq!(map.vis(A, rect(100, 8, 1000, 1072)), Vis::Full);
         assert_eq!(map.vis(A, rect(-500, 8, 400, 1072)), Vis::Peek);
-        assert_eq!(map.vis(A, rect(1500, 8, 2400, 1072)), Vis::Park);
+        assert_eq!(map.vis(A, rect(1500, 8, 2400, 1072)), Vis::Bleed);
         assert_eq!(
             map.vis(B, rect(100, 8, 1000, 1072)),
             Vis::Park,
@@ -32153,6 +32756,36 @@ mod tests {
         assert!(!uncloak_retry_live(&slots, 0x20, 0));
         assert!(uncloak_retry_live(&slots, 0x10, 0));
         assert!(uncloak_retry_live(&slots, 0x50, 0));
+    }
+
+    #[test]
+    fn the_login_shortcut_follows_the_exe_and_goes_when_off() {
+        let dir = std::env::temp_dir().join(format!("astur-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("Astur.lnk");
+        let (one, two) = (dir.join("one.exe"), dir.join("two.exe"));
+        // SAFETY: COM is up on this thread for every shortcut call.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            login_link_set(&link, &one, true).unwrap();
+            let first = std::fs::read(&link).unwrap();
+            // Marked read-only, it could not be written: the same exe leaves it be.
+            let mut p = std::fs::metadata(&link).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&link, p.clone()).unwrap();
+            login_link_set(&link, &one, true).unwrap();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            std::fs::set_permissions(&link, p).unwrap();
+            // A moved exe is followed.
+            login_link_set(&link, &two, true).unwrap();
+            assert_ne!(std::fs::read(&link).unwrap(), first);
+            login_link_set(&link, &two, false).unwrap();
+            assert!(!link.exists());
+            login_link_set(&link, &two, false).unwrap(); // none there: fine
+            CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

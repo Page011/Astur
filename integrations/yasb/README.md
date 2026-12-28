@@ -87,7 +87,7 @@ A widget changes a layout over the same connection:
   workspace instead, on any monitor, shown or hidden. Focus does not move and no
   workspace is switched.
 
-The reply has `"success": false` for an unknown workspace or anything else.
+The reply has `"success": false` for an unknown workspace, command or option.
 `"success": true` means the command was queued, not that the layout changed (a
 screen may leave in between): the change itself arrives as `workspace_updated`.
 

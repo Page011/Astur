@@ -1,4 +1,6 @@
 1 ICON "../astur/assets/astur.ico"
+// The white bird, for the window icons on dark surfaces.
+2 ICON "../astur/assets/astur-white.ico"
 
 // Version info, so the exe says what it is (Explorer Properties > Details,
 // AV reputation, #30). VMAJ/VMIN/VPAT/VER come from Cargo.toml via build.rs.

@@ -86,6 +86,10 @@ Root: HKA; Subkey: "Software\Classes\Astur.rsblook"; ValueType: string; ValueNam
 Root: HKA; Subkey: "Software\Classes\Astur.rsblook\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\astur-settings.exe,0"
 Root: HKA; Subkey: "Software\Classes\Astur.rsblook\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\astur-settings.exe"" --install ""%1"""
 
+[UninstallDelete]
+; The same shortcut when Astur made it (auto_launch in astur.conf).
+Type: files; Name: "{userstartup}\Astur.lnk"
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Astur now"; Flags: nowait postinstall skipifsilent
 

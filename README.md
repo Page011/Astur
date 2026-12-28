@@ -25,7 +25,8 @@ A free, portable tiling window manager for Windows 10 and 11, written in Rust.
   or none. Upgrading from 2.5 keeps the bar you had.
 - A launcher with file search, and a system menu for power and Settings.
 - A Settings app: changes apply at once. Or edit the commented config,
-  `%APPDATA%\Astur\astur.conf`.
+  `%APPDATA%\Astur\astur.conf`. When `astur-settings.exe` is absent (portable
+  build), opening Settings opens `astur.conf` in your default editor.
 
 ## Install
 
@@ -36,9 +37,11 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   (untick that if you don't want it).
 - **Portable:** `astur-windows-x64.exe`. One file, no Settings app. Put
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
-  own bar.
+  own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`
+  (not while it runs as administrator).
 
-Quit: right-click the tray icon > **Quit**.
+Quit: right-click the tray icon > **Quit**. With the icon hidden:
+Alt+Shift+Space > **Setup** > **Quit Astur**.
 
 ## Keys
 

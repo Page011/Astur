@@ -232,6 +232,7 @@ dependencies = [
  "astur-config",
  "eframe",
  "embed-resource",
+ "raw-window-handle",
  "serde_json",
  "windows",
 ]
