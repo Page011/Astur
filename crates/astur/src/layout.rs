@@ -1193,6 +1193,47 @@ pub(crate) fn classify(r: RECT, own: RECT, others: &[RECT]) -> Vis {
     }
 }
 
+/// The part of tile rect `r` on `own` when `r` parks only because its
+/// overhang lands on another monitor (`others`): on a lone monitor it would
+/// peek. That window cannot show its sliver without bleeding onto the
+/// neighbour, so the WM draws the sliver as a thumbnail instead (peek
+/// ghosts). None for every other tile: Full, a real Peek, or parked for any
+/// other reason (wholly off `own`).
+pub(crate) fn bleed_sliver(r: RECT, own: RECT, others: &[RECT]) -> Option<RECT> {
+    if classify(r, own, others) != Vis::Park || classify(r, own, &[]) != Vis::Peek {
+        return None;
+    }
+    Some(RECT {
+        left: r.left.max(own.left),
+        top: r.top.max(own.top),
+        right: r.right.min(own.right),
+        bottom: r.bottom.min(own.bottom),
+    })
+}
+
+/// Where a bleed-parked tile `r` (bleed_sliver) is placed for a moment to
+/// paint: moved along whichever axis it hangs off `own` until it lies inside
+/// against that edge, so nothing of it lands on the neighbour. Size kept.
+pub(crate) fn warmup_rect(r: RECT, own: RECT) -> RECT {
+    let shift = |lo: i32, hi: i32, olo: i32, ohi: i32| {
+        if hi > ohi {
+            ohi - hi
+        } else if lo < olo {
+            olo - lo
+        } else {
+            0
+        }
+    };
+    let dx = shift(r.left, r.right, own.left, own.right);
+    let dy = shift(r.top, r.bottom, own.top, own.bottom);
+    RECT {
+        left: r.left + dx,
+        top: r.top + dy,
+        right: r.right + dx,
+        bottom: r.bottom + dy,
+    }
+}
+
 /// Squared distance between two rects; 0 when they touch or overlap.
 fn rect_dist2(a: RECT, b: RECT) -> i64 {
     let dx = (b.left - a.right).max(a.left - b.right).max(0) as i64;
@@ -1960,6 +2001,50 @@ mod tests {
         // Fully off own, or only touching its edge.
         assert_eq!(classify(r(2000, 100, 2500, 500), own, &[]), Vis::Park);
         assert_eq!(classify(r(1920, 0, 2400, 500), own, &[]), Vis::Park);
+    }
+
+    /// The two-monitor case: a column hanging off the right edge onto the
+    /// neighbour parks, and its on-screen part is what the ghost shows.
+    #[test]
+    fn bleed_sliver_is_the_on_screen_part_of_a_bleed_park_only() {
+        let own = r(0, 0, 1920, 1080);
+        let right = r(1920, 0, 3840, 1080);
+        let tile = r(1856, 36, 2778, 1076);
+        assert_eq!(
+            bleed_sliver(tile, own, &[right]),
+            Some(r(1856, 36, 1920, 1076))
+        );
+        // Nothing next door: a real peek, the window itself shows it.
+        assert_eq!(bleed_sliver(tile, own, &[]), None);
+        // The left edge peeks with the neighbour on the right: no ghost.
+        assert_eq!(bleed_sliver(r(-1784, 36, 64, 1076), own, &[right]), None);
+        // Full, and wholly off own: no ghost.
+        assert_eq!(bleed_sliver(r(68, 36, 990, 1076), own, &[right]), None);
+        assert_eq!(bleed_sliver(r(2000, 36, 2900, 1076), own, &[right]), None);
+        // Neighbour on the left, column hanging off the left edge.
+        let left = r(-1920, 0, 0, 1080);
+        assert_eq!(
+            bleed_sliver(r(-900, 36, 40, 1076), own, &[left]),
+            Some(r(0, 36, 40, 1076))
+        );
+    }
+
+    #[test]
+    fn warmup_rect_slides_a_bleeding_tile_inside_against_its_edge() {
+        let own = r(0, 0, 1920, 1080);
+        // Hanging off the right edge (onto a right-hand neighbour).
+        assert_eq!(
+            warmup_rect(r(930, 36, 2792, 1076), own),
+            r(58, 36, 1920, 1076)
+        );
+        // Off the left edge, and off the bottom (a vertical strip).
+        assert_eq!(warmup_rect(r(-900, 36, 40, 1076), own), r(0, 36, 940, 1076));
+        assert_eq!(
+            warmup_rect(r(8, 700, 1912, 1500), own),
+            r(8, 280, 1912, 1080)
+        );
+        // Already inside: unchanged.
+        assert_eq!(warmup_rect(r(4, 36, 926, 1076), own), r(4, 36, 926, 1076));
     }
 
     /// 2026-11-23 (supersedes R7's end band): tile area 0..3840, outer and
