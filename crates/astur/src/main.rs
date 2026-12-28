@@ -39,7 +39,7 @@ use layout::{
     strip_spans, transpose, warmup_rect, Center, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL,
@@ -26434,13 +26434,6 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
-/// or bring the open one forward: a second instance exits on its
-/// single-instance lock with no window, so with Settings on another
-/// workspace, minimised or behind, the click looked dead. ActivateWindow
-/// switches to its workspace, restores and focuses it. The exe check keeps
-/// a same-titled window (FindWindowW ignores case: the "Astur settings"
-/// error box below) from matching.
 /// Resolve `notepad.exe` from System32 so a planted `notepad.exe` beside a
 /// portable binary (e.g. Downloads) cannot shadow the system editor.
 fn notepad_exe() -> std::path::PathBuf {
@@ -26529,56 +26522,52 @@ unsafe fn has_associated_app(path: &std::path::Path) -> bool {
     found
 }
 
-/// Open `astur.conf` in the user's default editor for `.conf`, falling back to
-/// System32 `notepad.exe` when `.conf` has no file association.
+/// Open `astur.conf` in the app Windows has for .conf files, or Notepad when
+/// there is none. Looked up first: for a file with no app, ShellExecute shows
+/// "Pick an application" and reports success (measured on Windows 11).
 unsafe fn open_config_in_default_editor() {
     let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
     ensure_config_file(&cfg_path);
-    log_info!("opening config in default editor: {}", cfg_path.display());
-    let path_str = cfg_path.to_string_lossy();
-    // Initialize STA COM and pass SEE_MASK_NOASYNC because this runs on the
-    // short-lived `tray-settings` worker thread; without them, ShellExecute
-    // aborts when the thread exits before Explorer resolves the UserChoice app.
+    log_info!("opening {} in an editor", cfg_path.display());
+    // COM and SEE_MASK_NOASYNC: the calling thread ends right after this, and
+    // ShellExecute would otherwise be cut off before the app starts.
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    if uac_elevated() {
-        if has_associated_app(&cfg_path) {
-            shell_execute_unelevated(&path_str, "", SW_SHOW.0);
-        } else {
-            log_info!("no default editor for .conf; falling back to notepad.exe (unelevated)");
-            let notepad = notepad_exe();
-            let args = format!("\"{path_str}\"");
-            shell_execute_unelevated(&notepad.to_string_lossy(), &args, SW_SHOW.0);
-        }
-        if com.is_ok() {
-            CoUninitialize();
-        }
-        return;
-    }
-    let wpath: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: PCWSTR(op.as_ptr()),
-        lpFile: PCWSTR(wpath.as_ptr()),
-        nShow: SW_SHOW.0,
-        ..Default::default()
+    let quoted = format!("\"{}\"", cfg_path.display());
+    let (file, args) = if has_associated_app(&cfg_path) {
+        (cfg_path, "")
+    } else {
+        (notepad_exe(), quoted.as_str())
     };
-    let ok = ShellExecuteExW(&mut sei).is_ok();
+    if uac_elevated() {
+        shell_execute_unelevated(&file.to_string_lossy(), args, SW_SHOW.0);
+    } else {
+        let file = HSTRING::from(file.as_path());
+        let args = HSTRING::from(args);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOW.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            log_error!("could not open astur.conf: {e}");
+        }
+    }
     if com.is_ok() {
         CoUninitialize();
-    }
-    if !ok {
-        log_info!("no default editor for .conf; falling back to notepad.exe");
-        let _ = std::process::Command::new(notepad_exe())
-            .arg(&cfg_path)
-            .spawn();
     }
 }
 
 /// Launch the sibling settings GUI (`astur-settings.exe` next to this exe),
-/// or bring the open one forward. When `astur-settings.exe` is not present
-/// (standalone portable install), open `astur.conf` in the default editor.
+/// or bring the open one forward: a second instance exits on its
+/// single-instance lock with no window, so with Settings on another
+/// workspace, minimised or behind, the click looked dead. ActivateWindow
+/// switches to its workspace, restores and focuses it. The exe check keeps
+/// a same-titled window (FindWindowW ignores case) from matching. Without the
+/// GUI (the portable exe alone), open `astur.conf` in an editor.
 unsafe fn tray_open_settings() {
     let open = FindWindowW(PCWSTR::null(), w!("Astur Settings")).unwrap_or_default();
     if !open.0.is_null() && window_exe(open).is_some_and(|e| floats_by_default(&e)) {
