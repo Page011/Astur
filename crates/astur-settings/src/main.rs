@@ -3016,6 +3016,8 @@ impl App {
             &mut login,
             was,
         ) {
+            let now = [&mut self.applied, &mut self.session];
+            keep_login(was, &mut self.history.undo, now);
             c.auto_launch = Some(login);
         }
         toggle(
@@ -3511,6 +3513,14 @@ fn row<T: PartialEq + Clone>(
 }
 
 /// An on/off row. Returns true when the value changed (click or reset).
+/// Before "Launch at login" first changes: the states Undo goes back to must
+/// say what the shortcut `was`. Left empty, Astur would leave it as it is now.
+fn keep_login(was: bool, undo: &mut [State], now: [&mut State; 2]) {
+    for s in undo.iter_mut().chain(now) {
+        s.0.auto_launch.get_or_insert(was);
+    }
+}
+
 fn toggle(ui: &mut Ui, f: &mut Find, meta: Meta, v: &mut bool, d: bool) -> bool {
     let before = *v;
     row(ui, f, meta, v, &d, |ui, v| {
@@ -11605,6 +11615,25 @@ mod tests {
         assert!(read().contains("layout = grid"));
         // The navbar file was never touched.
         assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "height = 30\n");
+    }
+
+    #[test]
+    fn undo_turns_launch_at_login_off_again() {
+        let paths = temp_paths("login", "", "");
+        let mut app = App::load(paths.clone());
+        app.cfg.inner_gap = 4;
+        app.commit();
+        let now = [&mut app.applied, &mut app.session];
+        keep_login(false, &mut app.history.undo, now);
+        app.cfg.auto_launch = Some(true);
+        app.commit();
+        let read = || std::fs::read_to_string(&paths[0]).unwrap();
+        assert!(read().contains("auto_launch = true"));
+        app.undo();
+        assert!(read().contains("auto_launch = false"));
+        // An older step does not empty it either.
+        app.undo();
+        assert_eq!(app.cfg.auto_launch, Some(false));
     }
 
     #[test]

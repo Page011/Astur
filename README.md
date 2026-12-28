@@ -39,7 +39,8 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`.
 
 Quit: right-click the tray icon > **Quit**, or Alt+Shift+Space > **Quit Astur**.
-Tray icon hidden and no **Quit Astur** in that menu? Tick it in Settings.
+Tray icon hidden and no **Quit Astur** in that menu? Tick it in Settings, or add
+`quit_astur` to `system_setup_items` in `astur.conf`.
 
 ## Keys
 
