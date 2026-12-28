@@ -5889,6 +5889,12 @@ fn floats_by_default(exe_path: &str) -> bool {
 /// invisible DWM shadow border, so we expand the target by that padding to make
 /// the *visible* edges line up flush, giving even gaps.
 unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
+    adjust_for_border_on(hwnd, target, target)
+}
+
+/// `adjust_for_border` with the border scaled for the screen `screen` is on
+/// instead of the one `target` is mostly on.
+unsafe fn adjust_for_border_on(hwnd: HWND, target: RECT, screen: RECT) -> RECT {
     // The insets are the difference of two reads, GetWindowRect and the DWM
     // frame bounds. With posted placement (TILE-1) this window's own earlier
     // SetWindowPos can land between them (back-to-back retiles in an Add
@@ -5915,7 +5921,7 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
             max,
         );
         // The frame the window will have where it lands.
-        let (after, to) = dpi_across(hwnd, &target);
+        let (after, to) = dpi_across(hwnd, &screen);
         if let Some(insets) = insets_at_one_scale(insets, before, after) {
             let (lp, tp, rp, bp) = rescaled_insets(insets, before, to);
             return RECT {
@@ -7687,7 +7693,7 @@ impl PlaceMap {
         {
             return None;
         }
-        Some(adjust_for_border(hwnd_from(h), warmup_rect(raw, own)))
+        Some(self.framed(h, warmup_rect(raw, own)))
     }
 
     /// Does `h`'s layout slot `raw` go to a park spot? Judged on the raw
@@ -7708,12 +7714,19 @@ impl PlaceMap {
         }
     }
 
+    /// `r` border-corrected for `h`. A strip's tile keeps its own monitor's
+    /// scale: a slot mostly over a neighbour of another scale is parked, never
+    /// shown there.
+    unsafe fn framed(&self, h: isize, r: RECT) -> RECT {
+        adjust_for_border_on(hwnd_from(h), r, self.own.unwrap_or(r))
+    }
+
     /// The rect a placement sends `h` for its layout slot `raw`:
     /// border-corrected, then moved to a park spot when it parks, size kept so
     /// coming back is a pure move. Call it after any SW_RESTORE: a maximised
     /// window's border insets differ from a restored one's.
     unsafe fn target(&self, h: isize, raw: RECT) -> RECT {
-        let to = adjust_for_border(hwnd_from(h), raw);
+        let to = self.framed(h, raw);
         match self.own {
             Some(own) if self.parks(h, raw) => park_rect(to, own, &self.all),
             _ => to,
@@ -19673,7 +19686,7 @@ unsafe fn ghost_for(
     // The window's rect around its visible frame `raw` (the invisible resize
     // borders), wherever it is parked: the thumbnail source is in window
     // coordinates.
-    let win = adjust_for_border(hwnd_from(h), raw);
+    let win = map.framed(h, raw);
     Some(GhostData {
         owner: h,
         rect,
