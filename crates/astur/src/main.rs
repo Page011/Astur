@@ -7542,6 +7542,11 @@ unsafe fn warmup_done(mgr: &Manager, h: isize) {
     if is_warming(h) {
         return;
     }
+    // Never out of the user's hand: the retile after the drag parks it.
+    if ANY_DRAG.load(Ordering::Relaxed) || NATIVE_DRAG.load(Ordering::Relaxed) != 0 {
+        RETILE_AFTER_DRAG.store(true, Ordering::Relaxed);
+        return;
+    }
     let Some((raw, Vis::Bleed | Vis::Park)) = tile_slot(mgr, h) else {
         return;
     };
@@ -9476,8 +9481,8 @@ struct SnapCache {
     /// Per (hmon, ws): the SLIDE_GEN of the one picture of that workspace
     /// still out with the worker that should become its snapshot. Set when the
     /// manager leaves the workspace with a keepable capture, and for the one a
-    /// slide brings in; removed when it leaves without one, or the snapshot is dropped. A
-    /// returning capture is stored only if it matches, so a late or
+    /// slide brings in; removed when it leaves without one, or the snapshot is
+    /// dropped. A returning capture is stored only if it matches, so a late or
     /// superseded one (a newer departure since, an overlay in the capture, a
     /// reload or display change: snap_clear empties this) can never land as
     /// a stale snapshot after the fact.
