@@ -42,9 +42,9 @@ use layout::{
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL,
-    HANDLE, HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT,
-    SIZE, SYSTEMTIME, WPARAM,
+    CloseHandle, LocalFree, BOOL, BOOLEAN, COLORREF, ERROR_CANCELLED, ERROR_DDE_FAIL, HANDLE,
+    HINSTANCE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LUID, POINT, RECT, SIZE,
+    SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
@@ -89,7 +89,7 @@ use windows::Win32::System::DataExchange::{
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     RemoveClipboardFormatListener, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
@@ -2937,7 +2937,6 @@ fn apply_hook_config(cfg: &Config) {
             unsafe { tray_sync_async(hwnd_from(th)) };
         }
     }
-    login_item_apply(cfg.auto_launch);
     // Logged at startup and on each reload: which placement mode ran is the
     // first question for a misplaced-window report.
     ASYNC_WINDOW_POS.store(cfg.async_window_pos, Ordering::Relaxed);
@@ -20423,7 +20422,7 @@ fn config_dir_notifier(dir: std::path::PathBuf, names: Vec<String>) {
 /// config takes effect without restarting Astur. `unread` = startup could not
 /// read them and is running on defaults: treat the files as changed so the
 /// first check tries again instead of waiting for the user's next save.
-fn config_watcher(unread: bool) {
+fn config_watcher(unread: bool, mut login: Option<bool>) {
     use std::time::SystemTime;
     let wm = config_path("ASTUR_CONFIG", "astur.conf");
     let nav = config_path("ASTUR_NAVBAR", "navbar.conf");
@@ -20464,6 +20463,7 @@ fn config_watcher(unread: bool) {
     if unread {
         debounce.event(Instant::now());
     }
+    unsafe { login_item_sync(login) };
     loop {
         let idle = if failed.is_some() || !CONFIG_NOTIFY_OK.load(Ordering::Relaxed) {
             CONFIG_POLL
@@ -20509,6 +20509,10 @@ fn config_watcher(unread: bool) {
         };
         last = seen;
         failed = None;
+        if cfg.auto_launch != login {
+            login = cfg.auto_launch;
+            unsafe { login_item_sync(login) };
+        }
         // Diff before apply_theme overwrites UI_CFG (the last applied config),
         // so only the subsystems a save actually touched are redone: a colour
         // edit no longer re-enumerates the launcher or rebuilds the bars. The
@@ -25361,7 +25365,6 @@ fn builtin_sys_item(id: &str, wallpaper_dir: &str) -> Option<SysItem> {
             SysAct::RestartAstur,
             true,
         )),
-        "quit_astur" => Some(sys_action("Quit Astur", "power", SysAct::QuitAstur, true)),
         "screenshot" => Some(sys_action(
             "Screenshot",
             "screenshot",
@@ -25432,6 +25435,10 @@ fn build_system_root() -> Vec<SysItem> {
         .iter()
         .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
         .collect();
+    // The tray's Quit goes with its icon, so the menu has one then.
+    if !cfg.tray_icon {
+        setup.push(sys_action("Quit Astur", "power", SysAct::QuitAstur, true));
+    }
     let mut extras: Vec<(String, Vec<SysItem>)> = Vec::new();
     for action in cfg.system_actions {
         let category = action.category.clone();
@@ -25652,11 +25659,7 @@ unsafe fn sysmenu_exec(act: SysAct) {
                 }
             }
         }
-        // This thread is the menu's own; the marker's WM_CLOSE is the exit.
-        SysAct::QuitAstur => {
-            rsb_close();
-            close_to_marker();
-        }
+        SysAct::QuitAstur => quit_astur(),
         SysAct::Screenshot => launcher_launch("ms-screenclip:"),
         SysAct::SetWallpaper(path) => queue_wallpaper(&path),
         SysAct::Command(target) => launcher_launch(&target),
@@ -26359,35 +26362,21 @@ impl Coalesce {
 
 static TRAY_READDS: Coalesce = Coalesce::new();
 
-/// The last `auto_launch` seen: 0 = leave the shortcut alone, 1 = off, 2 = on.
-static LOGIN_ITEM: AtomicU32 = AtomicU32::new(0);
-static LOGIN_SYNCS: Coalesce = Coalesce::new();
-
-/// Make the Startup shortcut match a changed `auto_launch`, on a worker: it
-/// writes a file, and the caller must not wait for a virus scan.
-fn login_item_apply(on: Option<bool>) {
-    let want = on.map_or(0, |on| 1 + u32::from(on));
-    if LOGIN_ITEM.swap(want, Ordering::SeqCst) == want || want == 0 || !LOGIN_SYNCS.request() {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("login-item".to_string())
-        .spawn(|| LOGIN_SYNCS.run(|| unsafe { login_item_sync() }));
-    if spawned.is_err() {
-        LOGIN_SYNCS.abandon();
-    }
-}
-
-unsafe fn login_item_sync() {
-    let want = LOGIN_ITEM.load(Ordering::SeqCst);
-    let (Some(link), Ok(exe)) = (config::login_link(), std::env::current_exe()) else {
+/// Make the Startup shortcut match `auto_launch`; empty leaves it as it is.
+/// On the config watcher's thread: it writes a file.
+unsafe fn login_item_sync(on: Option<bool>) {
+    let (Some(on), Some(link), Ok(exe)) = (on, config::login_link(), std::env::current_exe())
+    else {
         return;
     };
-    if want == 0 {
-        return; // back to empty since the request
+    // Any program of the user's can point that folder somewhere else, and
+    // Astur would write or delete a file there with admin rights.
+    if uac_elevated() {
+        log_info!("auto_launch: left alone, Astur runs as administrator");
+        return;
     }
     let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    if let Err(e) = login_link_set(&link, &exe, want == 2) {
+    if let Err(e) = login_link_set(&link, &exe, on) {
         log_error!("auto_launch: could not update {}: {e}", link.display());
     }
     if com.is_ok() {
@@ -26423,6 +26412,9 @@ unsafe fn login_link_set(
         return Ok(());
     }
     shortcut.SetPath(&HSTRING::from(exe))?;
+    if let Some(dir) = exe.parent() {
+        shortcut.SetWorkingDirectory(&HSTRING::from(dir))?;
+    }
     file.Save(&link, true)
 }
 
@@ -26468,130 +26460,38 @@ unsafe fn tray_remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Resolve `notepad.exe` from System32 so a planted `notepad.exe` beside a
-/// portable binary (e.g. Downloads) cannot shadow the system editor.
-fn notepad_exe() -> std::path::PathBuf {
-    let mut buf = [0u16; 260];
-    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    if n == 0 || n > buf.len() {
-        return "notepad.exe".into();
-    }
-    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("notepad.exe")
-}
-
-/// Create `cfg_path` with `default_config_text()` only if it does not already
-/// exist. Uses `create_new(true)` so concurrent Settings clicks cannot race
-/// and overwrite edits the user already saved.
-fn ensure_config_file(cfg_path: &std::path::Path) {
-    if let Some(parent) = cfg_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(cfg_path)
-    {
-        let _ = std::io::Write::write_all(&mut file, config::default_config_text().as_bytes());
-    }
-}
-
-const ASSOCF_INIT_IGNOREUNKNOWN: u32 = 0x0000_0400;
-const ASSOCSTR_COMMAND: i32 = 1;
-const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
-const ASSOCSTR_DELEGATEEXECUTE: i32 = 18;
-
-/// Evaluate whether `path`'s extension has a registered `open` handler using
-/// an injected `AssocQueryStringW`-like probe `(dot_ext, assocstr) -> (hr, len)`.
-fn has_associated_app_with(
-    path: &std::path::Path,
-    mut query: impl FnMut(&str, i32) -> (i32, u32),
-) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    let dot_ext = format!(".{ext}");
-    [
-        ASSOCSTR_COMMAND,
-        ASSOCSTR_DELEGATEEXECUTE,
-        ASSOCSTR_FRIENDLYAPPNAME,
-    ]
-    .iter()
-    .any(|&kind| {
-        let (hr, len) = query(&dot_ext, kind);
-        // S_OK (0) or S_FALSE (1) with non-empty length indicates a handler exists.
-        hr >= 0 && len > 1
-    })
-}
-
-/// True when Windows has a registered `open` handler (classic command or
-/// `DelegateExecute` / packaged app) for `path`'s extension. Uses
-/// `AssocQueryStringW` with `ASSOCF_INIT_IGNOREUNKNOWN` so Windows' "Pick an
-/// app" fallback does not count as an existing association.
-unsafe fn has_associated_app(path: &std::path::Path) -> bool {
-    type AssocQueryFn =
-        unsafe extern "system" fn(u32, i32, PCWSTR, PCWSTR, *mut u16, *mut u32) -> i32;
-
-    let Ok(shlwapi) = LoadLibraryW(w!("shlwapi.dll")) else {
-        return false;
-    };
-    let found = if let Some(proc) = GetProcAddress(shlwapi, s!("AssocQueryStringW")) {
-        let assoc_query: AssocQueryFn = core::mem::transmute(proc);
-        has_associated_app_with(path, |dot_ext, kind| {
-            let ext_w: Vec<u16> = dot_ext.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut len: u32 = 0;
-            let hr = assoc_query(
-                ASSOCF_INIT_IGNOREUNKNOWN,
-                kind,
-                PCWSTR(ext_w.as_ptr()),
-                w!("open"),
-                core::ptr::null_mut(),
-                &mut len,
-            );
-            (hr, len)
-        })
-    } else {
-        false
-    };
-    let _ = FreeLibrary(shlwapi);
-    found
+/// Quit, from the tray or the power menu: the marker's WM_CLOSE is the exit.
+/// The icon goes here, so an app that holds up the restore cannot leave it.
+unsafe fn quit_astur() {
+    rsb_close();
+    close_to_marker();
+    tray_remove(hwnd_from(TRAY_HWND.load(Ordering::Acquire)));
 }
 
 /// Open `astur.conf` in the app Windows has for .conf files, or Notepad when
-/// there is none. Looked up first: for a file with no app, ShellExecute shows
-/// "Pick an application" and reports success (measured on Windows 11).
-unsafe fn open_config_in_default_editor() {
-    let cfg_path = config_path("ASTUR_CONFIG", "astur.conf");
-    ensure_config_file(&cfg_path);
-    log_info!("opening {} in an editor", cfg_path.display());
-    // COM and SEE_MASK_NOASYNC: the calling thread ends right after this, and
-    // ShellExecute would otherwise be cut off before the app starts.
-    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    let quoted = format!("\"{}\"", cfg_path.display());
-    let (file, args) = if has_associated_app(&cfg_path) {
-        (cfg_path, "")
-    } else {
-        (notepad_exe(), quoted.as_str())
+/// there is none. Asked first: for a file with no app, Windows shows "Pick an
+/// application" and reports success (measured on Windows 11).
+unsafe fn open_config_in_editor() {
+    use windows::Win32::UI::Shell::{
+        AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME,
     };
-    if uac_elevated() {
-        shell_execute_unelevated(&file.to_string_lossy(), args, SW_SHOW.0);
+    let path = config_path("ASTUR_CONFIG", "astur.conf");
+    let path = path.display();
+    let mut len = 0;
+    let has_app = AssocQueryStringW(
+        ASSOCF_INIT_IGNOREUNKNOWN,
+        ASSOCSTR_FRIENDLYAPPNAME,
+        w!(".conf"),
+        w!("open"),
+        windows::core::PWSTR::null(),
+        &mut len,
+    )
+    .is_ok();
+    if has_app {
+        launch(&path.to_string());
     } else {
-        let file = HSTRING::from(file.as_path());
-        let args = HSTRING::from(args);
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
-            lpVerb: w!("open"),
-            lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: PCWSTR(args.as_ptr()),
-            nShow: SW_SHOW.0,
-            ..Default::default()
-        };
-        if let Err(e) = ShellExecuteExW(&mut info) {
-            log_error!("could not open astur.conf: {e}");
-        }
-    }
-    if com.is_ok() {
-        CoUninitialize();
+        let notepad = cmd_exe().with_file_name("notepad.exe");
+        launch(&format!("\"{}\" \"{path}\"", notepad.display()));
     }
 }
 
@@ -26608,21 +26508,13 @@ unsafe fn tray_open_settings() {
         push_cmd(Cmd::ActivateWindow(open.0 as isize));
         return;
     }
-    let settings_exe = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("astur-settings.exe")));
-    if let Some(path) = settings_exe.filter(|p| p.is_file()) {
-        match std::process::Command::new(&path).spawn() {
-            Ok(_) => return,
-            Err(error) => {
-                log_error!(
-                    "could not launch {}: {error}; opening astur.conf instead",
-                    path.display()
-                );
-            }
-        }
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe.with_file_name("astur-settings.exe")).spawn()
+    });
+    if let Err(e) = started {
+        log_error!("astur-settings.exe not started ({e}); opening astur.conf instead");
+        open_config_in_editor();
     }
-    open_config_in_default_editor();
 }
 
 /// `tray_open_settings` on its own thread. The tray window lives on the main
@@ -26646,10 +26538,7 @@ fn tray_readd_msg(msg: u32, taskbar_created: u32) -> bool {
 
 unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if tray_readd_msg(msg, TRAY_TASKBAR_MSG.load(Ordering::Relaxed)) {
-        // Only re-add after Explorer restarts when the tray icon is enabled.
-        if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
-            tray_sync_async(h);
-        }
+        tray_sync_async(h);
         return LRESULT(0);
     }
     if msg == WM_TRAY {
@@ -26679,12 +26568,7 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = DestroyMenu(menu);
                 match cmd.0 as usize {
                     TRAY_SETTINGS => tray_open_settings_async(),
-                    TRAY_QUIT => {
-                        tray_remove(h);
-                        rsb_close();
-                        restore_all_windows();
-                        PostQuitMessage(0);
-                    }
+                    TRAY_QUIT => quit_astur(),
                     _ => {}
                 }
             }
@@ -26694,9 +26578,9 @@ unsafe extern "system" fn tray_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     DefWindowProcW(h, msg, w, l)
 }
 
-/// Register + create the hidden tray window and optionally add the tray icon.
-/// Always creates the hidden window so toggling `tray_icon` hot-reloads live.
-unsafe fn setup_tray(hinst: HINSTANCE, show_icon: bool) -> Option<HWND> {
+/// Register + create the hidden tray window, and its icon unless `tray_icon`
+/// is off: the window is there either way, so switching that works live.
+unsafe fn setup_tray(hinst: HINSTANCE) -> Option<HWND> {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wndproc),
         hInstance: hinst,
@@ -26720,7 +26604,6 @@ unsafe fn setup_tray(hinst: HINSTANCE, show_icon: bool) -> Option<HWND> {
     )
     .ok()?;
     TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-    TRAY_ICON_ENABLED.store(show_icon, Ordering::Release);
     // The marker registers the same name later and gets the same number; this
     // window is made first and keeps its own copy. Elevated, UIPI would drop
     // the broadcast from a medium-IL taskbar unless allowed, as for the marker.
@@ -26729,9 +26612,7 @@ unsafe fn setup_tray(hinst: HINSTANCE, show_icon: bool) -> Option<HWND> {
     if taskbar_created != 0 && process_elevated() {
         let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None);
     }
-    if show_icon {
-        tray_add(hwnd);
-    }
+    tray_sync_async(hwnd);
     Some(hwnd)
 }
 
@@ -27308,7 +27189,7 @@ fn main() {
             attach_parent_console();
             console_write("Astur is already running.\n");
             message_box(
-                "Astur is already running.\n\nUse the tray icon to open Settings or quit it.",
+                "Astur is already running.\n\nOpen Settings or quit it from the tray icon, or press Alt+Shift+Space.",
             );
             std::process::exit(0);
         }
@@ -27538,9 +27419,7 @@ fn main() {
             );
         }
 
-        // System tray icon — hidden when `tray_icon = false` so Astur runs as a
-        // quiet background service (hot-reloaded).
-        let tray = setup_tray(hinst, cfg.tray_icon);
+        let tray = setup_tray(hinst);
         let tray_hwnd = tray.map_or(0, |h| h.0 as isize);
         spawn_named("windows-theme", move || windows_theme_worker(tray_hwnd));
         spawn_named("windows-accent", || {
@@ -27601,7 +27480,9 @@ fn main() {
         // Hidden window that holds the keyboard when focus is on nothing (#25).
         spawn_named("focus-sink", focus_sink_thread);
         // Hot-reload config files on save.
-        spawn_named("config-watcher", move || config_watcher(cfg_unread));
+        spawn_named("config-watcher", move || {
+            config_watcher(cfg_unread, cfg.auto_launch)
+        });
         // Put the input hooks back if Windows silently drops them.
         spawn_named("hook-watchdog", hook_watchdog);
         // Optional local-only named-pipe command API; blocks on its own worker.
@@ -33217,60 +33098,5 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
-    }
-
-    #[test]
-    fn ensure_config_file_creates_once_and_preserves_existing() {
-        let dir = std::env::temp_dir().join(format!("astur-ensure-cfg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("astur.conf");
-        ensure_config_file(&path);
-        assert!(path.is_file());
-        std::fs::write(&path, "custom = 1\n").unwrap();
-        ensure_config_file(&path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom = 1\n");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let np = notepad_exe();
-        assert!(np.is_absolute(), "expected System32 path, got {np:?}");
-        assert!(
-            np.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")),
-            "expected notepad.exe, got {np:?}"
-        );
-        let no_assoc = -2_147_023_741i32; // HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)
-                                          // Classic command handler.
-        assert!(has_associated_app_with(
-            std::path::Path::new("astur.conf"),
-            |ext, kind| {
-                assert_eq!(ext, ".conf");
-                if kind == ASSOCSTR_COMMAND {
-                    (1, 32)
-                } else {
-                    (no_assoc, 0)
-                }
-            }
-        ));
-        // Delegated-only handler (no classic command string).
-        assert!(has_associated_app_with(
-            std::path::Path::new("astur.conf"),
-            |_, kind| {
-                if kind == ASSOCSTR_DELEGATEEXECUTE {
-                    (1, 39)
-                } else {
-                    (no_assoc, 0)
-                }
-            }
-        ));
-        // Unassociated extension and extensionless file both return false.
-        assert!(!has_associated_app_with(
-            std::path::Path::new("astur.conf"),
-            |_, _| (no_assoc, 0)
-        ));
-        assert!(!has_associated_app_with(
-            std::path::Path::new("astur"),
-            |_, _| (1, 10)
-        ));
     }
 }

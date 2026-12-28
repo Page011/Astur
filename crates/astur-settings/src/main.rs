@@ -3025,7 +3025,7 @@ impl App {
             f,
             (
                 "Show tray icon",
-                "Off hides the notification area icon so Astur runs quietly in the background.",
+                "Quit is in the power menu while it is hidden.",
                 "tray_icon",
             ),
             &mut c.tray_icon,
@@ -3341,7 +3341,7 @@ impl App {
                 if sys::restart_astur() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
-                    self.error = Some("Couldn't ask Astur to restart: close Settings, quit Astur from the tray and start it again.".into());
+                    self.error = Some("Couldn't ask Astur to restart: close Settings, quit Astur and start it again.".into());
                 }
             }
         }
@@ -3513,20 +3513,20 @@ fn row<T: PartialEq + Clone>(
 }
 
 /// An on/off row. Returns true when the value changed (click or reset).
-/// Before "Launch at login" first changes: the states Undo goes back to must
-/// say what the shortcut `was`. Left empty, Astur would leave it as it is now.
-fn keep_login(was: bool, undo: &mut [State], now: [&mut State; 2]) {
-    for s in undo.iter_mut().chain(now) {
-        s.0.auto_launch.get_or_insert(was);
-    }
-}
-
 fn toggle(ui: &mut Ui, f: &mut Find, meta: Meta, v: &mut bool, d: bool) -> bool {
     let before = *v;
     row(ui, f, meta, v, &d, |ui, v| {
         toggle_switch(ui, v);
     });
     *v != before
+}
+
+/// Before "Launch at login" first changes: the states Undo goes back to must
+/// say what the shortcut `was`. Left empty, Astur would leave it as it is now.
+fn keep_login(was: bool, undo: &mut [State], now: [&mut State; 2]) {
+    for s in undo.iter_mut().chain(now) {
+        s.0.auto_launch.get_or_insert(was);
+    }
 }
 
 fn text(ui: &mut Ui, f: &mut Find, meta: Meta, v: &mut String, d: &str) {
@@ -6123,7 +6123,7 @@ const ICON_NAMES: &str = "app browser calculator clipboard command file folder g
 /// The power menu's built-ins (astur main.rs builtin_sys_item), as (name,
 /// label): the Power section's six, then the Astur section's. Either list
 /// takes any of them.
-const SYSTEM_ITEMS: [(&str, &str); 13] = [
+const SYSTEM_ITEMS: [(&str, &str); 12] = [
     ("lock", "Lock"),
     ("sleep", "Sleep"),
     ("hibernate", "Hibernate"),
@@ -6134,7 +6134,6 @@ const SYSTEM_ITEMS: [(&str, &str); 13] = [
     ("open_config", "Open config folder"),
     ("reload", "Reload configuration"),
     ("restart_astur", "Restart Astur"),
-    ("quit_astur", "Quit Astur"),
     ("screenshot", "Screenshot"),
     ("wallpapers", "Wallpaper"),
 ];

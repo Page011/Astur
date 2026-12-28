@@ -38,9 +38,8 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
   own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`.
 
-Quit: right-click the tray icon > **Quit**, or Alt+Shift+Space > **Quit Astur**.
-Tray icon hidden and no **Quit Astur** in that menu? Tick it in Settings, or add
-`quit_astur` to `system_setup_items` in `astur.conf`.
+Quit: right-click the tray icon > **Quit**. With the icon hidden:
+Alt+Shift+Space > **Setup** > **Quit Astur**.
 
 ## Keys
 

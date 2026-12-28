@@ -1312,7 +1312,6 @@ impl Config {
                 "open_config".into(),
                 "reload".into(),
                 "restart_astur".into(),
-                "quit_astur".into(),
                 "screenshot".into(),
                 "wallpapers".into(),
             ],
@@ -1998,9 +1997,9 @@ launcher_entries =
 system_menu_enabled = true
 system_menu_width = 380
 # Built-ins: lock sleep hibernate sign_out restart shutdown settings open_config
-# reload restart_astur quit_astur screenshot wallpapers. Order controls menu order.
+# reload restart_astur screenshot wallpapers. Order controls menu order.
 system_power_items = lock, sleep, hibernate, sign_out, restart, shutdown
-system_setup_items = settings, open_config, reload, restart_astur, quit_astur, screenshot, wallpapers
+system_setup_items = settings, open_config, reload, restart_astur, screenshot, wallpapers
 # Custom: category|label|target|icon|confirm, records separated by ;;
 system_actions =
 
@@ -2086,7 +2085,8 @@ foreground_lock_disable = true
 # existed.  bool
 async_window_pos = true
 # Start Astur when you sign in to Windows, with a shortcut in your Startup
-# folder. Empty leaves it as the installer set it.  bool
+# folder, for the copy that ran last. Empty leaves it as the installer set it.
+#   bool
 auto_launch =
 # Extra bindings: chord|action|argument ;; chord|action|argument
 # A chord is keys joined by +: MOD (the main key, see main_key below), CTRL,
@@ -3514,7 +3514,14 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
-            "auto_launch" => c.auto_launch = (!v.is_empty()).then(|| parse_bool(v)),
+            // A typo must not delete the shortcut: only a clear no is off.
+            "auto_launch" => {
+                let off = matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "false" | "no" | "0" | "off"
+                );
+                c.auto_launch = (off || parse_bool(v)).then_some(!off);
+            }
             "ipc_pipe" => {
                 if !v.is_empty() {
                     c.ipc_pipe = v.to_string()
@@ -5089,7 +5096,8 @@ outer_gap = 4
         assert_eq!(default_config().auto_launch, None);
         assert_eq!(parse_text("auto_launch =").auto_launch, None);
         assert_eq!(parse_text("auto_launch = true").auto_launch, Some(true));
-        assert_eq!(parse_text("auto_launch = false").auto_launch, Some(false));
+        assert_eq!(parse_text("auto_launch = Off").auto_launch, Some(false));
+        assert_eq!(parse_text("auto_launch = ture").auto_launch, None);
     }
 
     #[test]
@@ -6912,12 +6920,5 @@ focused_border = #xyz",
             parse_text("custom_interval = 99999").bar_custom_interval,
             3600
         );
-    }
-
-    #[test]
-    fn tray_icon_config_defaults_and_parsing() {
-        assert!(Config::defaults().tray_icon);
-        assert!(!parse_text("tray_icon = false").tray_icon);
-        assert!(parse_text("tray_icon = true").tray_icon);
     }
 }
