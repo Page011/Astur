@@ -75,6 +75,10 @@ Name: "{group}\Uninstall Astur"; Filename: "{uninstallexe}"
 ; Optional autostart: a shortcut in the user's Startup folder (no registry, easy to see/remove).
 Name: "{userstartup}\Astur"; Filename: "{app}\{#AppExe}"; Tasks: startup
 
+[UninstallDelete]
+; The same shortcut when Astur made it (auto_launch in astur.conf).
+Type: files; Name: "{userstartup}\Astur.lnk"
+
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Astur now"; Flags: nowait postinstall skipifsilent
 

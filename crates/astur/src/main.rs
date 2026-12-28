@@ -78,8 +78,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_ALL,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -123,12 +123,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory, IShellLinkW,
     SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList, ShellExecuteExW, ShellExecuteW,
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    ShellLink, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOZONECHECKS,
     SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
-    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    SHIL_LARGE, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
@@ -2937,6 +2937,7 @@ fn apply_hook_config(cfg: &Config) {
             unsafe { tray_sync_async(hwnd_from(th)) };
         }
     }
+    login_item_apply(cfg.auto_launch);
     // Logged at startup and on each reload: which placement mode ran is the
     // first question for a misplaced-window report.
     ASYNC_WINDOW_POS.store(cfg.async_window_pos, Ordering::Relaxed);
@@ -26402,6 +26403,73 @@ impl Coalesce {
 
 static TRAY_READDS: Coalesce = Coalesce::new();
 
+/// The last `auto_launch` seen: 0 = leave the shortcut alone, 1 = off, 2 = on.
+static LOGIN_ITEM: AtomicU32 = AtomicU32::new(0);
+static LOGIN_SYNCS: Coalesce = Coalesce::new();
+
+/// Make the Startup shortcut match a changed `auto_launch`, on a worker: it
+/// writes a file, and the caller must not wait for a virus scan.
+fn login_item_apply(on: Option<bool>) {
+    let want = on.map_or(0, |on| 1 + u32::from(on));
+    if LOGIN_ITEM.swap(want, Ordering::SeqCst) == want || want == 0 || !LOGIN_SYNCS.request() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("login-item".to_string())
+        .spawn(|| LOGIN_SYNCS.run(|| unsafe { login_item_sync() }));
+    if spawned.is_err() {
+        LOGIN_SYNCS.abandon();
+    }
+}
+
+unsafe fn login_item_sync() {
+    let want = LOGIN_ITEM.load(Ordering::SeqCst);
+    let (Some(link), Ok(exe)) = (config::login_link(), std::env::current_exe()) else {
+        return;
+    };
+    if want == 0 {
+        return; // back to empty since the request
+    }
+    let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if let Err(e) = login_link_set(&link, &exe, want == 2) {
+        log_error!("auto_launch: could not update {}: {e}", link.display());
+    }
+    if com.is_ok() {
+        CoUninitialize();
+    }
+}
+
+/// Make `link` a shortcut to `exe` (`on`), or remove it. One that points there
+/// already is not written again. Needs COM on the calling thread.
+unsafe fn login_link_set(
+    link: &std::path::Path,
+    exe: &std::path::Path,
+    on: bool,
+) -> windows::core::Result<()> {
+    if !on {
+        return match std::fs::remove_file(link) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let shortcut: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    let file: IPersistFile = shortcut.cast()?;
+    let link = HSTRING::from(link);
+    let mut now = [0u16; 1024];
+    if file.Load(&link, STGM_READ).is_ok()
+        && shortcut
+            .GetPath(&mut now, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_ok()
+        && String::from_utf16_lossy(&now)
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case(&exe.to_string_lossy())
+    {
+        return Ok(());
+    }
+    shortcut.SetPath(&HSTRING::from(exe))?;
+    file.Save(&link, true)
+}
+
 unsafe fn tray_sync(hwnd: HWND) {
     if TRAY_ICON_ENABLED.load(Ordering::Acquire) {
         tray_add(hwnd);
@@ -33143,6 +33211,36 @@ mod tests {
         assert!(!uncloak_retry_live(&slots, 0x20, 0));
         assert!(uncloak_retry_live(&slots, 0x10, 0));
         assert!(uncloak_retry_live(&slots, 0x50, 0));
+    }
+
+    #[test]
+    fn the_login_shortcut_follows_the_exe_and_goes_when_off() {
+        let dir = std::env::temp_dir().join(format!("astur-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("Astur.lnk");
+        let (one, two) = (dir.join("one.exe"), dir.join("two.exe"));
+        // SAFETY: COM is up on this thread for every shortcut call.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            login_link_set(&link, &one, true).unwrap();
+            let first = std::fs::read(&link).unwrap();
+            // Marked read-only, it could not be written: the same exe leaves it be.
+            let mut p = std::fs::metadata(&link).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&link, p.clone()).unwrap();
+            login_link_set(&link, &one, true).unwrap();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            std::fs::set_permissions(&link, p).unwrap();
+            // A moved exe is followed.
+            login_link_set(&link, &two, true).unwrap();
+            assert_ne!(std::fs::read(&link).unwrap(), first);
+            login_link_set(&link, &two, false).unwrap();
+            assert!(!link.exists());
+            login_link_set(&link, &two, false).unwrap(); // none there: fine
+            CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

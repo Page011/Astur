@@ -3001,6 +3001,23 @@ impl App {
             d.persist_state,
         );
         section(ui, f, "Background");
+        let mut login = c
+            .auto_launch
+            .unwrap_or_else(|| astur_config::login_link().is_some_and(|link| link.is_file()));
+        let was = login;
+        if toggle(
+            ui,
+            f,
+            (
+                "Launch at login",
+                "Starts Astur when you sign in to Windows.",
+                "auto_launch",
+            ),
+            &mut login,
+            was,
+        ) {
+            c.auto_launch = Some(login);
+        }
         toggle(
             ui,
             f,
@@ -6776,6 +6793,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
             "status_bar",
             c.status_bar.map_or("", StatusBar::name).to_string(),
         ),
+        // Empty: never set here, so the shortcut stays as it is.
+        ("auto_launch", c.auto_launch.map_or(String::new(), b)),
         ("foreground_lock_disable", b(c.foreground_lock_disable)),
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),

@@ -144,6 +144,8 @@ pub struct Config {
     pub yasb_port: u16,
     /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
     pub status_bar: Option<StatusBar>,
+    /// `auto_launch`; `None` leaves the Startup shortcut as it is.
+    pub auto_launch: Option<bool>,
     /// Allow the IPC `launch` verb to run arbitrary commands. Off by default:
     /// scripting a window manager rarely needs arbitrary exec, and leaving it on
     /// makes Astur a convenient parent process for something else already
@@ -1332,6 +1334,7 @@ impl Config {
             yasb_enabled: false,
             yasb_port: 6123,
             status_bar: None,
+            auto_launch: None,
             ipc_allow_launch: false,
             foreground_lock_disable: true,
             async_window_pos: true,
@@ -2082,6 +2085,9 @@ foreground_lock_disable = true
 # after a re-tile; Astur then waits for each app, as it did before this key
 # existed.  bool
 async_window_pos = true
+# Start Astur when you sign in to Windows, with a shortcut in your Startup
+# folder. Empty leaves it as the installer set it.  bool
+auto_launch =
 # Extra bindings: chord|action|argument ;; chord|action|argument
 # A chord is keys joined by +: MOD (the main key, see main_key below), CTRL,
 # SHIFT, ALT, WIN and one key name. It needs MOD, ALT or WIN. With
@@ -2970,6 +2976,14 @@ pub fn config_path(env: &str, name: &str) -> PathBuf {
     resolve_path(env, name, |k| std::env::var(k).ok(), |p| p.is_dir())
 }
 
+/// The shortcut that starts Astur at sign-in; the installer makes the same one.
+/// ponytail: the standard Startup folder, not one a policy moved elsewhere.
+pub fn login_link() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let startup = r"Microsoft\Windows\Start Menu\Programs\Startup\Astur.lnk";
+    Some(PathBuf::from(appdata).join(startup))
+}
+
 fn resolve_path(
     env: &str,
     name: &str,
@@ -3500,6 +3514,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
+            "auto_launch" => c.auto_launch = (!v.is_empty()).then(|| parse_bool(v)),
             "ipc_pipe" => {
                 if !v.is_empty() {
                     c.ipc_pipe = v.to_string()
@@ -4033,6 +4048,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_enabled,
         yasb_port,
         status_bar,
+        auto_launch,
         ipc_allow_launch,
         foreground_lock_disable,
         async_window_pos,
@@ -4210,7 +4226,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: yasb_enabled, yasb_port);
-    diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
+    diff!(live: auto_launch, persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
     diff!(live: tray_icon);
@@ -5066,6 +5082,14 @@ outer_gap = 4
             default_config_text(),
             "a round trip restores the template"
         );
+    }
+
+    #[test]
+    fn auto_launch_left_empty_changes_nothing() {
+        assert_eq!(default_config().auto_launch, None);
+        assert_eq!(parse_text("auto_launch =").auto_launch, None);
+        assert_eq!(parse_text("auto_launch = true").auto_launch, Some(true));
+        assert_eq!(parse_text("auto_launch = false").auto_launch, Some(false));
     }
 
     #[test]
