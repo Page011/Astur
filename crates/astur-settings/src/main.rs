@@ -6242,7 +6242,7 @@ const KINDS: [(Kind, &str, &str); 5] = [
 
 /// The built-in icon names (astur main.rs is_builtin_icon), as the README
 /// lists them.
-const ICON_NAMES: &str = "app browser calculator clipboard command file folder grid lock media power power-circle reload restart screenshot search settings setup signout sleep terminal wallpaper web window";
+const ICON_NAMES: &str = "app browser calculator clipboard command file folder grid hibernate lock media power power-circle quit reload restart screenshot search settings setup signout sleep terminal wallpaper web window";
 
 /// The power menu's built-ins (astur main.rs builtin_sys_item), as (name,
 /// label): the Power section's six, then the Astur section's. Either list
