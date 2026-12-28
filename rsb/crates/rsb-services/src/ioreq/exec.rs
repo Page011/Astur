@@ -886,15 +886,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("tool.exe");
         std::fs::write(&exe, "x").unwrap();
-        // Everyone may read and run it, nobody may write; it is still this user's own.
-        icacls(&dir, &["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"]);
-        let write = try_open(&exe, FILE_WRITE_DATA, FILE_ATTRIBUTE_NORMAL);
+        // Everyone may read, nobody may add a file (denied: an administrator is also granted it by
+        // name); the folder is still this user's own.
+        icacls(&dir, &["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(RX)", "/deny", "*S-1-1-0:(WD)"]);
+        let write = try_open(&dir, FILE_WRITE_DATA, FILE_FLAG_BACKUP_SEMANTICS);
         let why = hardened_refusal(&exe);
         icacls(&dir, &["/reset", "/t"]);
         std::fs::remove_dir_all(&dir).unwrap();
-        // GitHub's runners are administrators, who may write to it all the same.
-        let admin = std::env::var_os("RSB_TESTS_IGNORE_ELEVATION").is_some();
-        assert!(admin || !writable(write), "{write:?}");
+        assert!(!writable(write), "{write:?}");
         assert_eq!(why, Some("in a folder any app can change"));
     }
 
