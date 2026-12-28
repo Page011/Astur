@@ -2085,6 +2085,18 @@ impl App {
                 ui,
                 f,
                 (
+                    "Slide direction",
+                    "Which way a workspace slide moves. Vertical brings the next workspace in from below, like niri.",
+                    "workspace_slide_axis",
+                ),
+                &mut c.workspace_slide_axis,
+                &d.workspace_slide_axis,
+                &[("horizontal", "Horizontal"), ("vertical", "Vertical")],
+            );
+            pick(
+                ui,
+                f,
+                (
                     "Window moves",
                     "Opening, closing, moving and re-tiling windows.",
                     "window_anim",
@@ -6575,6 +6587,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("animation_ms", c.animation_ms.to_string()),
         ("workspace_slide", b(c.workspace_slide)),
         ("workspace_anim", c.workspace_anim.clone()),
+        ("workspace_slide_axis", c.workspace_slide_axis.clone()),
         ("window_anim", c.window_anim.clone()),
         ("theme", c.theme.clone()),
         ("acrylic", b(c.acrylic)),
