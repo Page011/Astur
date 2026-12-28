@@ -7463,8 +7463,9 @@ fn slot_forget(h: isize) {
 /// off). Absent = cold, so an unknown window is never thumbnailed blank: a
 /// false cold costs a snapshot, a false warm a white slide. Manager thread
 /// only (a static because placement takes `&Manager`, like LAST_SLOT);
-/// pruned in sync_managed.
-static WARM: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
+/// pruned in sync_managed. The value: when its warm-up ends (place_warmup),
+/// already past for a window placed the normal way.
+static WARM: Mutex<Option<HashMap<isize, Instant>>> = Mutex::new(None);
 
 /// `h` was placed on screen while shown: it paints there, so its surface is
 /// current again and any snapshot of it is not needed any more.
@@ -7477,10 +7478,20 @@ fn warm_note(h: isize) {
         .lock()
         .unwrap()
         .get_or_insert_with(Default::default)
-        .insert(h);
+        .insert(h, Instant::now())
+        .is_none();
     if newly {
         cold_evict(h);
     }
+}
+
+/// `h` is still painting at its warm-up spot (place_warmup).
+fn is_warming(h: isize) -> bool {
+    WARM.lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.get(&h))
+        .is_some_and(|end| *end > Instant::now())
 }
 
 /// `h` is cold from now on (hidden, minimised). A snapshot of it predates
@@ -7496,7 +7507,7 @@ fn is_warm(h: isize) -> bool {
     WARM.lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|s| s.contains(&h))
+        .is_some_and(|s| s.contains_key(&h))
 }
 
 /// Send tile `h` to its layout slot `raw` through `map` (call it after any
@@ -7535,6 +7546,8 @@ unsafe fn place_slot(h: isize, raw: RECT, map: &PlaceMap) -> RECT {
     set_pos_raw(h, to);
     if !map.parks(h, raw) && IsWindowVisible(hwnd_from(h)).as_bool() {
         warm_note(h);
+    } else if is_warming(h) {
+        warm_forget(h); // parked before it had time to paint
     }
     to
 }
@@ -7551,8 +7564,15 @@ const WARMUP_MS: u64 = 300;
 /// layered ghost, so Chromium does not count it as covering the tile); then
 /// on screen, where it paints. Warm from now on, so its ghost shows its live
 /// thumbnail; WARMUP_MS later Cmd::WarmupDone parks it, keeping its frame.
+/// A retile meanwhile only moves it along. Known limit: a dimmed tile above
+/// it lets it show through faintly for that moment.
 unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
-    if let Some((_, after)) = z_ends(h, peers) {
+    if is_warming(h) {
+        set_pos_raw(h, to);
+        return;
+    }
+    // Never below a topmost one: that would make `h` topmost too.
+    if let Some((_, after)) = z_ends(h, peers).filter(|e| !is_topmost(e.1)) {
         let _ = SetWindowPos(
             hwnd_from(h),
             after,
@@ -7568,11 +7588,19 @@ unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
     }
     set_pos_raw(h, to);
     warm_note(h);
+    let end = Instant::now() + std::time::Duration::from_millis(WARMUP_MS);
+    if let Some(s) = WARM.lock().unwrap().as_mut() {
+        s.insert(h, end);
+    }
     log_debug!("strip warm-up {h:#x} at {to:?}");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(WARMUP_MS));
         push_cmd(Cmd::WarmupDone(h));
     });
+}
+
+unsafe fn is_topmost(h: HWND) -> bool {
+    GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
 }
 
 /// The highest and lowest of `peers` in the z-order (shown ones, `h`
@@ -7596,8 +7624,12 @@ unsafe fn z_ends(h: isize, peers: &[isize]) -> Option<(HWND, HWND)> {
 /// Cmd::WarmupDone: park tile `h` at its slot, now warm, if it is still on
 /// its monitor's active workspace and still parks there; a retile since
 /// (a scroll, a switch) has placed it already. Only `h` moves, with no
-/// motion: one under way is left alone.
+/// motion: one under way is left alone. A timer from an earlier visit finds
+/// the present warm-up still running and leaves it.
 unsafe fn warmup_done(mgr: &Manager, h: isize) {
+    if is_warming(h) {
+        return;
+    }
     let Some((mi, wi)) = mgr.locate(h) else {
         return;
     };
@@ -7687,7 +7719,8 @@ impl PlaceMap {
     /// bleed, so its peek ghost would show a blank surface (WARM: every tile
     /// of a workspace switched back to is cold, and a Chromium app paints
     /// nothing at a park spot, not even for PrintWindow). Its slot moved
-    /// inside the monitor (layout::warmup_rect), border-corrected. Only a
+    /// inside the monitor (layout::warmup_rect), border-corrected. Never one
+    /// pinned on top: going below the others would unpin it. Only a
     /// shown window: a hidden workspace's are laid out unseen.
     unsafe fn warmup(&self, h: isize, raw: RECT) -> Option<RECT> {
         let own = self.own?;
@@ -7695,7 +7728,8 @@ impl PlaceMap {
             || self.hidden.contains(&h)
             || !self.parks(h, raw)
             || classify(raw, own, &[]) != Vis::Peek
-            || is_warm(h)
+            || (is_warm(h) && !is_warming(h))
+            || is_topmost(hwnd_from(h))
             || !IsWindowVisible(hwnd_from(h)).as_bool()
         {
             return None;
@@ -8274,6 +8308,8 @@ unsafe fn motion_tiles(
         // On no monitor at all = at its park spot (unpark_window's test).
         let parked = MonitorFromRect(&frame, MONITOR_DEFAULTTONULL).0.is_null();
         let from = match (parked, slot) {
+            // Warming up (place_warmup): on screen, but at no place of its own.
+            (false, Some(s)) if is_warming(h) => s,
             (false, _) => frame,
             (true, Some(s)) => s,
             (true, None) => continue,
@@ -11793,7 +11829,7 @@ unsafe fn cold_request(mgr: &Manager) {
                 continue;
             };
             for &h in ws.windows.iter().filter(|h| !ws.floating.contains(h)) {
-                if warm.as_ref().is_some_and(|w| w.contains(&h)) {
+                if warm.as_ref().is_some_and(|w| w.contains_key(&h)) {
                     continue;
                 }
                 if let (Some(&r), Some(&s)) = (sent.get(&h), slots.get(&h)) {
@@ -19809,7 +19845,7 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
             bottom: ht,
         },
         rcSource: d.src,
-        opacity: d.alpha,
+        opacity: 255,
         fVisible: BOOL(1),
         fSourceClientAreaOnly: BOOL(0),
     };
@@ -19817,6 +19853,9 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
         return false;
     }
     let hg = hwnd_from(g.hwnd);
+    // The dimming on the window, not the thumbnail: under that is the class's
+    // black, not the wallpaper a dimmed tile shows. 254: see ghost_create.
+    let _ = SetLayeredWindowAttributes(hg, COLORREF(0), d.alpha.min(254), LWA_ALPHA);
     let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
     // Below the highest tile, so whatever covers the tiles (a fullscreen
     // app, a floating window) covers the ghost too; nothing tiled overlaps a
@@ -19826,7 +19865,7 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
     // refused insert-after must not leave it where it was.
     let after = match hwnd_from(d.below) {
         a if d.below == 0 || !IsWindowVisible(a).as_bool() => HWND_TOP,
-        a if GetWindowLongPtrW(a, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 => HWND_NOTOPMOST,
+        a if is_topmost(a) => HWND_NOTOPMOST,
         a => a,
     };
     if SetWindowPos(hg, after, d.rect.left, d.rect.top, w, ht, flags).is_err() {
@@ -20904,7 +20943,7 @@ fn sync_managed(mgr: &Manager) {
         slots.retain(|h, _| map.contains_key(h));
     }
     if let Some(warm) = WARM.lock().unwrap().as_mut() {
-        warm.retain(|h| map.contains_key(h));
+        warm.retain(|h, _| map.contains_key(h));
     }
     if let Some(exe) = EXE_CACHE.lock().unwrap().as_mut() {
         exe.retain(|h, _| map.contains_key(h));
