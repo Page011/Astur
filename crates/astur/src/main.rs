@@ -7530,10 +7530,15 @@ unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
     let time = std::time::Duration::from_millis(WARMUP_MS);
     warm_note(h, Instant::now() + time);
     log_debug!("strip warm-up {h:#x} at {to:?}");
-    std::thread::spawn(move || {
+    let timer = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(time);
         push_cmd(Cmd::WarmupDone(h));
     });
+    if timer.is_err() {
+        // No thread to be had: park it now.
+        warm_note(h, Instant::now());
+        push_cmd(Cmd::WarmupDone(h));
+    }
 }
 
 unsafe fn is_topmost(h: HWND) -> bool {
@@ -26227,7 +26232,7 @@ unsafe fn open_config_in_editor() {
     )
     .is_ok();
     if has_app {
-        launch(&path.to_string());
+        launch(&format!("\"{path}\""));
     } else {
         let notepad = cmd_exe().with_file_name("notepad.exe");
         launch(&format!("\"{}\" \"{path}\"", notepad.display()));

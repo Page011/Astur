@@ -11473,14 +11473,17 @@ mod sys {
         }
         // The UI thread and the registry watcher both come here: one at a time
         // from reading the theme to posting, or the older icons can land last.
-        static APPLYING: Mutex<()> = Mutex::new(());
-        let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
+        static SHOWN: Mutex<Option<(bool, bool)>> = Mutex::new(None);
+        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
         // The small icon sits on this window's title bar; the big one is the
         // taskbar button and Alt+Tab. Each follows its own surface.
-        let title_light = WINDOW_LIGHT.load(Ordering::Relaxed);
+        let (title, taskbar) = (WINDOW_LIGHT.load(Ordering::Relaxed), taskbar_light());
+        if shown.replace((title, taskbar)) == Some((title, taskbar)) {
+            return;
+        }
         for (kind, metric, light) in [
-            (ICON_SMALL, SM_CXSMICON, title_light),
-            (ICON_BIG, SM_CXICON, taskbar_light()),
+            (ICON_SMALL, SM_CXSMICON, title),
+            (ICON_BIG, SM_CXICON, taskbar),
         ] {
             let id = if light { ICON_BLACK } else { ICON_WHITE };
             // SAFETY: loads this exe's own icon resource and posts the handle.
