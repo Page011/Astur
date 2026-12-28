@@ -43,6 +43,11 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
 Quit: right-click the tray icon > **Quit**, or Alt+Shift+Space > **Setup** >
 **Quit Astur**.
 
+> [!WARNING]
+> Download Astur and RSB only from this repo's releases. Install a shared status
+> bar (a `.rsblook` file) only from the [RSB Showcase](https://astur.app/showcase)
+> or someone you trust: it can include widgets, which are code that runs on your PC.
+
 ## Keys
 
 Alt is Left Alt. Change it in Settings > Shortcuts.
