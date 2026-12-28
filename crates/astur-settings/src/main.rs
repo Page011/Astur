@@ -1891,6 +1891,7 @@ impl App {
             &mut c.border_enabled,
             d.border_enabled,
         );
+        let sys_accent = sys::accent(!ui.visuals().dark_mode).filter(|_| c.accent_windows);
         when(ui, f, c.border_enabled, |ui, f| {
             theme_color(
                 ui,
@@ -1902,7 +1903,7 @@ impl App {
                 ),
                 &mut c.focused_border,
                 d.focused_border,
-                DEFAULT_FOCUSED_BORDER,
+                sys_accent.unwrap_or(DEFAULT_FOCUSED_BORDER),
                 DEFAULT_FOCUSED_BORDER,
             );
             color(
@@ -3006,7 +3007,7 @@ impl App {
             f,
             (
                 "Launch at login",
-                "Starts Astur when you sign in to Windows.",
+                "Starts Astur when you sign in to Windows. Not changed while Astur runs as administrator.",
                 "auto_launch",
             ),
             &mut login,
@@ -3021,7 +3022,7 @@ impl App {
             f,
             (
                 "Show tray icon",
-                "Quit is in the power menu while it is hidden.",
+                "Quit moves to the power menu. With that off, the icon stays.",
                 "tray_icon",
             ),
             &mut c.tray_icon,
@@ -7174,7 +7175,7 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
     (s.drawn, s.focused) = (pass, focused);
     // The scheme the bar shows now (it follows Windows), and the scale that
     // draws a 1280 px bar at the width of a card here: sharp pictures.
-    let light = ui.ctx().system_theme() == Some(egui::Theme::Light);
+    let light = sys::apps_light();
     let fit = ((ui.available_width() - 24.0) / 1280.0).min(1.0);
     let scale = (ui.ctx().pixels_per_point() * fit).clamp(0.5, 4.0);
     s.want = (light, (scale * 20.0).round() as u32 * 5);
@@ -10552,8 +10553,9 @@ mod sys {
     static WINIT_PROC: AtomicIsize = AtomicIsize::new(0);
 
     /// winit answers any change of a Windows setting by giving the title bar
-    /// Windows' own mode, over the one `theme_title_bar` asked for, and does
-    /// nothing else with the message: it never gets it.
+    /// Windows' own mode, over the one `theme_title_bar` asked for, so it never
+    /// gets the message. egui's `system_theme` comes from it too and stands
+    /// still in this window: read `apps_light` instead.
     unsafe extern "system" fn keep_title_bar(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if msg == WM_SETTINGCHANGE {
             return DefWindowProcW(h, msg, w, l);

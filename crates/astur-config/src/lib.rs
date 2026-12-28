@@ -2024,7 +2024,8 @@ persist_state = true
 # Astur before switching to one.
 config_folder = appdata
 # Show the Astur icon in the system tray. Set false to run Astur quietly in
-# the background with no tray icon (hot-reloaded).  bool
+# the background with no tray icon (hot-reloaded). It stays while
+# system_menu_enabled is false: Quit would be nowhere.  bool
 tray_icon = true
 # Diagnostics log: astur.log in Astur's folder (see Location at the top;
 # rotates at 1 MB).
@@ -2078,7 +2079,7 @@ foreground_lock_disable = true
 async_window_pos = true
 # Start Astur when you sign in to Windows, with a shortcut in your Startup
 # folder, for the copy that ran last. Empty leaves it as the installer set it.
-#   bool
+# Not changed while Astur runs as administrator.  bool
 auto_launch =
 # Extra bindings: chord|action|argument ;; chord|action|argument
 # A chord is keys joined by +: MOD (the main key, see main_key below), CTRL,

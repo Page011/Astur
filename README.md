@@ -36,7 +36,8 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   (untick that if you don't want it).
 - **Portable:** `astur-windows-x64.exe`. One file, no Settings app. Put
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
-  own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`.
+  own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`
+  (not while it runs as administrator).
 
 Quit: right-click the tray icon > **Quit**. With the icon hidden:
 Alt+Shift+Space > **Setup** > **Quit Astur**.

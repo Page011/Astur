@@ -2919,8 +2919,9 @@ fn apply_hook_config(cfg: &Config) {
         log_error!("config line not understood (ignored): {key}");
     }
     FOLLOW_MOUSE.store(cfg.focus_follows_mouse, Ordering::Relaxed);
-    let tray_was = TRAY_ICON_ENABLED.swap(cfg.tray_icon, Ordering::AcqRel);
-    if tray_was != cfg.tray_icon {
+    // With the power menu off too there would be no Quit left.
+    let tray = cfg.tray_icon || !cfg.system_menu_enabled;
+    if TRAY_ICON_ENABLED.swap(tray, Ordering::AcqRel) != tray {
         let th = TRAY_HWND.load(Ordering::Acquire);
         if th != 0 {
             unsafe { tray_sync_async(hwnd_from(th)) };
@@ -7714,7 +7715,11 @@ unsafe fn show_focus(mgr: &mut Manager, mi: usize, wi: usize, snap: bool) {
         vertical,
         snap,
     ) {
-        ws.strip.offset = off;
+        if ws.strip.offset != off {
+            ws.strip.offset = off;
+            // Its picture shows the strip where it was.
+            snap_remove(mgr.monitors[mi].hmon, wi);
+        }
     }
 }
 
@@ -8217,7 +8222,13 @@ unsafe fn motion_tiles(
             (true, None) => continue,
         };
         let tab_hidden = map.own.is_some() && map.hidden.contains(&h);
-        let was = classify(from, map.own.unwrap_or(wa), &map.others);
+        let was = match map.own {
+            Some(own) => classify(from, own, &map.others),
+            // Just left scrolling, so the map knows no other monitor: a slot
+            // wholly on screen was a tab's, one hanging off a parked column's.
+            None if rect_contains(&wa, &from) => Vis::Full,
+            None => Vis::Park,
+        };
         let Some((a0, a1)) = motion_alphas(parked, was, tab_hidden) else {
             continue;
         };
@@ -9462,10 +9473,10 @@ type SnapMap = HashMap<(isize, usize), Snap>;
 #[derive(Default)]
 struct SnapCache {
     map: SnapMap,
-    /// Per (hmon, ws): the SLIDE_GEN of the one outgoing capture of that
-    /// workspace still out with the worker that should become its snapshot.
-    /// Set when the manager leaves the workspace with a keepable capture;
-    /// removed when it leaves without one, or the snapshot is dropped. A
+    /// Per (hmon, ws): the SLIDE_GEN of the one picture of that workspace
+    /// still out with the worker that should become its snapshot. Set when the
+    /// manager leaves the workspace with a keepable capture, and for the one a
+    /// slide brings in; removed when it leaves without one, or the snapshot is dropped. A
     /// returning capture is stored only if it matches, so a late or
     /// superseded one (a newer departure since, an overlay in the capture, a
     /// reload or display change: snap_clear empties this) can never land as
@@ -9474,7 +9485,7 @@ struct SnapCache {
 }
 static SNAP: Mutex<Option<SnapCache>> = Mutex::new(None);
 
-/// An outgoing capture handed back to the manager: by the worker once its
+/// A slide's picture handed back to the manager: by the worker once its
 /// slide is done with it (every exit path, see SnapHome), or by the manager
 /// itself for a request that never reached the worker.
 struct SnapReturn {
@@ -9580,7 +9591,7 @@ fn snap_apply_returns(cache: &mut SnapCache, rets: Vec<SnapReturn>, dead: &mut V
     }
 }
 
-/// Hand an outgoing capture back to the manager. The bitmap must already be
+/// Hand a slide's picture back to the manager. The bitmap must already be
 /// deselected; the flush then makes the GDI batch that drew it visible to the
 /// thread that selects it next (GdiFlush docs, objects shared across threads).
 fn snap_return(ret: SnapReturn) {
@@ -12004,7 +12015,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // wallpaper capture + window rects; if that wallpaper differs even slightly
     // from the live DWM-composited desktop (acrylic/transparency, sub-pixel
     // crop), the gaps flash on raise. So frame 0 is the EXACT live screen
-    // capture (`out_bmp`, grabbed by `capture_monitor` a moment ago), presented
+    // capture (`req.out`, grabbed by `capture_monitor` a moment ago), presented
     // straight from outdc to the window: a guaranteed match, and one full-frame
     // blit before the signal instead of two (there is no back-buffer hop; the
     // back buffer does not exist yet). The wallpaper-composited path only
@@ -13561,6 +13572,8 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
                     focus_window(f);
                 }
             }
+        } else {
+            snap_remove(mgr.monitors[mi].hmon, wi); // still shows the window
         }
     }
 }
@@ -13724,6 +13737,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         SUPPRESS.store(true, Ordering::Relaxed);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         SUPPRESS.store(false, Ordering::Relaxed);
+                        snap_remove(mgr.monitors[mi].hmon, wi); // without the window
                     }
                 }
                 None => {
@@ -28907,7 +28921,8 @@ mod tests {
 
     #[test]
     fn the_first_capture_after_a_clear_comes_back_as_the_snapshot() {
-        // The only test touching the SNAP / SNAP_RETURNS statics. No real
+        // The only test storing into SNAP / SNAP_RETURNS (a retile in another
+        // only removes, for monitors 0x1000 and up). No real
         // GDI object is involved (the test deleter records; GdiFlush is a
         // no-op without a batch).
         unsafe {
