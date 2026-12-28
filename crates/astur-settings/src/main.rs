@@ -6096,7 +6096,7 @@ const ICON_NAMES: &str = "app browser calculator clipboard command file folder g
 /// The power menu's built-ins (astur main.rs builtin_sys_item), as (name,
 /// label): the Power section's six, then the Astur section's. Either list
 /// takes any of them.
-const SYSTEM_ITEMS: [(&str, &str); 12] = [
+const SYSTEM_ITEMS: [(&str, &str); 13] = [
     ("lock", "Lock"),
     ("sleep", "Sleep"),
     ("hibernate", "Hibernate"),
@@ -6107,6 +6107,7 @@ const SYSTEM_ITEMS: [(&str, &str); 12] = [
     ("open_config", "Open config folder"),
     ("reload", "Reload configuration"),
     ("restart_astur", "Restart Astur"),
+    ("quit_astur", "Quit Astur"),
     ("screenshot", "Screenshot"),
     ("wallpapers", "Wallpaper"),
 ];

@@ -38,9 +38,8 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   `rsb.exe` from the same release next to it for RSB; without it Astur shows its
   own bar.
 
-Quit: right-click the tray icon > **Quit**. If you hide the tray icon with
-`tray_icon = false` in `astur.conf`, set `tray_icon = true` (hot-reloads the
-icon back without restarting) before clicking **Quit**.
+Quit: right-click the tray icon > **Quit**, or Alt+Shift+Space > **Quit Astur**.
+Tray icon hidden and no **Quit Astur** in that menu? Tick it in Settings.
 
 ## Keys
 

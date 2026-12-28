@@ -25346,6 +25346,7 @@ enum SysAct {
     OpenSettings,
     Reload,
     RestartAstur,
+    QuitAstur,
     Screenshot,
     SetWallpaper(String),
     Command(String),
@@ -25404,6 +25405,7 @@ fn builtin_sys_item(id: &str, wallpaper_dir: &str) -> Option<SysItem> {
             SysAct::RestartAstur,
             true,
         )),
+        "quit_astur" => Some(sys_action("Quit Astur", "power", SysAct::QuitAstur, true)),
         "screenshot" => Some(sys_action(
             "Screenshot",
             "screenshot",
@@ -25693,6 +25695,11 @@ unsafe fn sysmenu_exec(act: SysAct) {
                     }
                 }
             }
+        }
+        // This thread is the menu's own; the marker's WM_CLOSE is the exit.
+        SysAct::QuitAstur => {
+            rsb_close();
+            close_to_marker();
         }
         SysAct::Screenshot => launcher_launch("ms-screenclip:"),
         SysAct::SetWallpaper(path) => queue_wallpaper(&path),
