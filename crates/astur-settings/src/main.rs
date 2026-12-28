@@ -3165,7 +3165,7 @@ impl App {
             f,
             (
                 "Show tray icon",
-                "Quit moves to the power menu. With that off, the icon stays.",
+                "When hidden, Quit is in the power menu. With that menu off, the icon stays.",
                 "tray_icon",
             ),
             &mut c.tray_icon,
