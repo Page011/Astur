@@ -32,11 +32,11 @@ mod yasb;
 use astur_config as config;
 use config::{config_path, load_config, Config, HotkeyDef, WindowRule};
 use layout::{
-    bleed_sliver, clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset,
-    grid_layout, master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout,
-    mosaic_pick, mosaic_resized, next_preset, park_spot, peek_px, resize_dwindle, rows_layout,
-    scroll_to_show, snap_offset, split_ratio, strip_base, strip_layout, strip_layout_v,
-    strip_spans, transpose, warmup_rect, Center, StripCol, StripOut, Vis, MOSAIC_MAX,
+    clamp_offset, classify, columns_layout, drag_width, dwindle_layout, edge_inset, grid_layout,
+    master_stack, monocle_layout, mosaic_fit, mosaic_insert, mosaic_layout, mosaic_pick,
+    mosaic_resized, next_preset, park_spot, peek_px, resize_dwindle, rows_layout, scroll_to_show,
+    snap_offset, split_ratio, strip_base, strip_layout, strip_layout_v, strip_spans, transpose,
+    Center, StripCol, StripOut, Vis, MOSAIC_MAX,
 };
 
 use windows::core::{w, HSTRING, PCWSTR};
@@ -159,8 +159,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetColorizationColor, DwmGetWindowAttribute, DwmRegisterThumbnail,
     DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
     DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DWMWCP_ROUND, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Threading::{
@@ -192,8 +192,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOP, MB_ICONERROR, MB_OK, MSGFLT_ALLOW, OBJID_CURSOR, PM_REMOVE, PW_RENDERFULLCONTENT,
+    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_TOP,
+    MB_ICONERROR, MB_OK, MSGFLT_ALLOW, OBJID_CURSOR, PM_REMOVE, PW_RENDERFULLCONTENT,
     SMTO_ABORTIFHUNG, SM_CXSCREEN, SM_CYSCREEN, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
     SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_GETWORKAREA, SPI_SETDESKWALLPAPER,
     SPI_SETFOREGROUNDLOCKTIMEOUT, SPI_SETWORKAREA, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
@@ -1189,24 +1189,9 @@ unsafe fn screen_dpi(h: HWND) -> u32 {
     monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
 }
 
-/// The effective DPI of the screen `h` is on and of the one `target` is on.
-unsafe fn dpi_across(h: HWND, target: &RECT) -> (u32, u32) {
-    (
-        screen_dpi(h),
-        monitor_dpi(MonitorFromRect(target, MONITOR_DEFAULTTONEAREST).0 as isize),
-    )
-}
-
-/// How many times a placement is sent. A window that crosses to a screen of
-/// another scale gets WM_DPICHANGED while it moves there, and applies its own
-/// rescaled size over the one asked: it lands in place at the wrong size. A
-/// second, identical request, queued behind the first, finds it there.
-fn placement_sends(from_dpi: u32, to_dpi: u32) -> usize {
-    if from_dpi == to_dpi {
-        1
-    } else {
-        2
-    }
+/// The effective DPI of the screen `r` is mostly on.
+unsafe fn rect_dpi(r: &RECT) -> u32 {
+    monitor_dpi(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST).0 as isize)
 }
 
 /// Move a window with no activation/zorder side effects (instant tile placement
@@ -1224,7 +1209,7 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
     let live = GetWindowRect(hwnd_from(h), &mut live)
         .is_ok()
         .then_some(live);
-    {
+    let prev = {
         let mut sent = LAST_SENT.lock().unwrap();
         let sent = sent.get_or_insert_with(HashMap::new);
         if placement_unchanged(live, sent.get(&h).copied(), r) {
@@ -1233,10 +1218,16 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
         }
         // Recorded before the call. If it fails the window is elsewhere, and
         // the live half keeps the next placement from being skipped.
-        sent.insert(h, r);
-    }
-    let (from, to) = dpi_across(hwnd_from(h), &r);
-    for _ in 0..placement_sends(from, to) {
+        sent.insert(h, r)
+    };
+    // Sent twice onto a screen of another scale: the app gets WM_DPICHANGED on
+    // the way and applies its own rescaled size over the one asked. A second,
+    // identical request, queued behind the first, finds it there. From where
+    // it is, or from where a move still queued (`prev`) takes it first.
+    let to = rect_dpi(&r);
+    let crosses = screen_dpi(hwnd_from(h)) != to || prev.is_some_and(|p| rect_dpi(&p) != to);
+    let sends = 1 + usize::from(crosses);
+    for _ in 0..sends {
         SWP_CALLS.fetch_add(1, Ordering::Relaxed);
         let _ = SetWindowPos(
             hwnd_from(h),
@@ -1720,9 +1711,8 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         push_cmd(Cmd::RefreshMonitors);
         return LRESULT(0);
     } else if msg == WM_TAB_BARS {
+        // This first: it clears the pending flag before either reads.
         tab_bars_sync();
-        return LRESULT(0);
-    } else if msg == WM_PEEK_GHOSTS {
         peek_ghosts_sync();
         return LRESULT(0);
     } else if msg == WM_RELOAD {
@@ -3902,11 +3892,9 @@ const WM_REARM_HOOKS: u32 = WM_USER + 6;
 // the message that asked for it. See `request_bar_rebuild`.
 const WM_REBUILD_BARS: u32 = WM_USER + 7;
 // Custom message (to the marker window): the manager published new tab bars
-// (TAB_SNAPSHOT); create, move, repaint and destroy them on the main thread.
+// (TAB_SNAPSHOT) or peek ghosts (GHOST_SNAPSHOT); make the windows match on
+// the main thread.
 const WM_TAB_BARS: u32 = WM_USER + 8;
-// Custom message (to the marker window): the manager published new peek
-// ghosts (GHOST_SNAPSHOT); make the ghost windows match on the main thread.
-const WM_PEEK_GHOSTS: u32 = WM_USER + 12;
 // SetTimer id for the bar clock tick.
 const BAR_TIMER_ID: usize = 1;
 
@@ -5890,14 +5878,9 @@ fn floats_by_default(exe_path: &str) -> bool {
 
 /// Compute the visible-frame correction: Win32 GetWindowRect includes an
 /// invisible DWM shadow border, so we expand the target by that padding to make
-/// the *visible* edges line up flush, giving even gaps.
-unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
-    adjust_for_border_on(hwnd, target, target)
-}
-
-/// `adjust_for_border` with the border scaled for the screen `screen` is on
-/// instead of the one `target` is mostly on.
-unsafe fn adjust_for_border_on(hwnd: HWND, target: RECT, screen: RECT) -> RECT {
+/// the *visible* edges line up flush, giving even gaps. The border is scaled
+/// for the monitor `screen` is on, which need not be the one `target` is on.
+unsafe fn adjust_for_border(hwnd: HWND, target: RECT, screen: RECT) -> RECT {
     // The insets are the difference of two reads, GetWindowRect and the DWM
     // frame bounds. With posted placement (TILE-1) this window's own earlier
     // SetWindowPos can land between them (back-to-back retiles in an Add
@@ -5923,10 +5906,11 @@ unsafe fn adjust_for_border_on(hwnd: HWND, target: RECT, screen: RECT) -> RECT {
             wr.bottom - fr.bottom,
             max,
         );
-        // The frame the window will have where it lands.
-        let (after, to) = dpi_across(hwnd, &screen);
-        if let Some(insets) = insets_at_one_scale(insets, before, after) {
-            let (lp, tp, rp, bp) = rescaled_insets(insets, before, to);
+        // Read at one scale: a posted move landing in between leaves unknown
+        // which one they are at.
+        if let Some(insets) = insets.filter(|_| before == screen_dpi(hwnd)) {
+            // The frame the window will have where it lands.
+            let (lp, tp, rp, bp) = rescaled_insets(insets, before, rect_dpi(&screen));
             return RECT {
                 left: target.left - lp,
                 top: target.top - tp,
@@ -5985,19 +5969,7 @@ const BORDER_REJECTED_CAP: usize = 1024;
 /// app on any monitor, while its border is drawn scaled to the monitor's DPI in
 /// the physical pixels this process reads, so take the larger of the two.
 unsafe fn border_dpi(hwnd: HWND) -> u32 {
-    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
-}
-
-/// `insets`, if the window was on a screen of one scale (`before`, `after`)
-/// while they were read: a posted move landing in between leaves unknown which
-/// scale they are at.
-fn insets_at_one_scale(
-    insets: Option<(i32, i32, i32, i32)>,
-    before: u32,
-    after: u32,
-) -> Option<(i32, i32, i32, i32)> {
-    insets.filter(|_| before == after)
+    window_dpi(hwnd).max(screen_dpi(hwnd))
 }
 
 /// Border insets measured at `from` DPI, as the same window draws them at
@@ -7467,17 +7439,18 @@ fn slot_forget(h: isize) {
 static WARM: Mutex<Option<HashMap<isize, Instant>>> = Mutex::new(None);
 
 /// `h` was placed on screen while shown: it paints there, so its surface is
-/// current again and any snapshot of it is not needed any more.
+/// current again and any snapshot of it is not needed any more. `until`: the
+/// end of its warm-up, or now.
 // ponytail: warm from the placement on, not from the first paint (~11 ms
 // later for a trivial app). A cold column placed on screen and parked again
 // before it painted reads warm and would slide in blank; mark warm from a
 // later look at its frame if that shows.
-fn warm_note(h: isize) {
+fn warm_note(h: isize, until: Instant) {
     let newly = WARM
         .lock()
         .unwrap()
         .get_or_insert_with(Default::default)
-        .insert(h, Instant::now())
+        .insert(h, until)
         .is_none();
     if newly {
         cold_evict(h);
@@ -7519,12 +7492,12 @@ unsafe fn place_slot(h: isize, raw: RECT, map: &PlaceMap) -> RECT {
     if app_keeps(h, raw, map) {
         return window_rect_of(h);
     }
+    LAST_SLOT
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(h, raw);
     if let Some(to) = map.warmup(h, raw) {
-        LAST_SLOT
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .insert(h, raw);
         place_warmup(h, to, &map.peers);
         return to;
     }
@@ -7532,19 +7505,12 @@ unsafe fn place_slot(h: isize, raw: RECT, map: &PlaceMap) -> RECT {
     // Debug (#31): a column that would peek on a lone monitor but parks,
     // because its off-screen part lands on another monitor. The `monitor`
     // lines (log_monitors) say which.
-    if let Some(own) = map.own.filter(|_| log_on(LOG_DEBUG)) {
-        if map.parks(h, raw) && !map.hidden.contains(&h) && classify(raw, own, &[]) == Vis::Peek {
-            log_debug!("strip bleed-park {h:#x} raw={raw:?} -> {to:?}");
-        }
+    if map.vis(h, raw) == Vis::Bleed {
+        log_debug!("strip bleed-park {h:#x} raw={raw:?} -> {to:?}");
     }
-    LAST_SLOT
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(h, raw);
     set_pos_raw(h, to);
     if !map.parks(h, raw) && IsWindowVisible(hwnd_from(h)).as_bool() {
-        warm_note(h);
+        warm_note(h, Instant::now());
     } else if is_warming(h) {
         warm_forget(h); // parked before it had time to paint
     }
@@ -7570,8 +7536,16 @@ unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
         set_pos_raw(h, to);
         return;
     }
-    // Never below a topmost one: that would make `h` topmost too.
-    if let Some((_, after)) = z_ends(h, peers).filter(|e| !is_topmost(e.1)) {
+    // The lowest of them. Never below a topmost one: that would make `h`
+    // topmost too.
+    let low = z_ranks(peers)
+        .into_iter()
+        .zip(peers)
+        .filter(|&(z, &p)| z != usize::MAX && p != h)
+        .max()
+        .map(|(_, &p)| hwnd_from(p))
+        .filter(|&w| !is_topmost(w));
+    if let Some(after) = low {
         let _ = SetWindowPos(
             hwnd_from(h),
             after,
@@ -7586,38 +7560,17 @@ unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
         );
     }
     set_pos_raw(h, to);
-    warm_note(h);
-    let end = Instant::now() + std::time::Duration::from_millis(WARMUP_MS);
-    if let Some(s) = WARM.lock().unwrap().as_mut() {
-        s.insert(h, end);
-    }
+    let time = std::time::Duration::from_millis(WARMUP_MS);
+    warm_note(h, Instant::now() + time);
     log_debug!("strip warm-up {h:#x} at {to:?}");
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(WARMUP_MS));
+        std::thread::sleep(time);
         push_cmd(Cmd::WarmupDone(h));
     });
 }
 
 unsafe fn is_topmost(h: HWND) -> bool {
     GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
-}
-
-/// The highest and lowest of `peers` in the z-order (shown ones, `h`
-/// excepted), from one walk of the top-level windows (bounded, as z_ranks).
-/// No messages.
-unsafe fn z_ends(h: isize, peers: &[isize]) -> Option<(HWND, HWND)> {
-    let mut w = GetTopWindow(None).ok();
-    let mut z = 0;
-    let mut ends: Option<(HWND, HWND)> = None;
-    while let Some(c) = w.filter(|_| z < 4096) {
-        let r = c.0 as isize;
-        if r != h && peers.contains(&r) && IsWindowVisible(c).as_bool() {
-            ends = Some((ends.map_or(c, |e| e.0), c));
-        }
-        z += 1;
-        w = GetWindow(c, GW_HWNDNEXT).ok();
-    }
-    ends
 }
 
 /// Cmd::WarmupDone: park tile `h` at its slot, now warm, if it is still on
@@ -7629,23 +7582,11 @@ unsafe fn warmup_done(mgr: &Manager, h: isize) {
     if is_warming(h) {
         return;
     }
-    let Some((mi, wi)) = mgr.locate(h) else {
+    let Some((raw, Vis::Bleed | Vis::Park)) = tile_slot(mgr, h) else {
         return;
     };
-    if !mgr.tiling || wi != mgr.monitors[mi].active {
-        return;
-    }
-    let slot = LAST_SLOT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&h).copied());
-    let Some(raw) = slot else {
-        return;
-    };
-    let map = PlaceMap::new(mgr, mi, wi);
-    if map.parks(h, raw) {
-        place_slot(h, raw, &map);
+    if let Some((mi, wi)) = mgr.locate(h) {
+        place_slot(h, raw, &PlaceMap::new(mgr, mi, wi));
     }
 }
 
@@ -7718,22 +7659,20 @@ impl PlaceMap {
     /// bleed, so its peek ghost would show a blank surface (WARM: every tile
     /// of a workspace switched back to is cold, and a Chromium app paints
     /// nothing at a park spot, not even for PrintWindow). Its slot moved
-    /// inside the monitor (layout::warmup_rect), border-corrected. Never one
+    /// inside the monitor (clamp_into), border-corrected. Never one
     /// pinned on top: going below the others would unpin it. Only a
     /// shown window: a hidden workspace's are laid out unseen.
     unsafe fn warmup(&self, h: isize, raw: RECT) -> Option<RECT> {
         let own = self.own?;
         if !self.ghosts
-            || self.hidden.contains(&h)
-            || !self.parks(h, raw)
-            || classify(raw, own, &[]) != Vis::Peek
+            || self.vis(h, raw) != Vis::Bleed
             || (is_warm(h) && !is_warming(h))
             || is_topmost(hwnd_from(h))
             || !IsWindowVisible(hwnd_from(h)).as_bool()
         {
             return None;
         }
-        Some(self.framed(h, warmup_rect(raw, own)))
+        Some(self.framed(h, clamp_into(raw, own)))
     }
 
     /// Does `h`'s layout slot `raw` go to a park spot? Judged on the raw
@@ -7741,10 +7680,10 @@ impl PlaceMap {
     /// and its invisible edge reaching a neighbour monitor is no bleed: with
     /// outer_gap 0 it would park every edge column of a side-by-side pair.
     fn parks(&self, h: isize, raw: RECT) -> bool {
-        self.vis(h, raw) == Vis::Park
+        matches!(self.vis(h, raw), Vis::Bleed | Vis::Park)
     }
 
-    /// Full, Peek or Park for `h`'s slot `raw` (an inactive tab parks). Off a
+    /// Full, Peek, Bleed or Park for `h`'s slot `raw` (an inactive tab parks). Off a
     /// scrolling monitor every tile is Full.
     fn vis(&self, h: isize, raw: RECT) -> Vis {
         match self.own {
@@ -7758,7 +7697,7 @@ impl PlaceMap {
     /// scale: a slot mostly over a neighbour of another scale is parked, never
     /// shown there.
     unsafe fn framed(&self, h: isize, r: RECT) -> RECT {
-        adjust_for_border_on(hwnd_from(h), r, self.own.unwrap_or(r))
+        adjust_for_border(hwnd_from(h), r, self.own.unwrap_or(r))
     }
 
     /// The rect a placement sends `h` for its layout slot `raw`:
@@ -8319,8 +8258,8 @@ unsafe fn motion_tiles(
             (true, None) => continue,
         };
         let tab_hidden = map.own.is_some() && map.hidden.contains(&h);
-        let Some((a0, a1)) = motion_alphas(parked, from, map.parks(h, raw), tab_hidden, raw, wa)
-        else {
+        let was = classify(from, map.own.unwrap_or(wa), &map.others);
+        let Some((a0, a1)) = motion_alphas(parked, was, tab_hidden) else {
             continue;
         };
         // On screen it paints, whatever WARM says; only a parked one can be
@@ -8904,7 +8843,7 @@ unsafe fn reassert_borders(mgr: &Manager, windows: &[isize]) {
 unsafe fn center_cursor_on(mgr: &Manager, h: isize) {
     let mut r = RECT::default();
     let r = match tile_slot(mgr, h) {
-        Some((_, Vis::Park)) => return,
+        Some((_, Vis::Bleed | Vis::Park)) => return,
         Some((t, _)) => t,
         None if GetWindowRect(hwnd_from(h), &mut r).is_ok() => r,
         None => return,
@@ -10740,17 +10679,17 @@ fn motion_order(items: &mut Vec<MotionItem>, rank: &[usize]) {
     }
 }
 
-/// Each item's place in the real z-order (0 = the top; usize::MAX = not
+/// Each window's place in the real z-order (0 = the top; usize::MAX = not
 /// found), from one walk of the top-level windows. No messages.
-unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
-    let mut rank = vec![usize::MAX; items.len()];
-    let mut left = items.len();
+unsafe fn z_ranks(wins: &[isize]) -> Vec<usize> {
+    let mut rank = vec![usize::MAX; wins.len()];
+    let mut left = wins.len();
     let mut w = GetTopWindow(None).ok();
     let mut z = 0;
     // Bounded: a GetWindow walk can loop while windows re-raise themselves
     // (MSDN). Far above any real top-level count; unreached = the bottom.
     while let Some(h) = w.filter(|_| left > 0 && z < 4096) {
-        if let Some(i) = items.iter().position(|it| it.hwnd == h.0 as isize) {
+        if let Some(i) = wins.iter().position(|&x| x == h.0 as isize) {
             rank[i] = z;
             left -= 1;
         }
@@ -10761,34 +10700,19 @@ unsafe fn z_ranks(items: &[MotionItem]) -> Vec<usize> {
 }
 
 /// Start and end opacity of a tile, or None for one never shown (an inactive
-/// tab before and after). An end is hidden (0) when it is an inactive tab, or
-/// parked although its rect lies wholly inside the work area `wa` (a tab
-/// switch: the old tab fades out in place, the new one in). A column
-/// scrolling off or on stays opaque and is clipped by the overlay's edge, and
-/// so does one parked for bleeding onto another monitor (its slot hangs
-/// off `wa`): its sliver shows as a peek ghost, so it slides in from the
-/// edge like any column instead of fading in from nothing (#59). `parked` =
-/// the window is at a park spot now, so `from` is its last slot rather than
-/// its real rect.
-fn motion_alphas(
-    parked: bool,
-    from: RECT,
-    parks: bool,
-    tab_hidden: bool,
-    to: RECT,
-    wa: RECT,
-) -> Option<(u8, u8)> {
+/// tab before and after). An end is hidden (0) when it is an inactive tab: the
+/// old tab fades out in place, the new one in. A window parked now (`parked`)
+/// although its last slot (`was`) shows was one. A column scrolling off or on
+/// stays opaque and is clipped by the overlay's edge, and so does one parked
+/// for bleeding onto another monitor (Vis::Bleed): its sliver shows as a peek
+/// ghost, so it slides in from the edge instead of fading in (#59).
+fn motion_alphas(parked: bool, was: Vis, tab_hidden: bool) -> Option<(u8, u8)> {
     if parked && tab_hidden {
         return None;
     }
-    let inside = |r: RECT| rect_contains(&wa, &r);
-    let a0 = if parked && inside(from) { 0 } else { 255 };
-    let a1 = if tab_hidden || (parks && inside(to)) {
-        0
-    } else {
-        255
-    };
-    (a0 != 0 || a1 != 0).then_some((a0, a1))
+    let was_tab = parked && matches!(was, Vis::Full | Vis::Peek);
+    let alpha = |hidden: bool| if hidden { 0 } else { 255 };
+    Some((alpha(was_tab), alpha(tab_hidden)))
 }
 
 /// Shadow opacity `d` px out from an item's edge for reach `r`: SHADOW_ALPHA
@@ -11429,7 +11353,8 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
     let snapdc = CreateCompatibleDC(odc);
     // Stacked as the screen is (thumbnails stack in registration order),
     // read here, before the manager places anything.
-    let rank = z_ranks(&req.items);
+    let hwnds: Vec<isize> = req.items.iter().map(|it| it.hwnd).collect();
+    let rank = z_ranks(&hwnds);
     motion_order(&mut req.items, &rank);
     // Registered while the overlay is still hidden; frame 0's properties
     // make them visible, and they appear with it.
@@ -14733,7 +14658,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 if let Some((mut slot, _)) = tile_slot(mgr, h) {
                     let (tile, v) = mgr.strip_tile(mi, wi);
                     let tr = |r: RECT| if v { transpose(r) } else { r };
-                    let placed = tr(adjust_for_border(hwnd_from(h), slot));
+                    let placed = tr(PlaceMap::new(mgr, mi, wi).framed(h, slot));
                     let tiled = tiled_windows(&mgr.monitors[mi].workspaces[wi]);
                     if v {
                         // strip_layout_v cuts a tabbed row's bar off the
@@ -14794,7 +14719,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         // The hook's rect has the invisible borders: take
                         // off the insets the slot was placed with.
                         Some(r) => {
-                            let a = adjust_for_border(hwnd_from(h), slot);
+                            let a = PlaceMap::new(mgr, mi, wi).framed(h, slot);
                             RECT {
                                 left: r.left + slot.left - a.left,
                                 top: r.top + slot.top - a.top,
@@ -19130,8 +19055,8 @@ fn tab_bar_slots(
         };
         if bar.right > bar.left
             && bar.bottom > bar.top
-            && map.vis(col[active], tile) != Vis::Park
-            && classify(bar, own, &map.others) != Vis::Park
+            && !map.parks(col[active], tile)
+            && matches!(classify(bar, own, &map.others), Vis::Full | Vis::Peek)
         {
             slots.push((ci, bar, active));
         }
@@ -19210,17 +19135,21 @@ unsafe fn tab_bars_build(mgr: &Manager) -> Vec<TabBarData> {
     bars
 }
 
-/// Hand the tab bars to the main thread, after every command and at
-/// startup: stored only when they changed, and one WM_TAB_BARS however many
-/// publishes land before the main thread gets to it (it reads the latest).
+/// Hand the tab bars to the main thread, after every command and at startup.
 unsafe fn tab_bars_publish(mgr: &Manager) {
-    let bars = tab_bars_build(mgr);
+    strip_publish(&TAB_SNAPSHOT, tab_bars_build(mgr));
+}
+
+/// Hand new tab bars or peek ghosts to the main thread: stored only when they
+/// changed, and one WM_TAB_BARS however many publishes land before the main
+/// thread gets to it (it reads the latest).
+unsafe fn strip_publish<T: PartialEq>(snap: &Mutex<T>, new: T) {
     {
-        let mut snap = TAB_SNAPSHOT.lock().unwrap();
-        if *snap == bars {
+        let mut snap = snap.lock().unwrap();
+        if *snap == new {
             return;
         }
-        *snap = bars;
+        *snap = new;
     }
     // SeqCst pairs with tab_bars_sync's clear-then-read (see there).
     if TAB_SYNC_PENDING.swap(true, Ordering::SeqCst) {
@@ -19229,8 +19158,8 @@ unsafe fn tab_bars_publish(mgr: &Manager) {
     let marker = MARKER_HWND.load(Ordering::Relaxed);
     if marker == 0 || PostMessageW(hwnd_from(marker), WM_TAB_BARS, WPARAM(0), LPARAM(0)).is_err() {
         TAB_SYNC_PENDING.store(false, Ordering::SeqCst);
-        // Cosmetic only: the bars stay one change behind until the next one.
-        log_error!("tab bar update dropped: could not post to the main thread");
+        // Cosmetic only: one change behind until the next one.
+        log_error!("tab bar or peek ghost update dropped: could not post to the main thread");
     }
 }
 
@@ -19270,19 +19199,26 @@ fn tab_at(x: i32, n: usize, w: i32) -> Option<usize> {
 
 /// Where a tab bar goes in the z-order: right above its column's shown tab,
 /// so whatever is stacked over the column (a floating window, a fullscreen
-/// app) stays over its bar too. HWND_TOP when the tab tops the normal band:
-/// the window above it is then topmost, and a window placed among the
+/// app) stays over its bar too. A peek ghost sits above its owner the same
+/// way, where the real sliver would be. HWND_TOP when the tab tops the normal
+/// band: the window above it is then topmost, and a window placed among the
 /// topmost ones can become topmost itself. None: it is there already.
 unsafe fn tab_z_after(shown: isize, bar: isize) -> Option<HWND> {
     match GetWindow(hwnd_from(shown), GW_HWNDPREV) {
         Ok(a) if a.0 as isize == bar => None,
-        Ok(a)
-            if !a.0.is_null()
-                && GetWindowLongPtrW(a, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0 =>
-        {
-            Some(a)
-        }
+        Ok(a) if !a.0.is_null() && !is_topmost(a) => Some(a),
         _ => Some(HWND_TOP),
+    }
+}
+
+/// Show Astur's own window `h` at `r`, right below `after` in the z-order
+/// (None: where it is). A refused insert-after (that window just went away)
+/// must not leave it where it was: it is placed without the z-order then.
+unsafe fn place_own(h: HWND, after: Option<HWND>, r: RECT) {
+    let (w, ht) = (r.right - r.left, r.bottom - r.top);
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if after.is_none_or(|a| SetWindowPos(h, a, r.left, r.top, w, ht, flags).is_err()) {
+        let _ = SetWindowPos(h, None, r.left, r.top, w, ht, flags | SWP_NOZORDER);
     }
 }
 
@@ -19409,25 +19345,7 @@ unsafe fn tab_bars_sync() {
             continue;
         }
         if moved {
-            let (w, ht) = (r.right - r.left, r.bottom - r.top);
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let (after, z) = match tab_z_after(shown, h) {
-                Some(a) => (a, SET_WINDOW_POS_FLAGS(0)),
-                None => (HWND::default(), SWP_NOZORDER),
-            };
-            // A refused insert-after (that window just went away) must not
-            // leave the bar where it was: place it without the z-order.
-            if SetWindowPos(hb, after, r.left, r.top, w, ht, flags | z).is_err() {
-                let _ = SetWindowPos(
-                    hb,
-                    HWND::default(),
-                    r.left,
-                    r.top,
-                    w,
-                    ht,
-                    flags | SWP_NOZORDER,
-                );
-            }
+            place_own(hb, tab_z_after(shown, h), r);
         }
         if repaint {
             let _ = InvalidateRect(hb, None, BOOL(0));
@@ -19631,22 +19549,13 @@ unsafe extern "system" fn tab_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GhostData {
     owner: isize, // the parked tile it shows
-    rect: RECT,   // physical screen rect: the sliver's on-screen part (layout::bleed_sliver)
+    rect: RECT,   // physical screen rect: the sliver's on-screen part
     src: RECT,    // the same part in the owner's window coordinates (its thumbnail source)
-    below: isize, // z-order: right below this window, the highest tile (0 = HWND_TOP)
     alpha: u8,    // the unfocused dimming the real sliver would have
 }
 
 /// The manager's latest ghosts, read by peek_ghosts_sync.
 static GHOST_SNAPSHOT: Mutex<Vec<GhostData>> = Mutex::new(Vec::new());
-/// A WM_PEEK_GHOSTS is posted and not handled yet.
-static GHOST_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
-/// The last sync left a ghost out (a window or thumbnail call failed, or the
-/// post did): the next publish syncs even if nothing changed.
-static GHOST_SYNC_FAILED: AtomicBool = AtomicBool::new(false);
-/// Consecutive retries of a failed sync (GHOST_RETRY_MAX at most).
-static GHOST_RETRIES: AtomicU32 = AtomicU32::new(0);
-const GHOST_RETRY_MAX: u32 = 3;
 
 /// A ghost window, its thumbnail and what it shows (None: not placed yet).
 struct GhostWin {
@@ -19658,21 +19567,19 @@ struct GhostWin {
 /// The live ghosts. Main thread only, and never held across a window call.
 static GHOST_WINS: Mutex<Vec<GhostWin>> = Mutex::new(Vec::new());
 
-/// The ghost of parked tile `h` (slot `raw`) on a scrolling monitor, if it
-/// parks only for the bleed (layout::bleed_sliver) and its surface holds a
-/// frame (warm). `focused` is the workspace's focused tile.
-unsafe fn ghost_for(
-    map: &PlaceMap,
-    h: isize,
-    raw: RECT,
-    top_tile: isize,
-    alpha: u8,
-) -> Option<GhostData> {
+/// The ghost of tile `h` (slot `raw`, Vis::Bleed), if its surface holds a
+/// frame (warm).
+unsafe fn ghost_for(map: &PlaceMap, h: isize, raw: RECT, alpha: u8) -> Option<GhostData> {
     let own = map.own?;
-    if map.hidden.contains(&h) || !is_warm(h) {
+    if !is_warm(h) {
         return None;
     }
-    let rect = bleed_sliver(raw, own, &map.others)?;
+    let rect = RECT {
+        left: raw.left.max(own.left),
+        top: raw.top.max(own.top),
+        right: raw.right.min(own.right),
+        bottom: raw.bottom.min(own.bottom),
+    };
     // The window's rect around its visible frame `raw` (the invisible resize
     // borders), wherever it is parked: the thumbnail source is in window
     // coordinates.
@@ -19681,36 +19588,8 @@ unsafe fn ghost_for(
         owner: h,
         rect,
         src: rect_offset(rect, -win.left, -win.top),
-        below: if top_tile != h { top_tile } else { 0 },
         alpha,
     })
-}
-
-/// Hand the ghosts to the main thread: stored only when they changed, and
-/// one WM_PEEK_GHOSTS however many publishes land before it is handled.
-unsafe fn peek_ghosts_publish(ghosts: Vec<GhostData>) {
-    {
-        let mut snap = GHOST_SNAPSHOT.lock().unwrap();
-        if *snap == ghosts && !GHOST_SYNC_FAILED.load(Ordering::SeqCst) {
-            return;
-        }
-        *snap = ghosts;
-    }
-    peek_ghosts_post();
-}
-
-/// One WM_PEEK_GHOSTS to the main thread, unless one is pending already.
-unsafe fn peek_ghosts_post() {
-    if GHOST_SYNC_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let marker = MARKER_HWND.load(Ordering::Relaxed);
-    if marker == 0 || PostMessageW(hwnd_from(marker), WM_PEEK_GHOSTS, WPARAM(0), LPARAM(0)).is_err()
-    {
-        GHOST_SYNC_PENDING.store(false, Ordering::SeqCst);
-        GHOST_SYNC_FAILED.store(true, Ordering::SeqCst);
-        log_error!("peek ghost update dropped: could not post to the main thread");
-    }
 }
 
 /// A fresh ghost window with `owner`'s thumbnail registered on it, hidden
@@ -19741,15 +19620,6 @@ unsafe fn ghost_create(owner: isize) -> Option<GhostWin> {
         let _ = DestroyWindow(h);
         return None;
     }
-    // A sliver is a straight cut of a window: square corners (Win11 rounds
-    // some popups; no-op before 22000).
-    let pref = DWMWCP_DONOTROUND;
-    let _ = DwmSetWindowAttribute(
-        h,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        &pref as *const _ as *const c_void,
-        std::mem::size_of_val(&pref) as u32,
-    );
     let Ok(thumb) = DwmRegisterThumbnail(h, hwnd_from(owner)) else {
         let _ = DestroyWindow(h);
         return None;
@@ -19765,7 +19635,8 @@ unsafe fn ghost_create(owner: isize) -> Option<GhostWin> {
 }
 
 /// Point `g`'s thumbnail at `d.src` and put its window on `d.rect`, right
-/// below `d.below`. False if the thumbnail is gone (its source destroyed).
+/// above its owner in the z-order. False if the thumbnail is gone (its source
+/// destroyed).
 unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
     let (w, ht) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
     let props = DWM_THUMBNAIL_PROPERTIES {
@@ -19792,29 +19663,7 @@ unsafe fn ghost_place(g: &GhostWin, d: &GhostData) -> bool {
     // The dimming on the window, not the thumbnail: under that is the class's
     // black, not the wallpaper a dimmed tile shows. 254: see ghost_create.
     let _ = SetLayeredWindowAttributes(hg, COLORREF(0), d.alpha.min(254), LWA_ALPHA);
-    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    // Below the highest tile, so whatever covers the tiles (a fullscreen
-    // app, a floating window) covers the ghost too; nothing tiled overlaps a
-    // sliver but a tile warming up, which lies below every tile. Never into
-    // the topmost band: inserted after a topmost tile, the ghost would turn
-    // topmost itself (SetWindowPos), so then the top of the normal band. A
-    // refused insert-after must not leave it where it was.
-    let after = match hwnd_from(d.below) {
-        a if d.below == 0 || !IsWindowVisible(a).as_bool() => HWND_TOP,
-        a if is_topmost(a) => HWND_NOTOPMOST,
-        a => a,
-    };
-    if SetWindowPos(hg, after, d.rect.left, d.rect.top, w, ht, flags).is_err() {
-        let _ = SetWindowPos(
-            hg,
-            HWND::default(),
-            d.rect.left,
-            d.rect.top,
-            w,
-            ht,
-            flags | SWP_NOZORDER,
-        );
-    }
+    place_own(hg, tab_z_after(d.owner, g.hwnd), d.rect);
     true
 }
 
@@ -19823,30 +19672,27 @@ unsafe fn ghost_destroy(g: GhostWin) {
     let _ = DestroyWindow(hwnd_from(g.hwnd));
 }
 
-/// Main thread (WM_PEEK_GHOSTS): make the ghost windows match
-/// GHOST_SNAPSHOT. A ghost keeps its window while its owner keeps a ghost;
+/// Main thread (WM_TAB_BARS): make the ghost windows match GHOST_SNAPSHOT.
+/// A ghost keeps its window while its owner keeps a ghost;
 /// the rest are destroyed, so no ghost outlives its bleed (scrolled, moved,
 /// closed, workspace hidden, layout or tiling off).
 unsafe fn peek_ghosts_sync() {
-    // Clear, then read: a publish after the read posts again.
-    GHOST_SYNC_PENDING.store(false, Ordering::SeqCst);
     let new = GHOST_SNAPSHOT.lock().unwrap().clone();
     let mut old: Vec<GhostWin> = std::mem::take(&mut *GHOST_WINS.lock().unwrap());
     let mut live = Vec::new();
-    let mut failed = false;
     for d in new {
         let g = match old.iter().position(|g| g.owner == d.owner) {
             Some(i) => Some(old.swap_remove(i)),
             None => ghost_create(d.owner),
         };
+        // Left out until the ghosts change again or a tab bar syncs.
         let Some(mut g) = g else {
-            failed = true;
+            log_debug!("peek ghost of {:#x} left out", d.owner);
             continue;
         };
         if g.data != Some(d) {
             if !ghost_place(&g, &d) {
                 ghost_destroy(g);
-                failed = true;
                 continue;
             }
             g.data = Some(d);
@@ -19857,27 +19703,10 @@ unsafe fn peek_ghosts_sync() {
         ghost_destroy(g);
     }
     *GHOST_WINS.lock().unwrap() = live;
-    GHOST_SYNC_FAILED.store(failed, Ordering::SeqCst);
-    // A ghost left out is retried a few times on its own, not only at the
-    // next command (whose identical snapshot GHOST_SYNC_FAILED lets through).
-    if !failed {
-        GHOST_RETRIES.store(0, Ordering::Relaxed);
-    } else if GHOST_RETRIES.fetch_add(1, Ordering::Relaxed) < GHOST_RETRY_MAX {
-        log_debug!("peek ghost sync left a ghost out; retrying");
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            peek_ghosts_post();
-        });
-    }
 }
-
-/// WM_MOUSEACTIVATE and its "do not activate" answer (winuser.h).
-const WM_MOUSEACTIVATE: u32 = 0x0021;
-const MA_NOACTIVATE: isize = 3;
 
 unsafe extern "system" fn ghost_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
         // The sliver click: reveal the column, as on a real sliver.
         WM_LBUTTONDOWN => {
             let owner = GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -20822,26 +20651,20 @@ fn strip_after_command(mgr: &mut Manager) {
             let ((area, outer, peek), v) = mgr.strip_tile(mi, m.active);
             let p = peek_px(strip_len(area, v), peek, outer, mgr.cfg.inner_gap);
             let map = PlaceMap::new(mgr, mi, m.active);
-            let layout = workspace_layout(mgr, mi, m.active);
-            // The ghosts' z-order anchor: the highest tile on screen. Not the
-            // focused window, which can be a floating one: a ghost right
-            // below it would cover the floating windows under it.
-            let tiled: Vec<isize> = layout.iter().map(|&(h, _)| h).collect();
-            let top_tile = z_ends(0, &tiled).map_or(0, |(top, _)| top.0 as isize);
-            for (h, raw) in layout {
+            for (h, raw) in workspace_layout(mgr, mi, m.active) {
                 match map.vis(h, raw) {
                     Vis::Peek => {
                         slivers.extend(peek_slivers(area, outer, p, v, raw).map(|r| (r, h)));
                     }
                     // Parked for the bleed alone (#31): its sliver as a ghost.
                     // Peek 0 shows no slivers, so no ghosts either.
-                    Vis::Park if p > 0 => ghosts.extend(ghost_for(&map, h, raw, top_tile, alpha)),
+                    Vis::Bleed if p > 0 => ghosts.extend(ghost_for(&map, h, raw, alpha)),
                     _ => {}
                 }
             }
         }
         cold_request(mgr);
-        peek_ghosts_publish(ghosts);
+        strip_publish(&GHOST_SNAPSHOT, ghosts);
     }
     peek_publish(&slivers);
 }
@@ -27761,25 +27584,10 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_onto_another_scale_is_sent_twice() {
-        assert_eq!(placement_sends(168, 96), 2, "the app rescales on the way");
-        assert_eq!(placement_sends(96, 168), 2);
-        assert_eq!(placement_sends(168, 168), 1);
-    }
-
-    #[test]
     fn border_insets_follow_a_window_to_its_new_scale() {
         assert_eq!(rescaled_insets((12, 0, 12, 12), 168, 96), (7, 0, 7, 7));
         assert_eq!(rescaled_insets((7, 0, 7, 7), 96, 168), (12, 0, 12, 12));
         assert_eq!(rescaled_insets((7, 1, 7, 7), 96, 96), (7, 1, 7, 7));
-    }
-
-    #[test]
-    fn insets_measured_across_a_scale_change_are_not_used() {
-        let seen = Some((12, 0, 12, 12));
-        assert_eq!(insets_at_one_scale(seen, 168, 168), seen);
-        assert_eq!(insets_at_one_scale(seen, 168, 96), None, "landed mid-read");
-        assert_eq!(insets_at_one_scale(None, 168, 168), None);
     }
 
     #[test]
@@ -28637,43 +28445,19 @@ mod tests {
     }
 
     #[test]
-    fn motion_alphas_fade_only_ends_hidden_wholly_inside_the_work_area() {
-        let wa = rc(0, 0, 1920, 1040);
-        let on = rc(100, 0, 900, 1040);
-        let off = rc(2000, 0, 2800, 1040);
-        let bleed = rc(1500, 0, 2300, 1040);
-        // Plain move on screen.
-        assert_eq!(
-            motion_alphas(false, on, false, false, on, wa),
-            Some((255, 255))
-        );
-        // Scrolling off or in from a park spot: opaque, clipped by the edge.
-        assert_eq!(
-            motion_alphas(false, on, true, false, off, wa),
-            Some((255, 255))
-        );
-        assert_eq!(
-            motion_alphas(true, off, false, false, on, wa),
-            Some((255, 255))
-        );
-        // Parked for bleeding onto another monitor: its sliver is a peek
-        // ghost, so it slides off or in opaque, clipped by the edge (#59).
-        assert_eq!(
-            motion_alphas(false, on, true, false, bleed, wa),
-            Some((255, 255))
-        );
-        assert_eq!(
-            motion_alphas(true, bleed, false, false, on, wa),
-            Some((255, 255))
-        );
-        // A tab switch: the old shown tab fades out in place, the new one in.
-        assert_eq!(motion_alphas(false, on, true, true, on, wa), Some((255, 0)));
-        assert_eq!(
-            motion_alphas(true, on, false, false, on, wa),
-            Some((0, 255))
-        );
-        // An inactive tab before and after is never drawn, even crossing.
-        assert_eq!(motion_alphas(true, off, true, true, on, wa), None);
+    fn motion_alphas_fade_only_inactive_tabs() {
+        let opaque = Some((255, 255));
+        // On screen, or coming in from a park spot: opaque, cut by the edge.
+        // Vis::Bleed is parked too, but its sliver shows as a peek ghost (#59).
+        assert_eq!(motion_alphas(false, Vis::Full, false), opaque);
+        assert_eq!(motion_alphas(true, Vis::Park, false), opaque);
+        assert_eq!(motion_alphas(true, Vis::Bleed, false), opaque);
+        // A tab switch, in a column half off the screen too.
+        assert_eq!(motion_alphas(false, Vis::Full, true), Some((255, 0)));
+        assert_eq!(motion_alphas(true, Vis::Full, false), Some((0, 255)));
+        assert_eq!(motion_alphas(true, Vis::Peek, false), Some((0, 255)));
+        // An inactive tab before and after is never drawn.
+        assert_eq!(motion_alphas(true, Vis::Park, true), None);
     }
 
     #[test]
@@ -32711,7 +32495,7 @@ mod tests {
         };
         assert_eq!(map.vis(A, rect(100, 8, 1000, 1072)), Vis::Full);
         assert_eq!(map.vis(A, rect(-500, 8, 400, 1072)), Vis::Peek);
-        assert_eq!(map.vis(A, rect(1500, 8, 2400, 1072)), Vis::Park);
+        assert_eq!(map.vis(A, rect(1500, 8, 2400, 1072)), Vis::Bleed);
         assert_eq!(
             map.vis(B, rect(100, 8, 1000, 1072)),
             Vis::Park,
