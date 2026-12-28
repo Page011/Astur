@@ -4084,7 +4084,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(bar: bar_workspace_apps, bar_monitors, bar_separator_style, bar_hover);
     diff!(bar: bar_title_format, bar_title_bold);
     // LA_REFRESH: the enumerated app list, and the size its icons resolve at.
-    diff!(launcher: launcher_source_apps, launcher_entries, launcher_icon_size);
+    diff!(launcher: launcher_enabled, launcher_source_apps, launcher_entries, launcher_icon_size);
     // Read where used: hooks and hotkeys (apply_hook_config), popups and the
     // launcher (UI_CFG / apply_theme), manager commands (mgr.cfg), workers.
     diff!(live: start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
@@ -4092,7 +4092,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: popup_font_name, popup_font_size, popup_font_weight, popup_radius);
     diff!(live: popup_border_width, popup_opacity, popup_bg, popup_fg, popup_muted);
     diff!(live: popup_accent, popup_accent_fg, popup_border);
-    diff!(live: launcher_enabled, launcher_width, launcher_wide_width, launcher_height);
+    diff!(live: launcher_width, launcher_wide_width, launcher_height);
     diff!(live: launcher_row_height, launcher_padding, launcher_selection_radius);
     diff!(live: launcher_placement, launcher_source_files, launcher_source_calc);
     diff!(live: launcher_source_web, launcher_source_windows, launcher_source_clipboard);
