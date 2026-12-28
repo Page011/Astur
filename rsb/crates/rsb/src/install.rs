@@ -2,9 +2,10 @@
 //! installed looks and of `<config>\installed.json`.
 //!
 //! Every write holds `<config>\installed.lock`. Install lists the files with
-//! no approvals, writes them, then adds the approvals; uninstall deletes the
-//! files before the entry. A step that fails leaves files that get nothing: a
-//! marked file is listed with no approvals, or not listed at all.
+//! no approvals, writes them, then adds the approvals; uninstall takes the
+//! approvals back, deletes the files, then the entry. A step that fails leaves
+//! files that get nothing: a marked file is listed with no approvals, or not
+//! listed at all.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -218,6 +219,11 @@ fn uninstall_inner(config: &Path, log: &Path, id: &str, force: bool) -> Result<V
     let ops = bar_changes(config, id, &entry.files)?;
     let preset_reset = matches!(ops.last(), Some(Op::Unset { .. }));
     change(config, log, ops)?;
+    // Before the first file goes: what is left of it is allowed nothing, and is not the look that was checked.
+    let now = manifest.looks.get_mut(id).expect("read above");
+    now.hash.clear();
+    now.widgets.clear();
+    write_manifest(config, &manifest)?;
     let (widgets, presets): (Vec<&String>, Vec<&String>) = entry.files.keys().partition(|r| r.starts_with("widgets/"));
     let (mut deleted, mut yours, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut left = BTreeMap::new();
@@ -239,10 +245,8 @@ fn uninstall_inner(config: &Path, log: &Path, id: &str, force: bool) -> Result<V
         }
     }
     if !failed.is_empty() {
-        // What would not delete stays listed, with nothing approved any more.
-        let entry = manifest.looks.get_mut(id).expect("read above");
-        entry.files = left;
-        entry.widgets.clear();
+        // What would not delete stays listed.
+        manifest.looks.get_mut(id).expect("read above").files = left;
         write_manifest(config, &manifest)?;
         return Err(write_failed(format!("could not delete {}", failed.join("; ")))
             .with_next("close what holds the file, then remove the look again"));
@@ -1057,6 +1061,7 @@ mod tests {
         assert_eq!(m.looks["page011-studio"].files.keys().collect::<Vec<_>>(), left);
         assert!(path_of(dir.path(), "presets/page011-studio.toml").exists());
         assert_eq!(m.widget("widgets/page011/np.luau").unwrap().approved, ids(&[]), "it gets nothing any more");
+        assert_eq!(m.looks["page011-studio"].hash, "", "part of a look is not the one that was checked");
         let out = removing(dir.path(), "page011-studio").unwrap();
         assert_eq!(out["kind"], "look_removed");
         assert_eq!(out["files"].as_array().unwrap().len(), 3);
@@ -1064,6 +1069,19 @@ mod tests {
         assert!(out.get("message").is_none());
         assert!(manifest(dir.path()).looks.is_empty());
         assert!(!path_of(dir.path(), "widgets/page011/np.luau").exists());
+    }
+
+    #[test]
+    fn uninstall_deletes_nothing_while_the_approvals_stay() {
+        let dir = TempDir::new("uninstall-manifest-held");
+        put(dir.path(), &studio(), &[("page011/np", "read:media")]).unwrap();
+        let held = hold(dir.path(), MANIFEST_FILE);
+        assert_eq!(code(removing(dir.path(), "page011-studio")).0, ErrorCode::WriteFailed);
+        drop(held);
+        for rel in manifest(dir.path()).looks["page011-studio"].files.keys() {
+            assert!(path_of(dir.path(), rel).exists(), "{rel}");
+        }
+        removing(dir.path(), "page011-studio").unwrap();
     }
 
     #[test]

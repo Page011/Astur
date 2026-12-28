@@ -266,7 +266,8 @@ an install would show (see [settings.md](settings.md#shared-looks)). The rules:
   each.
 - Programs run in a sandbox: they can read files and use the internet, but not
   change the person's files or start other programs. Shells and other programs
-  that run code are blocked unless the person turns on Developer mode.
+  that run code are blocked. In Developer mode the person can allow one, and it
+  then runs outside the sandbox.
 - No invisible characters anywhere.
 
 To have it listed on [astur.app/showcase](https://astur.app/showcase), open a

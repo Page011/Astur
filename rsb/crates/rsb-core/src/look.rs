@@ -424,12 +424,17 @@ pub fn permissions_text(src: &str) -> Result<String, String> {
         .filter(|r| r.starts_with('{'))
         .map(|r| src.len() - r.len())
         .ok_or("write permissions as one table: permissions = { ... }")?;
-    let mut depth = 0usize;
+    const HOLDS: &str = "the permissions table may hold only names, strings, '=', ',' and braces (no comments)";
+    let (mut depth, mut quote) = (0usize, None);
     for (i, c) in src[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            _ => continue,
+        // In a string a brace or `--` is only text. An escaped quote would fool this, so `\` is refused below.
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') => depth -= 1,
+            (None, '-') if src[open + i..].starts_with("--") => return Err(HOLDS.into()),
+            _ => {}
         }
         if depth == 0 {
             let text = src[open..=open + i].split_whitespace().collect::<Vec<_>>().join(" ");
@@ -437,10 +442,8 @@ pub fn permissions_text(src: &str) -> Result<String, String> {
                 return Err("looks can't use $option entries".into());
             }
             let plain = text.chars().all(|c| c.is_ascii_alphanumeric() || " _\"',={}.:*/~%-".contains(c));
-            if !plain || text.contains("--") {
-                return Err(
-                    "the permissions table may hold only names, strings, '=', ',' and braces (no comments)".into()
-                );
+            if !plain {
+                return Err(HOLDS.into());
             }
             return Ok(text);
         }
@@ -847,6 +850,9 @@ mod tests {
             "{ exec = { {\"tasklist\", \"/fo\", \"csv\"} }, net = { \"api.x.org\" }, }"
         );
         assert_eq!(permissions_text("local p_permissions_x = 1 permissions={}").unwrap(), "{}");
+        // In a string, a brace or `--` is only text.
+        let quoted = "{ file = { \"~/}\", '~/{' }, exec = { { \"powercfg\", \"--help\" } } }";
+        assert_eq!(permissions_text(&format!("permissions = {quoted}, x = {{}}")).unwrap(), quoted);
         for (src, why) in [
             (wrap("permissions = { read = { \"media\" } },\n-- permissions"), "more than once"),
             (wrap("permissions = perms,"), "one table"),
@@ -868,6 +874,10 @@ mod tests {
     fn look_refuses_option_exec_and_ipv6() {
         let e = permissions_text("permissions = { exec = { \"$option:exec\" } }").unwrap_err();
         assert_eq!(e, "looks can't use $option entries");
+        let e = permissions_text("permissions = { file = { \"~/}\" }, exec = { \"$option:exec\" } }").unwrap_err();
+        assert_eq!(e, "looks can't use $option entries", "a quoted brace does not end the table");
+        let e = permissions_text(r#"permissions = { file = { "\"}}" }, exec = { "$option:exec" } }"#).unwrap_err();
+        assert!(e.contains("may hold only"), "nor does an escaped quote: {e}");
         let e = permissions_text("permissions = { net = { \"[::1]:3000\" } }").unwrap_err();
         assert!(e.contains("may hold only"), "{e}");
         assert!(permissions_text("permissions = { net = { \"192.168.1.10\" } }").is_ok(), "IPv4 is written plainly");

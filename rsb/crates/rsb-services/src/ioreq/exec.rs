@@ -25,9 +25,9 @@ use windows::Win32::Security::{
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_DATA, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING, ReadFile,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -777,11 +777,14 @@ fn hardened_refusal(exe: &Path) -> Option<&'static str> {
     if let Some(why) = listed_block(&exe.to_string_lossy()) {
         return Some(why);
     }
-    let folder = exe.parent().map_or(Ok(()), |d| try_open(d, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS));
-    if writable(folder) {
+    // Writing (in a folder: adding a file), or giving oneself that right, as an owner always can.
+    let can_change = |path: &Path, flags| {
+        [FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER].into_iter().any(|access| writable(try_open(path, access, flags)))
+    };
+    if exe.parent().is_none_or(|folder| can_change(folder, FILE_FLAG_BACKUP_SEMANTICS)) {
         return Some("in a folder any app can change");
     }
-    if writable(try_open(exe, FILE_WRITE_DATA, FILE_ATTRIBUTE_NORMAL)) {
+    if can_change(exe, FILE_ATTRIBUTE_NORMAL) {
         return Some("any app can change it");
     }
     None
@@ -871,6 +874,26 @@ mod tests {
         for other in [2, 3, 87, 1920] {
             assert!(writable(Err(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn an_owner_who_may_not_write_can_still_change_it() {
+        let icacls = |path: &Path, args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(path).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let dir = std::env::temp_dir().join(format!("rsb-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("tool.exe");
+        std::fs::write(&exe, "x").unwrap();
+        // Everyone may read and run it, nobody may write; it is still this user's own.
+        icacls(&dir, &["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(RX)"]);
+        let write = try_open(&exe, FILE_WRITE_DATA, FILE_ATTRIBUTE_NORMAL);
+        let why = hardened_refusal(&exe);
+        icacls(&dir, &["/reset", "/t"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!writable(write), "{write:?}");
+        assert_eq!(why, Some("in a folder any app can change"));
     }
 
     #[test]

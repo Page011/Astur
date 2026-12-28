@@ -51,7 +51,7 @@ const ABOUT_KEYS: &[&str] = &["title", "visible", "needs_options", "opens"];
 /// `options` are in alphabetical order. `type` is the default's Luau type
 /// (`string`, `number`, `bool`, `table`); an option with no default is `any`
 /// with a null `default`. `permissions` is the declared table as it is, not
-/// checked: `{}` when it declares none, null when it is too long to copy
+/// checked: `{}` when it declares none, null when it cannot be copied
 /// whole, so nothing is ever left out of it unsaid. `Err` carries a message for the
 /// person: the module did not load, or took too long.
 pub fn widget(name: &str, source: &str) -> Result<Value, String> {
@@ -336,6 +336,8 @@ fn json_of(value: &Lv, depth: usize, cut: &mut bool) -> Value {
                 for pair in t.pairs::<Lv, Lv>().take(MAX_DEFAULT_ITEMS).filter_map(Result::ok) {
                     if let Lv::String(k) = pair.0 {
                         map.insert(k.to_string_lossy().to_string(), json_of(&pair.1, depth + 1, cut));
+                    } else {
+                        *cut = true;
                     }
                 }
                 Value::Object(map)
@@ -447,10 +449,13 @@ mod tests {
             widget("x", &src).unwrap()["permissions"].clone()
         };
         assert_eq!(of("{ exec = { { \"a\", string.rep(\"x\", 200) } } }")["exec"][0][1].as_str().unwrap().len(), 200);
-        for long in
-            ["{ exec = { { \"a\", string.rep(\"x\", 201) } } }", "{ net = many }", "{ net = { { { { \"a\" } } } } }"]
-        {
-            assert_eq!(of(long), Value::Null, "{long}");
+        for left_out in [
+            "{ exec = { { \"a\", string.rep(\"x\", 201) } } }",
+            "{ net = many }",
+            "{ net = { { { { \"a\" } } } } }",
+            "{ net = { [2] = \"a.org\" } }",
+        ] {
+            assert_eq!(of(left_out), Value::Null, "{left_out}");
         }
     }
 

@@ -406,7 +406,12 @@ fn render_no_io_draws_a_looks_svg() {
     assert_eq!(failed(&log), 0, "both draw with I/O: {out}\n{log}");
     let (out, log, size) = render_with("noio-svg", &files, true);
     assert!(size > 1000 && out.contains("0 plates"), "{out}\n{log}");
-    assert_eq!(failed(&log), 1, "only the declared one is refused:\n{log}");
+    assert_eq!(failed(&log), 1, "one is refused:\n{log}");
+    let own = badge.replace(&format!(", rsb.icon {{ svg = \"{elsewhere}\" }}"), "");
+    assert_ne!(own, badge);
+    let (_, own_log, _) =
+        render_with("noio-svg-own", &[("widgets/page011/badge.luau", &own), files[1], files[2]], true);
+    assert_eq!(failed(&own_log), 0, "and not its own:\n{own_log}");
     assert!(log.contains("an image could not be loaded: not permitted"), "{log}");
 }
 

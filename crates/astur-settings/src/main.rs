@@ -7275,6 +7275,9 @@ struct Rsb {
     focused: bool,
     /// Draw the gallery again (a preset of the person's own was just made).
     regallery: bool,
+    /// The looks being removed, or waiting for their turn: no card, and the
+    /// window's end waits for them (`rsb_flush`).
+    removing: Vec<String>,
 }
 
 /// What a gallery is drawn for: a light scheme, the scale in %, and every
@@ -7320,6 +7323,7 @@ static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     expect: None,
     focused: false,
     regallery: false,
+    removing: Vec::new(),
 });
 
 /// RSB's own settings, read and changed through `rsb settings` (RSB's
@@ -7827,7 +7831,11 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
                 );
             }
         }
-        if let Some(gallery) = gallery {
+        if let Some(mut gallery) = gallery {
+            // Read before a removal that waits for this call.
+            if let Ok((presets, _)) = &mut gallery.1 {
+                presets.retain(|p| !s.removing.contains(&p.0));
+            }
             s.gallery = Some(gallery);
         }
         // Refused, or no fresh read: what is still queued was picked against
@@ -7846,6 +7854,21 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
         s.running = false;
         ctx.request_repaint();
     });
+}
+
+/// Runs `f`, an install or a removal, in `rsb_next`'s turn: a change picked
+/// meanwhile goes out after it, without `--expect`, as `f` may have changed
+/// bar.toml itself. Worker threads only.
+fn rsb_turn<T>(f: impl FnOnce() -> T) -> T {
+    let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    while std::mem::replace(&mut lock().running, true) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = f();
+    let mut s = lock();
+    s.expect = None;
+    s.running = false;
+    r
 }
 
 /// Whether the gallery is drawn again: none yet, for another scheme or size,
@@ -7901,15 +7924,16 @@ fn rsb_flush() -> Option<String> {
     let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
     let (said, read) = {
         let s = lock();
-        if s.edits.is_empty() {
+        if s.edits.is_empty() && s.removing.is_empty() {
             return None;
         }
         (s.said.clone(), matches!(s.get, Some(Ok(_))))
     };
-    // The running call is bounded by its own 5 s limits; the cap is only for
-    // a worker that died. Never ahead of it: it may hold the head change.
+    // Every call is bounded by its own limits; the cap is only for a worker
+    // that died. Never ahead of it: it may hold the head change.
     let start = Instant::now();
-    while lock().running && start.elapsed() < Duration::from_secs(30) {
+    let busy = |s: &Rsb| s.running || !s.removing.is_empty();
+    while busy(&lock()) && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut s = lock();
@@ -8148,9 +8172,12 @@ impl App {
     /// once.
     fn take_handed(&self) -> Option<PathBuf> {
         let file = self.paths[0].with_file_name("settings.install");
-        let text = std::fs::read_to_string(&file).ok()?;
-        let _ = std::fs::remove_file(&file);
-        Some(PathBuf::from(text))
+        // Taken under another name: one left while this is read is not deleted with it.
+        let taken = file.with_extension("taken");
+        std::fs::rename(&file, &taken).ok()?;
+        let text = std::fs::read_to_string(&taken).ok();
+        let _ = std::fs::remove_file(&taken);
+        text.map(PathBuf::from)
     }
 
     /// Until `look_done` has done what follows the install.
@@ -8290,7 +8317,7 @@ impl App {
         drop(st);
         let (state, ctx) = (look.state.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let next = match rsb_json(&words, Duration::from_secs(30)) {
+            let next = match rsb_turn(|| rsb_json(&words, Duration::from_secs(30))) {
                 Ok(_) => LookState::Done(toast, preset),
                 Err(e) => {
                     // Part of it may be in place: the old card is out of date.
@@ -8347,6 +8374,7 @@ impl App {
             if let Some((_, Ok((presets, _)))) = &mut s.gallery {
                 presets.retain(|p| p.0 != id);
             }
+            s.removing.push(id.clone());
         }
         let mut words = vec!["uninstall".to_string(), id.clone()];
         if force {
@@ -8354,7 +8382,7 @@ impl App {
         }
         let (ctx, ask) = (ctx.clone(), self.remove.clone());
         std::thread::spawn(move || {
-            let reply = run(&words, Duration::from_secs(30));
+            let reply = rsb_turn(|| run(&words, Duration::from_secs(30)));
             let edited = (reply.as_ref()).is_ok_and(|r| r["error"]["code"] == "file_changed");
             let said = match reply.and_then(rsb_answer) {
                 // The files it kept, if any: those the person made their own.
@@ -8362,10 +8390,11 @@ impl App {
                 Err(_) if edited => None,
                 Err(e) => Some(e),
             };
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            s.removing.retain(|r| *r != id);
             if edited {
                 *ask.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
             }
-            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
             s.said = said;
             s.regallery = true;
             s.reread = true;
@@ -15010,9 +15039,13 @@ key_close_window = F4
         {
             let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
             s.gallery = Some(((false, 100, true), Ok((look(), Vec::new()))));
+            s.expect = Some(serde_json::json!({}));
         }
         app.remove_look(&ctx, "page011-focus".into(), false, |words, _| {
             assert_eq!(words, ["uninstall", "page011-focus"]);
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.running, "a change picked meanwhile waits");
+            assert_eq!(s.removing, ["page011-focus"], "so does the window's end");
             Ok(
                 serde_json::json!({"ok": false, "error": {"code": "file_changed",
                 "message": "You changed some of its files."}}),
@@ -15029,6 +15062,11 @@ key_close_window = F4
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(app.removing().as_deref(), Some("page011-focus"));
+        // The next change is not checked against files from before it.
+        {
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.expect.is_none() && s.removing.is_empty());
+        }
         let out = frames(&ctx, &mut app, Default::default());
         assert!(says(&out, "You changed some of its files. Remove anyway?"));
         assert!(says(&out, "Remove") && says(&out, "Cancel"));
