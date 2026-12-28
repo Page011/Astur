@@ -1,4 +1,4 @@
-// astur â€” Alt-drag move/resize for Windows
+// astur — Alt-drag move/resize for Windows
 //
 // Hold LEFT ALT, then:
 //   Left-drag   -> move the window under the cursor
@@ -13,7 +13,7 @@
 // Both hooks run on this process's message-loop thread, so all drag state lives
 // behind a single Mutex with effectively zero contention.
 
-// Astur Full ships without a console window â€” the tray icon is the control surface
+// Astur Full ships without a console window — the tray icon is the control surface
 // (Settings / Quit). Release only, so debug builds keep the console for development.
 // (Astur Lite, the `lite` branch, keeps its console.)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -206,8 +206,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // =========================================================================
 // Release builds are `windows_subsystem = "windows"`, so every `println!` below
 // writes to a console that does not exist, and almost every Win32 call is
-// `let _ = ...`. Without a file log, nothing Astur does â€” a hook that failed to
-// install, a config line it could not parse, a compositor that fell back â€” is
+// `let _ = ...`. Without a file log, nothing Astur does — a hook that failed to
+// install, a config line it could not parse, a compositor that fell back — is
 // visible to anyone, and a bug report can only ever be a video.
 //
 // Rules:
@@ -269,7 +269,7 @@ fn log_stamp() -> String {
 }
 
 /// Queue one line for the writer thread. Called by the manager, the workers and
-/// the main thread â€” never by a hook.
+/// the main thread — never by a hook.
 fn log_push(level: u8, msg: &str) {
     if !log_on(level) {
         return;
@@ -627,7 +627,7 @@ where
 // Astur declares per-monitor-v2 awareness in `main()`, so every rect it reads
 // from Win32 and every rect it hands back is in PHYSICAL pixels on the monitor
 // concerned. Before that (<= 2.1.2) Windows virtualised the whole desktop to
-// 96 DPI and tiles landed in the top-left 1/scale of a scaled screen â€” GitHub
+// 96 DPI and tiles landed in the top-left 1/scale of a scaled screen — GitHub
 // issue #5.
 //
 // The consequence is that every pixel in the config is a LOGICAL pixel at 100%
@@ -638,9 +638,9 @@ where
 // The scaling is applied inside the `bar_*` / `la_*` accessor functions rather
 // than at 60-odd call sites, so a call site cannot forget. Each accessor reads
 // one atomic holding the DPI of the surface currently being drawn:
-//   * `BAR_PAINT_DPI` â€” set at the top of `paint_bar` from that bar's own
+//   * `BAR_PAINT_DPI` — set at the top of `paint_bar` from that bar's own
 //     window DPI. All bar painting is on the main thread, one bar at a time.
-//   * `UI_DPI` â€” set when the launcher or the system menu places itself. Both
+//   * `UI_DPI` — set when the launcher or the system menu places itself. Both
 //     are single popups that live on one monitor at a time.
 
 const DPI_BASE: u32 = 96;
@@ -714,7 +714,7 @@ const RESTORE_DEN: i32 = 2;
 const MARK_LEN: i32 = 28;
 const MARK_THICK: i32 = 4;
 /// DPI of the monitor the current drag started on. Sampled once at button-down
-/// (never per WM_MOUSEMOVE â€” the hook is on the OS-wide input path), so the
+/// (never per WM_MOUSEMOVE — the hook is on the OS-wide input path), so the
 /// bracket and the drag outline are the same physical size at every scale.
 static DRAG_DPI: AtomicU32 = AtomicU32::new(DPI_BASE);
 #[inline]
@@ -1101,7 +1101,7 @@ unsafe fn unmaximize_to(hwnd: HWND, r: RECT) -> bool {
 // =========================================================================
 // Tile placement is instant: one SetWindowPos per window. Astur renders no
 // window pixels (DWM does), so the only positional "animation" possible was
-// interpolating SetWindowPos over time â€” it landed windows unreliably across
+// interpolating SetWindowPos over time — it landed windows unreliably across
 // apps and cost a per-frame cross-process DWM round-trip, so it was removed in
 // favour of going straight to the target. The workspace-switch slide (a GDI
 // compositor over screen captures in its own overlay, see run_transition) is a
@@ -1261,7 +1261,7 @@ static FAKE_ALT: AtomicBool = AtomicBool::new(false);
 // Handle of the red corner-marker overlay window.
 static MARKER_HWND: AtomicIsize = AtomicIsize::new(0);
 // True only while a move/resize drag is in progress. Lets the global mouse hook
-// skip the STATE mutex on every mouse-move when nothing is being dragged â€” and
+// skip the STATE mutex on every mouse-move when nothing is being dragged — and
 // system-wide mouse-move is the single hottest path through this process.
 static ANY_DRAG: AtomicBool = AtomicBool::new(false);
 
@@ -1272,10 +1272,10 @@ unsafe fn vk_down(vk: VIRTUAL_KEY) -> bool {
 
 /// True for any modifier key's virtual-key code. The low-level keyboard hook
 /// reports the SPECIFIC left/right codes (`VK_LSHIFT`/`VK_RSHIFT`, `VK_LMENU`,
-/// `VK_LCONTROL`â€¦), never the generic aggregate (`VK_SHIFT` etc.). Capture modes
+/// `VK_LCONTROL`…), never the generic aggregate (`VK_SHIFT` etc.). Capture modes
 /// (launcher / system menu) MUST let these fall through to the system: swallowing
 /// a modifier key-up while a menu is open leaves the global async key state (what
-/// `GetAsyncKeyState` reads) reporting that modifier stuck down â€” the "phantom
+/// `GetAsyncKeyState` reads) reporting that modifier stuck down — the "phantom
 /// Shift" bug when a menu is opened with Alt+Shift+Space and Shift is released
 /// before the menu closes. Includes the generic codes for injected events too.
 /// Win and a reserved Caps Lock count too: Win can be the main key, and the
@@ -1667,7 +1667,7 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
     if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
         // Do NOTHING synchronously here. Resolution, monitor add/remove and
         // scale changes all arrive as these two messages, often several in a
-        // row, and the rebuild moves windows â€” which delivers more of them.
+        // row, and the rebuild moves windows — which delivers more of them.
         // See `request_bar_rebuild`. The wallpaper crops are the wrong size
         // from this moment, not from when the manager gets to RefreshMonitors:
         // `wp_invalidate` is an atomic bump plus a condvar poke, nothing that
@@ -1742,7 +1742,7 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         // over that strip (RSB's, now) still went to Astur's own bar.
         ensure_bars();
     } else if msg == WM_REARM_HOOKS && !EXITING.load(Ordering::Relaxed) {
-        // Watchdog says the OS dropped our hooks. Re-install on this thread â€”
+        // Watchdog says the OS dropped our hooks. Re-install on this thread —
         // low-level hooks belong to the thread that pumps their messages.
         // Never once an exit restore began: it removed them on purpose
         // (unhook_input), and a request posted before that is still queued
@@ -1815,7 +1815,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if log_on(LOG_DEBUG) {
             hook_delay_note(kb.time);
         }
-        // Let our own synthetic events through â€” this is how Alt+Tab reaches the
+        // Let our own synthetic events through — this is how Alt+Tab reaches the
         // system despite the physical Alt being blocked.
         let injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
         // A mouse chord's mask (MASK_ON_UP): sent before this Win / Alt up,
@@ -1864,7 +1864,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             };
                             if vk == VK_ESCAPE.0 as u32 {
                                 // Esc steps back one level (cancel confirm -> back to
-                                // root -> close from root), same as Left/Backspace â€”
+                                // root -> close from root), same as Left/Backspace —
                                 // so Esc in a submenu returns to the menu, not exit.
                                 post(SM_BACK);
                             } else if vk == VK_RETURN.0 as u32 {
@@ -1935,8 +1935,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 post(LA_CHAR, ' ' as isize);
                             } else {
                                 // Pack vk + scancode + Shift/CapsLock; the launcher
-                                // thread runs ToUnicode (honours Shift â€” capitals and
-                                // calculator symbols like + * ( ) â€” which
+                                // thread runs ToUnicode (honours Shift — capitals and
+                                // calculator symbols like + * ( ) — which
                                 // MAPVK_VK_TO_CHAR did not). No conversion on the hook.
                                 let shift = vk_down(VK_SHIFT);
                                 let caps = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
@@ -2289,7 +2289,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     // Popup mouse routing (launcher + system menu). Closed = one atomic load, the
     // common case. Open: a click OUTSIDE dismisses (eaten, so it doesn't also act
     // on whatever is underneath); the WHEEL inside scrolls the list (eaten, so the
-    // app under the popup doesn't scroll â€” wheel routing to unfocused windows is a
+    // app under the popup doesn't scroll — wheel routing to unfocused windows is a
     // user setting, the hook is deterministic). Clicks INSIDE fall through: the
     // popups are NOACTIVATE but still receive mouse messages directly, and their
     // wndprocs handle hover-select and click-activate.
@@ -2305,7 +2305,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 return suppress; // eat the dismissing click so it doesn't also act
             }
             if msg == WM_MOUSEWHEEL && inside {
-                // Wheel delta rides the high word of mouseData (signed, Â±120/notch).
+                // Wheel delta rides the high word of mouseData (signed, ±120/notch).
                 let delta = ((info.mouseData >> 16) as u16 as i16) as isize;
                 let step: isize = if delta > 0 { 1 } else { -1 };
                 let _ = PostMessageW(hwnd_from(hl), WM_LAUNCHER, WPARAM(LA_SCROLL), LPARAM(step));
@@ -2432,7 +2432,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if IsZoomed(hwnd).as_bool() {
                     // Un-maximize + place is the MANAGER's job. ShowWindow on a
                     // foreign window drives that process's message loop, and a
-                    // busy app would blow the LowLevelHooksTimeout â€” at which
+                    // busy app would blow the LowLevelHooksTimeout — at which
                     // point Windows silently unhooks Astur and every hotkey,
                     // the launcher and Alt-drag die with no error (review B-02;
                     // this had regressed after the 2026-07-10 clean-up).
@@ -2544,7 +2544,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             // ended only by the matching button-up event below.
             //
             // The ANY_DRAG guard keeps every other process's mouse-move off the
-            // STATE mutex entirely â€” only an active drag reaches this lock.
+            // STATE mutex entirely — only an active drag reaches this lock.
             let mut s = STATE.lock().unwrap();
             match s.mode {
                 Mode::Move => {
@@ -2662,7 +2662,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 //
 // Each monitor owns its own set of workspaces (GlazeWM style) and is
 // tiled independently on its own work area. Windows are positioned with
-// individual SetWindowPos calls (restore-then-place) â€” a robust approach used
+// individual SetWindowPos calls (restore-then-place) — a robust approach used
 // by komorebi; a single DeferWindowPos batch can fail wholesale if one window
 // misbehaves, leaving everything un-tiled.
 // =========================================================================
@@ -2745,7 +2745,7 @@ enum Cmd {
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
     /// The focused window renamed itself (browser tab, editor file, download
-    /// progress). Nothing to re-tile â€” the manager loop repaints the bar after
+    /// progress). Nothing to re-tile — the manager loop repaints the bar after
     /// every command, and `update_bar` only repaints monitors whose data
     /// changed. That diff saves the repaint, not the tick (update_bar's title
     /// reads plus sync_managed), so at most one is ever queued: see
@@ -2850,9 +2850,9 @@ static SUPPRESS: AtomicBool = AtomicBool::new(false);
 // Windows Astur itself hid for a workspace switch. SUPPRESS alone is NOT enough
 // to filter their EVENT_OBJECT_HIDE: WinEvents are out-of-context (queued to the
 // main thread), so the tail of a hide batch can arrive AFTER the manager cleared
-// SUPPRESS â€” Cmd::Remove then untracked live windows, leaving them hidden and
+// SUPPRESS — Cmd::Remove then untracked live windows, leaving them hidden and
 // orphaned ("windows on other workspaces died"). Membership here says "this hide
-// was ours â€” ignore it". Not touched by the LL input hooks, so a lock is fine.
+// was ours — ignore it". Not touched by the LL input hooks, so a lock is fine.
 static HIDDEN_BY_US: Mutex<Option<std::collections::HashSet<isize>>> = Mutex::new(None);
 
 /// Every programmatic hide marks here first, so this is also where a hidden
@@ -2880,8 +2880,8 @@ fn was_hidden_by_us(h: isize) -> bool {
         .is_some_and(|s| s.contains(&h))
 }
 // De-duplicates auto-repeat key-downs for our hotkeys.
-// Per-VK auto-repeat guard. Atomic (not a Mutex) so the keyboard hook â€” on the
-// OS-wide input path â€” never takes a lock to debounce a held hotkey.
+// Per-VK auto-repeat guard. Atomic (not a Mutex) so the keyboard hook — on the
+// OS-wide input path — never takes a lock to debounce a held hotkey.
 static PRESSED: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 // Every window the manager currently tracks (across all monitors/workspaces).
 // Kept in sync by the manager so the shutdown handler can reveal them all.
@@ -2918,7 +2918,7 @@ fn apply_hook_config(cfg: &Config) {
     // Every startup and every reload comes through here, so this is the one
     // place the log level has to be applied.
     LOG_LEVEL.store(log_level_from_str(&cfg.log_level), Ordering::Relaxed);
-    // Logged at ERROR â€” the default level â€” because a key Astur did not
+    // Logged at ERROR — the default level — because a key Astur did not
     // understand is a setting the user believes is in effect and is not.
     for key in &cfg.unknown_keys {
         log_error!("config line not understood (ignored): {key}");
@@ -3072,7 +3072,7 @@ fn barhit_publish(hwnd: isize, r: Option<RECT>) {
         .or_else(|| (0..MAX_BARS).find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == 0));
     let Some(i) = slot else {
         // More than MAX_BARS monitors: this bar silently loses wheel routing.
-        // Rare, but it used to be invisible. Log it once â€” the fixed array has
+        // Rare, but it used to be invisible. Log it once — the fixed array has
         // to stay (the hook reads it lock-free).
         if !BARHIT_FULL_LOGGED.swap(true, Ordering::Relaxed) {
             log_error!("more than {MAX_BARS} bars: wheel routing dropped for bar {hwnd:#x}");
@@ -3569,7 +3569,7 @@ fn zone_widgets(names: &[String], cfg: &Config) -> Vec<BarWidget> {
 }
 
 /// The four bar colours with the theme applied. Each colour is independently
-/// `auto` (None â€” resolves to the shared dark/light preset in `astur-config`)
+/// `auto` (None — resolves to the shared dark/light preset in `astur-config`)
 /// or an explicit user COLORREF that always wins. Explicit tri-state replaced
 /// two failed heuristics: per-field default-matching mixed presets with custom
 /// colours (black on black), and all-or-nothing froze the bar dark forever the
@@ -3834,7 +3834,7 @@ static BAR: LazyLock<Mutex<BarData>> = LazyLock::new(|| Mutex::new(BarData::new(
 // Custom message: manager asks a bar to repaint.
 const WM_BAR_REFRESH: u32 = WM_USER + 1;
 // Custom message: manager seeds a pill-highlight slide (wparam=from pill index,
-// lparam=to pill index â€” paint resolves indices to x's, zones move the origin).
+// lparam=to pill index — paint resolves indices to x's, zones move the origin).
 const WM_PILL_ANIM: u32 = WM_USER + 3;
 // Custom message from the LL mouse hook: wheel over this bar (wparam: 1=up,
 // 0=down; lparam = screen x of the cursor).
@@ -3867,13 +3867,13 @@ const BAR_TIMER_ID: usize = 1;
 // Windows silently removes a low-level hook whose proc overruns
 // HKEY_CURRENT_USER\Control Panel\Desktop\LowLevelHooksTimeout (300 ms by
 // default). There is no message, no error and no callback: Astur simply
-// becomes a running process that does nothing â€” Alt-drag, every hotkey, the
+// becomes a running process that does nothing — Alt-drag, every hotkey, the
 // launcher and the system menu all stop, with no way for the user to tell why.
 // Before this watchdog existed the only recovery was for the user to guess and
 // restart the app (review B-03).
 //
 // The detector is deliberately dumb: the hooks stamp an atomic (a relaxed store
-// of the tick count â€” no lock, no allocation, hook-legal), and this thread asks
+// of the tick count — no lock, no allocation, hook-legal), and this thread asks
 // the OS when input last happened. Input recently, no callback for a while, and
 // the hooks are gone.
 
@@ -4034,7 +4034,7 @@ unsafe fn input_desktop_foreign(own: &str) -> bool {
 fn hook_watchdog() {
     // Re-arms are attempted with a backoff. The first version logged and posted
     // every 5 s forever, and stamped HOOK_TICK itself so it "would not re-fire
-    // too soon" â€” which reset the very measurement it was reporting, so every
+    // too soon" — which reset the very measurement it was reporting, so every
     // line after the first read exactly 5000 ms and the real, growing outage was
     // invisible. Don't do that: never let a detector write to the thing it
     // detects on.
@@ -4140,12 +4140,12 @@ fn hook_watchdog() {
             }
             // A re-arm can only happen on the thread that owns the hooks, so if
             // that thread is not pumping messages, posting is pointless. Tell
-            // the two failures apart â€” they have completely different causes.
+            // the two failures apart — they have completely different causes.
             if posted_at.is_some_and(|n| HOOK_REARMS.load(Ordering::Relaxed) == n) {
                 if !reported_wedged {
                     reported_wedged = true;
                     log_error!(
-                        "hooks silent {silence_ms} ms and {attempts} re-arm request(s) went                          unprocessed â€” the main thread is not pumping messages. Astur cannot                          recover from here; this is a deadlock or a re-entrant wndproc, not a                          dropped hook."
+                        "hooks silent {silence_ms} ms and {attempts} re-arm request(s) went                          unprocessed — the main thread is not pumping messages. Astur cannot                          recover from here; this is a deadlock or a re-entrant wndproc, not a                          dropped hook."
                     );
                 }
                 backoff_ms = (backoff_ms * 2).min(60_000);
@@ -4156,11 +4156,11 @@ fn hook_watchdog() {
             if !episode {
                 episode = true;
                 log_error!(
-                    "hooks silent for {silence_ms} ms with input {idle_ms} ms ago â€” re-arming"
+                    "hooks silent for {silence_ms} ms with input {idle_ms} ms ago — re-arming"
                 );
             } else {
                 log_debug!(
-                    "hooks silent for {silence_ms} ms with input {idle_ms} ms ago â€” re-arming"
+                    "hooks silent for {silence_ms} ms with input {idle_ms} ms ago — re-arming"
                 );
             }
             let _ = PostMessageW(hwnd_from(marker), WM_REARM_HOOKS, WPARAM(0), LPARAM(0));
@@ -4992,7 +4992,7 @@ fn scroll_action(name: &str) -> Option<Cmd> {
 
 /// One physical display: its own workspaces, tiled on its own work area.
 struct Monitor {
-    hmon: isize,     // HMONITOR (raw) â€” identity across enumerations
+    hmon: isize,     // HMONITOR (raw) — identity across enumerations
     full: RECT,      // whole monitor (rcMonitor): off-screen tests need it, not the work area
     base_work: RECT, // taskbar-excluded area, before the bar is subtracted
     work_area: RECT, // tiling area (base_work minus the status bar)
@@ -5241,7 +5241,7 @@ impl Manager {
     /// whether it was FLOATING there, and repairs that workspace's focus.
     ///
     /// This exists because the same three lines were open-coded at five call
-    /// sites, and two of them forgot `floating` â€” so `Alt+Shift+3` on a floating
+    /// sites, and two of them forgot `floating` — so `Alt+Shift+3` on a floating
     /// window silently re-tiled it (review B-07). Membership changes go through
     /// here or through `move_window`; nothing else touches `windows`/`floating`.
     ///
@@ -5286,7 +5286,7 @@ impl Manager {
     /// default (the end, or right of the focused column on scrolling).
     ///
     /// Returns false when the window is untracked or the destination does not
-    /// exist â€” in which case nothing is changed, so a caller can never lose a
+    /// exist — in which case nothing is changed, so a caller can never lose a
     /// window by moving it somewhere invalid.
     fn move_window(&mut self, h: isize, to_mi: usize, to_wi: usize, at: Option<DropAt>) -> bool {
         if self
@@ -5365,7 +5365,7 @@ impl Manager {
     }
 
     /// The focused window of the focused monitor's active workspace (0 = none),
-    /// with its (monitor, workspace) â€” the `mi`/`a`/`focused` dance that was
+    /// with its (monitor, workspace) — the `mi`/`a`/`focused` dance that was
     /// repeated ~20 times.
     fn focused(&self) -> (usize, usize, isize) {
         let mi = self.focused_mon.min(self.monitors.len().saturating_sub(1));
@@ -6004,7 +6004,7 @@ unsafe fn enumerate_monitors() -> Vec<Monitor> {
         .collect()
 }
 
-/// Index of the primary (main) monitor â€” the one containing the origin (0,0).
+/// Index of the primary (main) monitor — the one containing the origin (0,0).
 unsafe fn primary_index(monitors: &[Monitor]) -> usize {
     let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST).0 as isize;
     monitors.iter().position(|m| m.hmon == hmon).unwrap_or(0)
@@ -6036,7 +6036,7 @@ fn distribute_workspaces(
         while m.workspaces.len() < count {
             m.workspaces.push(Workspace::new());
         }
-        // Shrinking: don't lose windows on removed workspaces â€” fold them into
+        // Shrinking: don't lose windows on removed workspaces — fold them into
         // the first workspace so they stay managed.
         while m.workspaces.len() > count {
             let extra = m.workspaces.pop().unwrap();
@@ -6059,7 +6059,7 @@ fn distribute_workspaces(
 
 /// Recompute every monitor's tiling work area from its base (taskbar-excluded)
 /// area, leaving room for the status bar so tiled windows never sit under it.
-/// Idempotent â€” safe to call again on config reload.
+/// Idempotent — safe to call again on config reload.
 unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
     let primary = primary_index(monitors);
     let mask = cfg.bar_monitor_mask();
@@ -6078,7 +6078,7 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
         {
             // Physical px on THIS monitor. Must match what ensure_bars actually
             // places, or every tile on a scaled screen is offset by the
-            // difference â€” hence the shared helper.
+            // difference — hence the shared helper.
             let reserved = bar_reserved_px(
                 cfg.bar_height,
                 cfg.effective_bar_shape() == "floating",
@@ -6903,7 +6903,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
 fn ipc_worker() {
     loop {
         // Cheap check first. IPC is off by default, and this used to deep-clone
-        // the whole Config every 500 ms forever just to read one bool â€” pure
+        // the whole Config every 500 ms forever just to read one bool — pure
         // waste on an idle desktop (review P-07).
         let enabled = UI_CFG
             .lock()
@@ -6940,7 +6940,7 @@ fn ipc_worker() {
         unsafe {
             // Explicit DACL: only this user account. The default (NULL) SD is
             // already restrictive in practice, but "in practice" is not a
-            // security property â€” say what is allowed (review S-02).
+            // security property — say what is allowed (review S-02).
             let sd = owner_only_security_descriptor();
             // Elevated, the default descriptor has no high label, so an
             // unelevated program could connect. No IPC rather than that.
@@ -6995,8 +6995,8 @@ fn ipc_worker() {
         }
     }
 }
-/// Undo Astur's per-window styling: full opacity, default border, and â€” the bit
-/// that used to be missed â€” REMOVE the `WS_EX_LAYERED` bit we added.
+/// Undo Astur's per-window styling: full opacity, default border, and — the bit
+/// that used to be missed — REMOVE the `WS_EX_LAYERED` bit we added.
 ///
 /// Setting alpha back to 255 is not enough. A layered window stays layered for
 /// the rest of its life, on a separate composition path, even after Astur exits
@@ -7082,7 +7082,7 @@ fn arm_exit_watchdog() {
 /// on exit, so nothing is left hidden on another workspace, each left where
 /// it is (a parked tile aside) so quitting doesn't disturb the layout. Takes
 /// the list by ref so callers control how they acquire it (the panic path
-/// must not re-lock a mutex it may already hold â€” see `restore_on_panic`).
+/// must not re-lock a mutex it may already hold — see `restore_on_panic`).
 /// Exit paths only: it sets EXITING and arms the exit watchdog.
 unsafe fn restore_windows(list: &[isize]) {
     EXITING.store(true, Ordering::SeqCst);
@@ -7336,7 +7336,7 @@ unsafe fn restore_all_windows() {
     }
     let list = MANAGED.lock().unwrap().clone();
     restore_windows(&list);
-    // Everything is visible again â€” nothing left for the crash-rescue pass.
+    // Everything is visible again — nothing left for the crash-rescue pass.
     rescue_remove_now();
     // A command that outlived the wait above may still persist: it must
     // write the file again, not skip it as unchanged.
@@ -7348,7 +7348,7 @@ unsafe fn restore_all_windows() {
 }
 
 /// Panic-path restore: a thread panic with `panic = "abort"` runs the panic hook
-/// but then aborts, skipping the console handler â€” so reveal managed windows here
+/// but then aborts, skipping the console handler — so reveal managed windows here
 /// or a window hidden on an inactive workspace is orphaned. Uses `try_lock`: the
 /// panic may have fired while this thread already held MANAGED, and std mutexes
 /// are not reentrant, so a blocking lock would deadlock instead of aborting.
@@ -7364,7 +7364,7 @@ fn restore_on_panic() {
 /// managed window before the process dies so the user never loses them.
 unsafe extern "system" fn console_handler(_ctrl_type: u32) -> BOOL {
     restore_all_windows();
-    BOOL(0) // not fully handled â€” let the default handler terminate us
+    BOOL(0) // not fully handled — let the default handler terminate us
 }
 
 /// Place a window at `target` (a raw layout slot) immediately. Restores
@@ -7568,7 +7568,7 @@ unsafe fn tiled_windows(ws: &Workspace) -> Vec<isize> {
         .copied()
         // Skip dead HWNDs: if a window was destroyed but its EVENT_OBJECT_DESTROY was
         // missed (WinEvent hooks can drop events under load), a stale entry would
-        // otherwise reserve an empty tile â€” the "ghost window taking a tile" bug.
+        // otherwise reserve an empty tile — the "ghost window taking a tile" bug.
         .filter(|h| {
             IsWindow(hwnd_from(*h)).as_bool()
                 && !ws.floating.contains(h)
@@ -7735,7 +7735,7 @@ unsafe fn ensure_visible_all(mgr: &mut Manager) {
 }
 
 /// Compute the tiled (hwnd, screen-rect) targets for one workspace, in tiling
-/// order â€” shared by retiling and the slide compositor. Rects are raw layout
+/// order — shared by retiling and the slide compositor. Rects are raw layout
 /// rects: not yet border-corrected and, on a scrolling monitor, strip rects
 /// that may lie off-screen. Every placement maps them through PlaceMap.
 unsafe fn workspace_layout(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, RECT)> {
@@ -8627,7 +8627,7 @@ fn global_focus(mgr: &Manager) -> isize {
     mgr.monitors[fm].workspaces[fa].focused
 }
 
-/// Style every managed window from scratch â€” used once at startup. After that
+/// Style every managed window from scratch — used once at startup. After that
 /// `apply_styles` keeps things current by touching only what changed.
 unsafe fn style_all(mgr: &Manager) {
     let focused_h = global_focus(mgr);
@@ -8643,7 +8643,7 @@ unsafe fn style_all(mgr: &Manager) {
 
 /// Style every window of a monitor's active workspace to its final opacity +
 /// border immediately (focused vs dimmed). Called on workspace switch so the
-/// revealed windows are already at their resting opacity â€” otherwise they pop in
+/// revealed windows are already at their resting opacity — otherwise they pop in
 /// at 100% and visibly dim a frame later.
 unsafe fn style_active(mgr: &Manager, mi: usize) {
     let a = mgr.monitors[mi].active;
@@ -8659,7 +8659,7 @@ unsafe fn style_active(mgr: &Manager, mi: usize) {
 /// windows (the one losing focus and the one gaining it), so restyle exactly
 /// those. A newly-added window that takes the focus is styled here too; one
 /// adopted quietly on an uncloak (#16a) does not, so Cmd::Add styles it as
-/// unfocused itself â€” nothing is left unstyled.
+/// unfocused itself — nothing is left unstyled.
 unsafe fn apply_styles(mgr: &Manager) {
     let focused_h = global_focus(mgr);
     let prev = STYLED_FOCUS.swap(focused_h, Ordering::Relaxed);
@@ -8906,7 +8906,7 @@ fn pick_directional(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<us
 
 /// Collect the active workspace's windows with rectangles for directional nav.
 /// Tiled windows use their LAYOUT TARGET rect (stable even while a glide is in
-/// flight â€” live GetWindowRect would return transient mid-animation positions
+/// flight — live GetWindowRect would return transient mid-animation positions
 /// and make Alt+arrow / Alt+Shift+arrow pick the wrong neighbour). Floating /
 /// untiled windows fall back to their live rect.
 unsafe fn active_window_rects(mgr: &Manager, mi: usize) -> Vec<(isize, RECT)> {
@@ -8958,7 +8958,7 @@ unsafe fn focus_window(h: isize) {
     let cur = GetCurrentThreadId();
     let fgt = GetWindowThreadProcessId(fg, None);
     // AttachThreadInput joins two threads' input queues and can block when the
-    // other thread is not pumping messages â€” with no timeout. This runs on the
+    // other thread is not pumping messages — with no timeout. This runs on the
     // manager thread, which owns ALL window state, so one hung app would stall
     // every workspace switch, hotkey and retile behind it (review B-12).
     // Skipping the attach costs at worst a focus that does not take; blocking
@@ -9364,7 +9364,7 @@ fn wait_slide_overlay_up(k: u64) -> bool {
     guard.1
 }
 
-/// Worker â†’ manager: request `k`'s overlay is up (`up`), or there is none.
+/// Worker → manager: request `k`'s overlay is up (`up`), or there is none.
 /// Requests run one at a time, so gens only grow; never step backwards.
 fn signal_slide_overlay_up(k: u64, up: bool) {
     {
@@ -10027,7 +10027,7 @@ unsafe fn wallpaper_window() -> HWND {
     if found != 0 {
         return HWND(found as *mut c_void);
     }
-    // No separate WorkerW â€” wallpaper is painted directly on Progman.
+    // No separate WorkerW — wallpaper is painted directly on Progman.
     progman
 }
 
@@ -11994,15 +11994,15 @@ fn transition_worker() {
 }
 
 /// How long the switch overlay holds the outgoing frame on a FIRST visit (no
-/// cached incoming snapshot) before revealing â€” long enough for the destination's
+/// cached incoming snapshot) before revealing — long enough for the destination's
 /// first paint to land underneath, short enough to read as instant. Without this
 /// hold a freshly-shown window (whose DWM surface was discarded by SW_HIDE) would
 /// flash its background through before it repaints.
 const COVER_HOLD_MS: u64 = 48;
 
 /// Render one push: a FIXED, monitor-bounded topmost overlay whose surface is a
-/// two-image filmstrip â€” the frozen OUTGOING workspace and the frozen INCOMING
-/// workspace, side by side â€” scrolled together so the old slides off one edge as
+/// two-image filmstrip — the frozen OUTGOING workspace and the frozen INCOMING
+/// workspace, side by side — scrolled together so the old slides off one edge as
 /// the new slides in from the other. The overlay never moves, so it cannot bleed
 /// onto an adjacent monitor; everything is GDI blits the eye sees as one motion.
 /// Both snapshots are screen BitBlts (gaps/dimming baked in) so the reveal at the
@@ -12054,7 +12054,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // No incoming image == first visit to the destination workspace (no cached
     // snapshot). We still raise the overlay and HOLD the outgoing frame so the real
     // switch + the destination's first paint happen underneath it, hidden, then
-    // reveal â€” killing the "background flashes through the windows" pop a
+    // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
@@ -12124,7 +12124,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // kicks in once the windows actually start moving (off != 0), where a
     // sub-pixel gap diff is invisible under motion.
     //
-    // CRITICAL ORDER â€” show the overlay FIRST, then present frame 0 to its DC.
+    // CRITICAL ORDER — show the overlay FIRST, then present frame 0 to its DC.
     // Blitting to the window DC while the overlay is still HIDDEN is clipped to its
     // (empty) visible region and silently lost; the overlay then comes up empty and
     // DWM shows the wallpaper underneath until the animation loop's first frame
@@ -12329,7 +12329,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         } else {
             let done = if !have_incoming {
                 // First visit: hold frame 0 (already on screen) for the cover
-                // window, then the synced reveal. Deliberately NO recompose â€”
+                // window, then the synced reveal. Deliberately NO recompose —
                 // blitting the (window-less) incoming would slide the outgoing
                 // off to bare wallpaper. We just wait while the switch + first
                 // paint land beneath.
@@ -12455,7 +12455,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     }
     // Sync the reveal to a DWM composition pass. The real windows were placed
     // (and styled) under the overlay long ago, but tearing the overlay down
-    // off-vblank can expose a frame before DWM has recomposited them â€” the
+    // off-vblank can expose a frame before DWM has recomposited them — the
     // "flash" where the snapshot vanishes a beat before the live window paints.
     // Block until the next composed frame so the overlay's last (target-aligned)
     // pixels and the live windows hand off on the same vblank: a clean reveal.
@@ -12613,13 +12613,13 @@ unsafe fn switch_plain(mgr: &mut Manager, mi: usize, old: usize, n: usize) {
         }
     }
     SUPPRESS.store(false, Ordering::Relaxed);
-    // Instant placement â€” these windows were just unhidden; gliding them from a
+    // Instant placement — these windows were just unhidden; gliding them from a
     // stale position would jump.
     place_active_instant(mgr, mi);
 }
 
 /// Capture a monitor's current pixels into a GPU-backed off-screen bitmap (DDB,
-/// not a DIB â€” so ~no process RAM). Returns the HBITMAP as an isize, or 0 on
+/// not a DIB — so ~no process RAM). Returns the HBITMAP as an isize, or 0 on
 /// failure. The workspace slide is its only user (the window motion shows DWM
 /// thumbnails instead): the transition worker hands it back as the left
 /// workspace's snapshot.
@@ -12659,7 +12659,7 @@ unsafe fn capture_monitor(full: RECT) -> isize {
 }
 
 /// Work-area-local rects of every window on (mi, wsi), read from their real
-/// positions â€” so the slide moves floating windows (and float mode) too, not just
+/// positions — so the slide moves floating windows (and float mode) too, not just
 /// the tiled layout. Clipped to the work area, the slide's capture: a parked
 /// strip tile (off every monitor) or the off-screen part of a peeking one has
 /// no pixels in it, and blitting from there drew garbage into the slide.
@@ -12751,7 +12751,7 @@ fn clip_local(r: RECT, origin: RECT, w: i32, h: i32) -> Option<RECT> {
 }
 
 /// Switch one monitor to workspace `n`, then focus. Workspaces are never cleared
-/// â€” only shown/hidden. When the slide compositor is enabled the switch is still
+/// — only shown/hidden. When the slide compositor is enabled the switch is still
 /// done instantly and correctly here (so window management can never break);
 /// only a cosmetic snapshot is handed to the transition thread to slide over it.
 unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
@@ -12840,13 +12840,13 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
 
     // Push: the worker raises an overlay showing the outgoing image (frame 0 ==
     // current screen, so no visible change) and signals back once it covers the
-    // monitor. We then do the real switch UNDERNEATH it â€” that's what stops the
+    // monitor. We then do the real switch UNDERNEATH it — that's what stops the
     // destination workspace flashing before the animation. Both images move by
     // single-owner hand-off, never shared: the incoming one is the snapshot
     // from the last time we left `n`, taken out of the cache; the outgoing one
     // goes over uncopied and comes back through SNAP_RETURNS as `old`'s
     // snapshot. Always raise the overlay when we have an outgoing capture
-    // â€” even on the FIRST visit to `n`, where there's no cached snapshot to slide
+    // — even on the FIRST visit to `n`, where there's no cached snapshot to slide
     // in. With an incoming image the worker animates (slide/fade); without
     // one it briefly holds the outgoing frame to cover the switch + first paint,
     // then reveals. Either way the destination never flashes its background
@@ -12924,7 +12924,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // workspace left normally (its focus was in view then); it matters when
     // the focus was set while hidden (an app activating a window there).
     ensure_visible(mgr, mi, n);
-    // The real, correct switch â€” instant placement, on this thread. Cannot fail.
+    // The real, correct switch — instant placement, on this thread. Cannot fail.
     // Now hidden under the overlay (if sliding).
     switch_plain(mgr, mi, old, n);
     probe.mark("plain");
@@ -12998,7 +12998,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
 /// workspace index when the monitor still exists.
 unsafe fn refresh_monitors(mgr: &mut Manager) {
     // Cached workspace snapshots are tied to the old monitor handles/resolution
-    // and are invalid after a display change â€” drop them all. Cold window
+    // and are invalid after a display change — drop them all. Cold window
     // snapshots too: tiles change size and re-park against the new monitors.
     snap_clear();
     cold_clear();
@@ -13010,7 +13010,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     let old_n = mgr.monitors.len().max(1);
     let old_primary = mgr.primary;
     let per_monitor = mgr.cfg.per_monitor;
-    // Remember which physical monitor was focused â€” its index shifts when a
+    // Remember which physical monitor was focused — its index shifts when a
     // monitor to its left is removed, so a bare range-clamp would leave focus
     // (and the per-monitor gone-window fallback) pointing at the wrong screen.
     let old_focused_hmon = mgr
@@ -13074,7 +13074,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     // Re-resolve focus to the same physical monitor (its index may have moved);
     // fall back to primary if that screen is gone. Must run before any
-    // global_to_ml below â€” it reads focused_mon in per_monitor mode.
+    // global_to_ml below — it reads focused_mon in per_monitor mode.
     mgr.focused_mon = mgr
         .mon_by_hmon(old_focused_hmon)
         .unwrap_or(primary)
@@ -13106,7 +13106,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             }
         } else {
             // Shared mode: the global workspace number is the invariant, not the
-            // physical monitor. Re-map EVERY window through its saved global â€”
+            // physical monitor. Re-map EVERY window through its saved global —
             // when primary/monitor-count changes, a surviving monitor's local
             // index no longer equals the old global number, so keeping `wi`
             // would misplace windows.
@@ -13784,8 +13784,8 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     }
                     // Already tracked. If an app just surfaced it on a HIDDEN
                     // workspace (link click opening the browser, taskbar
-                    // activation, â€¦), FOLLOW it: switch to its workspace. Never
-                    // pull the window out of its workspace â€” that half-shows it
+                    // activation, …), FOLLOW it: switch to its workspace. Never
+                    // pull the window out of its workspace — that half-shows it
                     // over the active tiling. Foreground check keeps background
                     // self-shows (toasts, splash refreshes) from yanking the
                     // workspace.
@@ -14026,7 +14026,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     strip_reveal(mgr, h);
                 } else {
                     // The OS foregrounded a window on a hidden workspace (an app
-                    // activated it â€” link opened in the browser, taskbar click).
+                    // activated it — link opened in the browser, taskbar click).
                     // Follow it there; pulling it out would break both layouts.
                     mgr.monitors[mi].workspaces[wi].focused = h;
                     switch_monitor_workspace(mgr, mi, wi);
@@ -14208,7 +14208,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     }
                 }
             }
-            // Gaps/opacity may have changed â€” cached snapshots are now stale.
+            // Gaps/opacity may have changed — cached snapshots are now stale.
             // Each cache too after an off spell of its own animation: a switch
             // with the slide off neither captures nor drops the workspace it
             // leaves, so a snapshot from before it would slide in its old
@@ -14616,7 +14616,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let Some((from_mi, from_wi)) = mgr.locate(h) else {
                 return;
             };
-            // Floating windows keep the rect the user dropped them at â€” but if
+            // Floating windows keep the rect the user dropped them at — but if
             // that was on ANOTHER monitor they must change owner, or switching
             // workspaces on the old monitor SW_HIDEs a window the user is
             // looking at on the new one (review B-06).
@@ -15539,7 +15539,7 @@ unsafe fn make_bar_font(height: i32, font_size: i32, dpi: u32, icon: bool, bold:
     // NOTE: this used to also store BAR_CELL = height * 1.25, which ran after
     // apply_bar_statics on every startup and reload and therefore silently
     // discarded the documented `workspace_width` setting. BAR_CELL is config,
-    // not a font metric â€” leave it alone.
+    // not a font metric — leave it alone.
     f.0 as isize
 }
 
@@ -15548,7 +15548,7 @@ unsafe fn make_bar_font(height: i32, font_size: i32, dpi: u32, icon: bool, bold:
 /// bars' message loop is the main thread.
 /// One AH_TIMER tick (~30ms): decide shown/hidden from the cursor and ease the
 /// bar's y toward the target (slide-in/out). Runs on the bar's own thread and
-/// only ever moves the bar window itself â€” never a managed window.
+/// only ever moves the bar window itself — never a managed window.
 unsafe fn bar_autohide_tick(h: HWND) {
     let key = h.0 as isize;
     let mut pt = POINT::default();
@@ -15648,7 +15648,7 @@ static ENSURE_BARS_AGAIN: AtomicBool = AtomicBool::new(false);
 /// Windows delivers `WM_DPICHANGED` **synchronously** to a window whose DPI
 /// changes as a result. Calling `ensure_bars` straight out of a `WM_DPICHANGED`
 /// handler therefore re-enters it, from inside its own `SetWindowPos`, once per
-/// bar, per monitor â€” which wedged the main thread solid on a scale change.
+/// bar, per monitor — which wedged the main thread solid on a scale change.
 /// A wedged main thread is not a cosmetic bug: the low-level hooks are
 /// dispatched on it, so Windows drops them past `LowLevelHooksTimeout` and the
 /// whole WM goes deaf. (2026-08-26; the watchdog reported it and could not fix
@@ -15710,8 +15710,8 @@ unsafe fn ensure_bars() {
 /// DANGER, and the reason `ensure_bars` has a re-entrancy guard: this function
 /// holds `BARS.lock()` across `SetWindowPos` and `CreateWindowExW`, both of
 /// which dispatch messages to our own wndprocs SYNCHRONOUSLY. If one of those
-/// handlers calls back in here, `BARS.lock()` deadlocks against itself â€” a
-/// std Mutex is not reentrant â€” and the main thread stops pumping forever. That
+/// handlers calls back in here, `BARS.lock()` deadlocks against itself — a
+/// std Mutex is not reentrant — and the main thread stops pumping forever. That
 /// is not a cosmetic failure: the low-level hooks are dispatched on this thread,
 /// so Windows drops them and the whole WM goes deaf with no way back.
 ///
@@ -15960,7 +15960,7 @@ static BAR_ICON_PX_CFG: AtomicI32 = AtomicI32::new(DEFAULT_BAR_ICON_PX);
 static BAR_WIDGET_GAP_CFG: AtomicI32 = AtomicI32::new(16);
 // Bar icons live in BAR_ICON_CACHE, keyed on (exe path, pixel size). Keying on
 // the path alone meant a size change in the settings GUI kept the old icons
-// until restart, and â€” once per-monitor DPI arrived â€” that a 100% and a 150%
+// until restart, and — once per-monitor DPI arrived — that a 100% and a 150%
 // monitor would share one bitmap (see review B-09). A size change resolves new
 // keys; the old size is retired and freed only after the manager has published
 // a snapshot without it (bar_icons_retire / bar_icons_sweep), so no paint can
@@ -16069,7 +16069,7 @@ unsafe fn tracked_exe(hwnd: HWND) -> Option<String> {
 
 /// Return cached app icon without shell work on manager thread. Cache misses are
 /// queued to icon workers and temporarily render a placeholder.
-/// `px` is the physical size the caller will draw at â€” icons are resolved at
+/// `px` is the physical size the caller will draw at — icons are resolved at
 /// exactly that size and never rescaled in DrawIconEx (see
 /// plan/known-issues.md 2026-07-10), so it is part of the cache key.
 /// Stamp 0: this runs per window on every bar update, too hot for a metadata
@@ -16212,7 +16212,7 @@ fn fmt_rate(bps: isize) -> String {
 
 // ---- speaker volume (bar widget) ----------------------------------------------
 
-/// Default render endpoint's volume interface. Created per call â€” cheap COM
+/// Default render endpoint's volume interface. Created per call — cheap COM
 /// activation, and it always tracks the CURRENT default device.
 unsafe fn endpoint_volume() -> Option<IAudioEndpointVolume> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -16804,7 +16804,7 @@ unsafe fn update_bar(mgr: &Manager) {
         };
         // App buttons: the active workspace's windows with their exe icons
         // (cached per (exe, size), so this is a HashMap hit after the first
-        // sighting). Resolved at THIS monitor's physical icon size â€” the
+        // sighting). Resolved at THIS monitor's physical icon size — the
         // manager thread cannot read the paint-time DPI.
         let icon_px = dpi_px(BAR_ICON_PX_CFG.load(Ordering::Relaxed), monitor_dpi(m.hmon));
         let apps: Vec<BarApp> = if mgr.cfg.bar_show_apps {
@@ -16918,7 +16918,7 @@ unsafe fn update_bar(mgr: &Manager) {
             }
             // Animate only when the pill layout is unchanged (so indices are
             // comparable) and a different, real pill became active. Seeds are
-            // pill INDICES â€” paint knows the pills' x origin, update_bar doesn't
+            // pill INDICES — paint knows the pills' x origin, update_bar doesn't
             // (it moves with the configurable zones).
             if animate_pills {
                 if let Some(om) = om {
@@ -18046,7 +18046,7 @@ fn hover_target(lay: &BarLayout, active: usize, hx: i32) -> Option<(i32, (i32, i
 /// second. Per bar, not global: each bar has its own timer, and a shared
 /// signature would let whichever fired first starve the others.
 ///
-/// Main thread only â€” every bar timer runs there.
+/// Main thread only — every bar timer runs there.
 unsafe fn bar_tick_changed(h: HWND) -> bool {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -18907,7 +18907,7 @@ unsafe extern "system" fn bar_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
                 // The 1 s tick exists for the clock and the stats. Without a
                 // seconds token, on an idle desktop this used to repaint every
-                // bar every second to draw the identical pixels â€” and
+                // bar every second to draw the identical pixels — and
                 // `paint_bar` deep-clones the whole BarData each time (review
                 // P-04). Skip when nothing it shows has changed.
                 if !bar_tick_changed(h) {
@@ -19125,7 +19125,7 @@ unsafe extern "system" fn bar_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         // the work area and clears the stale-scale snapshots. The font cache is
         // keyed by DPI, so the next paint builds the new one by itself.
         // The scale of the monitor this bar sits on changed. Rebuilding here
-        // would re-enter this handler from inside its own SetWindowPos â€” see
+        // would re-enter this handler from inside its own SetWindowPos — see
         // `request_bar_rebuild`. Ask, repaint, return.
         WM_DPICHANGED => {
             request_bar_rebuild(true);
@@ -19988,7 +19988,7 @@ fn focus_follow_worker() {
     let mut last: isize = 0;
     // Last cursor position we evaluated. Poll fast (~1 frame) for a snappy hover,
     // but only run the expensive WindowFromPoint + MANAGED lock when the cursor
-    // actually moved â€” a still cursor costs one GetCursorPos per tick and bails.
+    // actually moved — a still cursor costs one GetCursorPos per tick and bails.
     let mut last_pt = POINT {
         x: i32::MIN,
         y: i32::MIN,
@@ -20018,7 +20018,7 @@ fn focus_follow_worker() {
                 last_pt = pt;
                 continue;
             }
-            // Cursor hasn't moved since the last tick â€” nothing to resolve.
+            // Cursor hasn't moved since the last tick — nothing to resolve.
             if pt.x == last_pt.x && pt.y == last_pt.y {
                 continue;
             }
@@ -20592,7 +20592,7 @@ fn config_watcher(unread: bool) {
         }
         // Settled before reading. The settings GUI writes astur.conf and
         // navbar.conf in a loop; a read landing between the two used to apply
-        // a MISMATCHED pair and then reload a second time â€” two full retiles,
+        // a MISMATCHED pair and then reload a second time — two full retiles,
         // two snapshot clears, a visible double flash (review B-10). The fixed
         // 300 ms settle is now the trailing CONFIG_QUIET debounce above, which
         // restarts on every write to either file and so spans both.
@@ -20624,10 +20624,10 @@ fn config_watcher(unread: bool) {
                 config::reload_groups(old, &cfg)
             });
         if groups.is_empty() {
-            log_debug!("config file rewritten with identical settings â€” nothing to reload");
+            log_debug!("config file rewritten with identical settings — nothing to reload");
             continue;
         }
-        log_info!("config changed on disk â€” reloading {groups:?}");
+        log_info!("config changed on disk — reloading {groups:?}");
         // Statics the hooks/workers read directly. The theme first: it keeps
         // this config (UI_CFG), which the RSB worker that the bar statics
         // wake may apply at once (rsb_give_up).
@@ -20973,7 +20973,7 @@ fn sync_managed(mgr: &Manager) {
 // Astur hides inactive-workspace windows with SW_HIDE, and parks off-screen
 // scrolling columns outside every monitor. Graceful exits restore both, but a
 // hard kill (taskkill /F, Task Manager End task, a crash that skips the panic
-// hook) cannot â€” the windows would stay hidden or off screen ("died"). So the
+// hook) cannot — the windows would stay hidden or off screen ("died"). So the
 // manager persists the CURRENTLY HIDDEN and PARKED sets to
 // rescue.lst (Astur's folder) whenever they change, and the next launch un-hides and
 // unparks any verified survivors before adopting windows. A graceful restore
@@ -20985,7 +20985,7 @@ fn rescue_file() -> std::path::PathBuf {
 }
 
 /// Write (or clear) the rescue list. Cheap: hashes the two sets and returns
-/// when nothing changed (the common case â€” it only writes on workspace
+/// when nothing changed (the common case — it only writes on workspace
 /// switches, window moves and strip scrolls), and the disk work itself runs on
 /// the rescue writer thread (queue_rescue).
 /// Parked = a window of an ACTIVE workspace whose last placement (LAST_SENT,
@@ -21135,7 +21135,7 @@ fn parse_rescue_line(line: &str) -> Option<(bool, isize, u32, &str)> {
 /// then failed to restore. Each entry is verified (same hwnd AND pid AND
 /// class) so a recycled HWND can never make us show or move a window some
 /// other app deliberately hid or placed. Runs once at startup, before window
-/// adoption â€” rescued windows are adopted onto the active workspace of their
+/// adoption — rescued windows are adopted onto the active workspace of their
 /// monitor once their posted show lands: by the startup scan, or by their
 /// SHOW event.
 unsafe fn rescue_orphans() {
@@ -21444,7 +21444,7 @@ unsafe extern "system" fn win_event_proc(
     }
     match event {
         EVENT_OBJECT_SHOW => {
-            // Someone made it visible â€” whoever hid it, the marker is stale now
+            // Someone made it visible — whoever hid it, the marker is stale now
             // (and a later app-driven hide must untrack it again).
             // Unconditional and first, before the prefilter below.
             unmark_hidden_by_us(h);
@@ -21544,7 +21544,7 @@ unsafe extern "system" fn win_event_proc(
             }
         }
         EVENT_OBJECT_DESTROY => {
-            // A destroyed window is gone for real â€” always untrack (a Remove for
+            // A destroyed window is gone for real — always untrack (a Remove for
             // an untracked hwnd is a no-op, so this is safe even mid-switch).
             unmark_hidden_by_us(h);
             push_cmd(Cmd::Remove(h));
@@ -21566,7 +21566,7 @@ unsafe extern "system" fn win_event_proc(
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             NATIVE_DRAG.store(0, Ordering::Relaxed);
-            // No preview rect here â€” the window is already where the user put it;
+            // No preview rect here — the window is already where the user put it;
             // the manager reads the live rect (None).
             push_cmd(Cmd::DragResized(hwnd.0 as isize, None));
         }
@@ -21580,7 +21580,7 @@ unsafe extern "system" fn win_event_proc(
 // Driven entirely through the LL keyboard hook, so it never needs foreground
 // focus (no foreground-lock dance): the hook posts intents to the launcher
 // window, whose wndproc owns all state and repaints. v1 source is Start Menu
-// .lnk/.url shortcuts; file search (Windows Search index) is planned â€” see
+// .lnk/.url shortcuts; file search (Windows Search index) is planned — see
 // plan/launcher.md.
 // =========================================================================
 
@@ -21637,7 +21637,7 @@ static IPC_WAKE: LazyLock<(Mutex<()>, Condvar)> =
 /// are never open at the same time, so one flag covers both.
 static POPUP_PLACING: AtomicBool = AtomicBool::new(false);
 
-/// Window that had the foreground when the picker opened â€” the paste target.
+/// Window that had the foreground when the picker opened — the paste target.
 static LAUNCHER_PREV_FG: AtomicIsize = AtomicIsize::new(0);
 static SYSMENU_ENABLED: AtomicBool = AtomicBool::new(true);
 static ALT_TAB_REPLACE: AtomicBool = AtomicBool::new(false);
@@ -21753,7 +21753,7 @@ const PAL_DARK: Pal = Pal {
     divider: LAUNCHER_DIVIDER,
 };
 const PAL_LIGHT: Pal = Pal {
-    bg: 0x00F7_F4F2,       // #F2F4F7 â€” soft cool grey-white surface
+    bg: 0x00F7_F4F2,       // #F2F4F7 — soft cool grey-white surface
     fg: 0x001A_1614,       // #14161A near-black text (strong contrast)
     dim: 0x0068_615C,      // #5C6168 readable muted grey
     selbg: LAUNCHER_SELBG, // same Forte-blue accent both themes
@@ -21875,7 +21875,7 @@ struct CompAttrData {
 }
 
 /// Apply (or remove) the acrylic accent + layered alpha on a popup window.
-/// Safe to call on every show â€” cheap, idempotent.
+/// Safe to call on every show — cheap, idempotent.
 unsafe fn apply_acrylic(h: HWND, on: bool) {
     type SetWca = unsafe extern "system" fn(HWND, *mut CompAttrData) -> i32;
     let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
@@ -21898,7 +21898,7 @@ unsafe fn apply_acrylic(h: HWND, on: bool) {
         cb: core::mem::size_of::<AccentPolicy>() as u32,
     };
     let _ = f(h, &mut d);
-    // Slightly transparent window so the blur shows through the opaque GDI fill â€”
+    // Slightly transparent window so the blur shows through the opaque GDI fill —
     // DARK theme only. In light mode the fade washes the light surface into
     // whatever light window sits underneath (text became unreadable), so the
     // popup stays fully opaque there and the accent is effectively cosmetic.
@@ -22013,7 +22013,7 @@ unsafe fn clipboard_get_text(h: HWND) -> Option<String> {
 /// Two conventions are in play. `ExcludeClipboardContentFromMonitorProcessing`
 /// and `Clipboard Viewer Ignore` mean "skip this entirely" by their presence.
 /// `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` are DWORD
-/// opt-outs: present and zero means no. Formats are registered once â€” the
+/// opt-outs: present and zero means no. Formats are registered once — the
 /// registration is process-wide and the ids never change.
 unsafe fn clipboard_is_sensitive(h: HWND) -> bool {
     static FORMATS: OnceLock<[u32; 4]> = OnceLock::new();
@@ -22713,9 +22713,9 @@ unsafe fn sigdn(item: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> St
     }
 }
 
-/// Enumerate the shell `AppsFolder` â€” the "All apps" list Start shows â€” into `out`,
+/// Enumerate the shell `AppsFolder` — the "All apps" list Start shows — into `out`,
 /// keyed by lowercased display name. This is what pulls in UWP/system apps that
-/// have no Start Menu `.lnk` (Notepad, Calculator, Settings, Store apps, â€¦), so the
+/// have no Start Menu `.lnk` (Notepad, Calculator, Settings, Store apps, …), so the
 /// picker can replace pressing Start and typing an app name. Each entry launches
 /// via `shell:AppsFolder\<id>` (works for Win32 and UWP through `ShellExecuteW`).
 /// `.lnk` entries are inserted first and win the dedup (their launch is rock-solid),
@@ -22748,7 +22748,7 @@ unsafe fn enumerate_appsfolder(out: &mut std::collections::HashMap<String, AppEn
         let key = name.to_ascii_lowercase();
         if !out.contains_key(&key) {
             // The AppsFolder id is usually an AUMID (UWP, e.g. `Microsoft.Windows
-            // Notepad_...!App`) â€” launch via `shell:AppsFolder\<aumid>`. Some Win32
+            // Notepad_...!App`) — launch via `shell:AppsFolder\<aumid>`. Some Win32
             // entries expose a real exe path as their id instead; launch that
             // directly (ShellExecute on the file is the robust path).
             let path = if child.contains(":\\") && std::path::Path::new(&child).exists() {
@@ -22825,7 +22825,7 @@ fn launcher_enumerate() -> Vec<AppEntry> {
 /// failure. Runs on the icon worker (slow shell calls off the UI thread). Requires
 /// COM initialised on the calling thread.
 ///
-/// Primary = the system image list at JUMBO (256px) via `SHGetFileInfo` â€” the same
+/// Primary = the system image list at JUMBO (256px) via `SHGetFileInfo` — the same
 /// source Explorer/Start use, so file-backed apps (.lnk/.exe) get crisp, correctly
 /// alpha'd icons (this is how "Start-Menu-quality" launchers do it). Fallback =
 /// `IShellItemImageFactory` (handles UWP / `shell:AppsFolder` parsing names), whose
@@ -22833,14 +22833,14 @@ fn launcher_enumerate() -> Vec<AppEntry> {
 unsafe fn load_icon(path: &str, px: i32) -> isize {
     // 1) Shell item image at EXACTLY the display size: the shell picks the best
     //    native frame and scales it high-quality, and it handles .lnk, .exe AND
-    //    UWP (`shell:AppsFolder\â€¦`) parsing names. Do NOT use SHIL_JUMBO here:
+    //    UWP (`shell:AppsFolder\…`) parsing names. Do NOT use SHIL_JUMBO here:
     //    icons with no 256px frame come back as a tiny 32px sprite in the CORNER
-    //    of the 256px cell, and DrawIconEx's 256â†’32 downscale is low-quality â€”
+    //    of the 256px cell, and DrawIconEx's 256→32 downscale is low-quality —
     //    that combination was the "icon quality died" regression.
     if let Some(hicon) = shell_item_hicon(path, px) {
         return hicon.0 as isize;
     }
-    // 2) System image list at native 32px (SHIL_LARGE == the display box, 1:1) â€”
+    // 2) System image list at native 32px (SHIL_LARGE == the display box, 1:1) —
     //    robust for odd .lnk/.exe paths where the item factory fails.
     if let Some(hicon) = sys_list_icon(path) {
         return hicon.0 as isize;
@@ -22888,7 +22888,7 @@ unsafe fn generic_app_icon() -> Option<HICON> {
     if cached != 0 {
         return Some(HICON(cached as *mut c_void));
     }
-    // SHGFI_USEFILEATTRIBUTES: resolve by name+attributes only â€” the file need
+    // SHGFI_USEFILEATTRIBUTES: resolve by name+attributes only — the file need
     // not exist, we just want the shell's stock icon for "an .exe".
     let name: Vec<u16> = "app.exe".encode_utf16().chain(std::iter::once(0)).collect();
     let mut shfi = SHFILEINFOW::default();
@@ -22913,8 +22913,8 @@ unsafe fn generic_app_icon() -> Option<HICON> {
 
 /// Primary resolver: an `IShellItemImageFactory` image at `px` square, wrapped into
 /// an HICON so the paint path is uniform (`DrawIconEx`). The factory handles .lnk,
-/// .exe and UWP (`shell:AppsFolder\â€¦`) parsing names, and scales from the icon's
-/// best native frame with high quality â€” request the EXACT display size and blit 1:1.
+/// .exe and UWP (`shell:AppsFolder\…`) parsing names, and scales from the icon's
+/// best native frame with high quality — request the EXACT display size and blit 1:1.
 unsafe fn shell_item_hicon(path: &str, px: i32) -> Option<HICON> {
     let mut w: Vec<u16> = path.encode_utf16().collect();
     w.push(0);
@@ -23415,20 +23415,20 @@ unsafe fn read_wide(p: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
 }
 
-/// Keep only real filesystem paths (`X:\â€¦` or UNC). The index also returns Outlook
-/// items as `/account@dom/Folder/Subject` â€” not launchable as files.
+/// Keep only real filesystem paths (`X:\…` or UNC). The index also returns Outlook
+/// items as `/account@dom/Folder/Subject` — not launchable as files.
 fn is_fs_path(p: &str) -> bool {
     let b = p.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
         || p.starts_with("\\\\")
 }
 
-/// Build a full-text `CONTAINS` argument from the query â€” each â‰¥2-char word becomes a
+/// Build a full-text `CONTAINS` argument from the query — each ≥2-char word becomes a
 /// prefix term (`"word*"`) and they're AND-ed, so "annual report" matches files whose
 /// name contains words starting "annual" AND "report". `CONTAINS` hits the full-text
 /// index (~100ms) vs a leading-wildcard `LIKE '%q%'` which scans the whole index
 /// (~900ms). Returns None if there's no usable term. Words are stripped of `"`/`'`
-/// (phrase/SQL hazards) so the resulting `'â€¦'` literal is safe.
+/// (phrase/SQL hazards) so the resulting `'…'` literal is safe.
 fn build_contains(query: &str) -> Option<String> {
     let words: Vec<String> = contains_terms(query)
         .into_iter()
@@ -23515,12 +23515,12 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// OLE automation date (days since 1899-12-30) â†’ `YYYY-MM-DD HH:MM`.
+/// OLE automation date (days since 1899-12-30) → `YYYY-MM-DD HH:MM`.
 fn fmt_oadate(d: f64) -> String {
     if d <= 0.0 {
         return String::new();
     }
-    let unix_days = d.trunc() as i64 - 25569; // 1899-12-30 â†’ 1970-01-01 offset
+    let unix_days = d.trunc() as i64 - 25569; // 1899-12-30 → 1970-01-01 offset
     let frac = d - d.trunc();
     let secs = (frac * 86400.0).round() as i64;
     let (y, m, day) = civil_from_days(unix_days);
@@ -23566,7 +23566,7 @@ impl FileSearch {
     unsafe fn run(&self, query: &str, cfg: &Config) -> Vec<FileHit> {
         let mut out = Vec::new();
         let Some(contains) = build_contains(query) else {
-            return out; // no â‰¥2-char term â€” would match almost everything
+            return out; // no ≥2-char term — would match almost everything
         };
         let configured = cfg.launcher_file_scope.trim();
         let scope = if configured.is_empty() {
@@ -23815,12 +23815,12 @@ unsafe fn make_launcher_font() {
 }
 
 /// Center the launcher on the monitor under the cursor and show it (no-activate
-/// â€” we drive it via the keyboard hook, so it must not steal focus).
+/// — we drive it via the keyboard hook, so it must not steal focus).
 /// Size + center the picker on `wa`, publish its bounds for the mouse hook
 /// (click-outside dismiss + wheel routing), and repaint. `wide` = the Tab column
 /// view; the width is clamped to the work area on small screens.
 unsafe fn launcher_place(h: HWND, wa: RECT, wide: bool) {
-    // Adopt the target monitor's scale BEFORE reading any la_* metric â€” they
+    // Adopt the target monitor's scale BEFORE reading any la_* metric — they
     // all resolve against it.
     set_ui_dpi(dpi_at(POINT {
         x: (wa.left + wa.right) / 2,
@@ -24410,7 +24410,7 @@ unsafe fn launcher_queue_app_icons(n: usize, sizes: &[i32]) {
 
 /// Draw `source`'s icon from `cache` into a `px` box at (x, y). The exact size
 /// is a 1:1 draw (no scaling blur); DrawIconEx composites the icon's own
-/// straight alpha â€” no premultiply, no halo. Until that size has resolved,
+/// straight alpha — no premultiply, no halo. Until that size has resolved,
 /// the nearest other cached size is drawn scaled rather than leaving a gap
 /// (a new monitor DPI, a changed icon size), and true is returned so the
 /// caller queues the exact size; the scaled draw lasts one resolve.
@@ -24500,7 +24500,7 @@ unsafe fn launcher_paint(h: HWND) {
         let prompt = if st.window_only {
             "Switch windows"
         } else {
-            "Search apps, files and commandsâ€¦"
+            "Search apps, files and commands…"
         };
         let mut v: Vec<u16> = prompt.encode_utf16().collect();
         DrawTextW(
@@ -24957,7 +24957,7 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                 LA_KEY => {
                     // Raw key from the hook: vk | scan<<16 | shift<<32 | caps<<33.
                     // ToUnicode here (off the hook thread) with a synthetic key
-                    // state, so Shift and CapsLock produce the right character â€”
+                    // state, so Shift and CapsLock produce the right character —
                     // capitals, and the calculator's + * ( ) ^ % symbols.
                     let vk = (l.0 & 0xFFFF) as u32;
                     let scan = ((l.0 >> 16) & 0xFFFF) as u32;
@@ -24971,7 +24971,7 @@ unsafe extern "system" fn launcher_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPAR
                         state[VK_CAPITAL.0 as usize] = 0x01;
                     }
                     // wFlags = 0, not 0x4 (no state change): 0 keeps a pending
-                    // dead key in this thread's buffer, so Â´ then e composes Ã©
+                    // dead key in this thread's buffer, so ´ then e composes é
                     // on US-Intl / German / French layouts.
                     let mut buf = [0u16; 8];
                     let n = ToUnicode(vk, scan, Some(&state), &mut buf, 0);
@@ -25597,7 +25597,7 @@ unsafe fn sysmenu_custom_icon(source: &str) -> isize {
     }
 }
 /// Enable SeShutdownPrivilege on our token (required by ExitWindowsEx for reboot/
-/// shutdown). Lazy â€” only when a power action fires, never at startup.
+/// shutdown). Lazy — only when a power action fires, never at startup.
 unsafe fn enable_shutdown_priv() {
     let mut tok = HANDLE::default();
     if OpenProcessToken(
@@ -25801,7 +25801,7 @@ unsafe fn sysmenu_paint(h: HWND) {
     let mut rc = RECT::default();
     let _ = GetClientRect(h, &mut rc);
     let w = rc.right - rc.left;
-    // Double buffer (see launcher_paint) â€” no bg-wipe flash on wheel/hover.
+    // Double buffer (see launcher_paint) — no bg-wipe flash on wheel/hover.
     let bb = backbuf_begin(win_hdc, w, rc.bottom - rc.top);
     let hdc = bb.as_ref().map(|b| b.dc).unwrap_or(win_hdc);
     let p = pal();
@@ -26084,7 +26084,7 @@ unsafe extern "system" fn sysmenu_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARA
         }
         WM_MOUSEMOVE => {
             // Hover-select (same move guard as the launcher). A selection change
-            // also disarms a pending confirm â€” confirm belongs to the armed row.
+            // also disarms a pending confirm — confirm belongs to the armed row.
             let mx = (l.0 & 0xFFFF) as i16 as i32;
             let my = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = SYSMENU_RECT_L.load(Ordering::Relaxed) + mx;
@@ -26706,7 +26706,7 @@ unsafe fn message_box(message: &str) {
 // Single-instance guard
 // =========================================================================
 // Astur ships as a portable exe with no installer, so double-launching it is a
-// normal accident â€” and two managers is not a degraded experience, it is a
+// normal accident — and two managers is not a degraded experience, it is a
 // broken one: two LL hook chains (every Cmd pushed twice, Alt suppressed
 // twice), two sets of per-monitor bars stacked on each other, two managers
 // issuing conflicting SetWindowPos/SW_HIDE for the same HWNDs, and two crash-
@@ -26719,7 +26719,7 @@ unsafe fn message_box(message: &str) {
 const INSTANCE_MUTEX: PCWSTR = w!(r"Local\astur.instance");
 
 /// Held for the process lifetime by the owning instance. Never released
-/// explicitly â€” the kernel drops it when the process exits, including on a
+/// explicitly — the kernel drops it when the process exits, including on a
 /// crash or a kill, which is exactly the behaviour we want.
 static INSTANCE_LOCK: AtomicIsize = AtomicIsize::new(0);
 
@@ -26743,7 +26743,7 @@ unsafe fn claim_single_instance() -> bool {
 /// Probe without taking it (used by `--check`).
 unsafe fn instance_already_running() -> bool {
     // If WE hold it, the answer is no. Without this the running WM's own
-    // startup report says "a second Astur is running" and points at itself â€”
+    // startup report says "a second Astur is running" and points at itself —
     // a false alarm in exactly the diagnostic people would paste into a bug
     // report.
     if INSTANCE_LOCK.load(Ordering::Relaxed) != 0 {
@@ -26976,7 +26976,7 @@ unsafe fn diagnostics_report(dpi_aware: bool, live: bool) -> String {
             path.display(),
             match meta {
                 Ok(m) => format!("{} bytes", m.len()),
-                Err(_) => "missing â€” defaults in use".to_string(),
+                Err(_) => "missing — defaults in use".to_string(),
             }
         ));
     }
@@ -27022,7 +27022,7 @@ unsafe fn diagnostics_report(dpi_aware: bool, live: bool) -> String {
     out.push_str(&format!(
         "  other instance : {}\n",
         if instance_already_running() {
-            "YES â€” a second Astur is running; they will fight over your windows"
+            "YES — a second Astur is running; they will fight over your windows"
         } else {
             "no"
         }
@@ -27104,7 +27104,7 @@ unsafe fn disable_foreground_lock() {
         return; // already off; nothing to change and nothing to restore
     }
     // pvParam carries the new timeout BY VALUE (a UINT in a PVOID), and the
-    // call wants SPIF_SENDCHANGE â€” without it Windows can report failure even
+    // call wants SPIF_SENDCHANGE — without it Windows can report failure even
     // though the docs read as if uiParam alone were enough. The old code passed
     // a null pvParam with no flags and had its result discarded, so this had
     // most likely never worked; nobody could tell, which is the point of the
@@ -27182,7 +27182,7 @@ fn main() {
         // GetMonitorInfoW returns physical pixels and SetWindowPos takes them,
         // on every monitor at every scale. Without it Windows virtualises the
         // desktop to 96 DPI and tiles land in the top-left 1/scale of a scaled
-        // screen (GitHub #5) â€” 80% at 125%, 66% at 150%.
+        // screen (GitHub #5) — 80% at 125%, 66% at 150%.
         let dpi_aware = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         // Command line, before anything is created. `--check`/`--version`/
@@ -27409,7 +27409,7 @@ fn main() {
 
         // Reduce the foreground lock so the manager can focus windows reliably.
         // This is SYSTEM-WIDE, affecting every application, so remember the old
-        // value and put it back on a graceful exit (review S-03) â€” leaving the
+        // value and put it back on a graceful exit (review S-03) — leaving the
         // machine in a changed state after quitting is not ours to do.
         if cfg.foreground_lock_disable {
             disable_foreground_lock();
@@ -27444,7 +27444,7 @@ fn main() {
             );
         }
 
-        // System tray icon â€” the control surface for Astur Full (no console in
+        // System tray icon — the control surface for Astur Full (no console in
         // release): left/double-click opens Settings, right-click menu = Settings/Quit.
         let tray = setup_tray(hinst);
 
@@ -27481,7 +27481,7 @@ fn main() {
         spawn_named("launcher", launcher_thread);
         // Resolve launcher app icons to HBITMAPs off the UI thread, in parallel so
         // the whole list is iconned fast (each worker is a COM STA; they idle on a
-        // condvar once the queue drains). Count is a speed/RAM trade â€” see
+        // condvar once the queue drains). Count is a speed/RAM trade — see
         // plan/optimization.md. RAM is no longer the constraint, so one per core
         // from 3 up to 8: preload and new-DPI bursts finish sooner, unless the
         // shell serialises extraction internally (not measured).
@@ -29353,8 +29353,8 @@ mod tests {
     // `Manager` owns window membership. These tests exercise it directly (no
     // Win32, no real windows), which is the whole point of routing every
     // membership change through `move_window`/`detach_window`: the bug class
-    // they replaced â€” a window dropped from `floating`, or left owned by the
-    // monitor it is no longer on â€” is now checkable in CI.
+    // they replaced — a window dropped from `floating`, or left owned by the
+    // monitor it is no longer on — is now checkable in CI.
 
     fn test_manager(monitors: usize, workspaces: usize) -> Manager {
         let mons = (0..monitors)
@@ -29542,7 +29542,7 @@ mod tests {
     fn focused_never_indexes_out_of_range() {
         let mut mgr = test_manager(1, 1);
         add(&mut mgr, 0, 0, 0xA, false);
-        // A stale focused_mon (monitor unplugged mid-command) must not panic â€”
+        // A stale focused_mon (monitor unplugged mid-command) must not panic —
         // `panic = "abort"` would take the WM down and strand hidden windows.
         mgr.focused_mon = 7;
         let (mi, _, _) = mgr.focused();
