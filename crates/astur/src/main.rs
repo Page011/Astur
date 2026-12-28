@@ -26328,28 +26328,32 @@ unsafe fn tray_retheme(hwnd: HWND) {
     tray_icon_free(nid.hIcon);
 }
 
-/// Runs `changed` after every write to a value of `key` (under HKCU), for
-/// good. Watching the registry rather than waiting for a broadcast message,
+/// Runs `changed` once, then after every write to a value of `key` (under
+/// HKCU), for good. Watching the registry rather than waiting for a broadcast message,
 /// which may not reach an elevated Astur. Blocks: give it its own thread.
 fn watch_user_key(key: PCWSTR, mut changed: impl FnMut()) {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE};
     unsafe {
         let mut open = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_NOTIFY, &mut open).is_err() {
+        let opened = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_NOTIFY, &mut open).is_ok();
+        let event = CreateEventW(None, false, false, PCWSTR::null());
+        let (true, Ok(event)) = (opened, event) else {
             log_error!("cannot watch Windows' colour settings; a later change is not followed");
             return;
-        }
-        while RegNotifyChangeKeyValue(
-            open,
-            BOOL(0),
-            REG_NOTIFY_CHANGE_LAST_SET,
-            HANDLE::default(),
-            BOOL(0),
-        )
-        .is_ok()
+        };
+        // Armed before each look, so a write during it, or between Astur's
+        // own first read and this thread, is not missed.
+        while RegNotifyChangeKeyValue(open, BOOL(0), REG_NOTIFY_CHANGE_LAST_SET, event, BOOL(1))
+            .is_ok()
         {
             changed();
+            if WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
+                break;
+            }
         }
         let _ = RegCloseKey(open);
+        let _ = CloseHandle(event);
     }
 }
 
@@ -26358,9 +26362,9 @@ fn watch_user_key(key: PCWSTR, mut changed: impl FnMut()) {
 /// tray icon. Its own thread: Shell_NotifyIconW can block, which the hook
 /// thread must not.
 fn windows_theme_worker(tray: isize) {
-    let mut light = windows_taskbar_light();
+    let mut light = None;
     watch_user_key(PERSONALIZE_KEY, move || {
-        let now = windows_taskbar_light();
+        let now = Some(windows_taskbar_light());
         if now != light {
             light = now;
             if tray != 0 {
