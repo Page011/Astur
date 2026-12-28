@@ -43,7 +43,8 @@ pub struct HotkeyDef {
     pub argument: String,
 }
 
-/// The shipped `focused_border`, #66AAFF (COLORREF).
+/// What `focused_border = auto` is without the Windows accent, #66AAFF: also
+/// the hex older files spell out.
 pub const DEFAULT_FOCUSED_BORDER: u32 = 0x00FF_AA66;
 
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
@@ -75,8 +76,7 @@ pub struct Config {
     pub browser: String,           // Alt+Shift+Enter; empty = default browser
     pub unfocused_opacity: f32,    // 0.0-1.0 alpha for unfocused windows (1.0 = off)
     pub border_enabled: bool,      // draw coloured DWM borders (Windows 11)
-    pub focused_border: u32,       // COLORREF for the focused window border
-    pub focused_border_accent: bool, // `focused_border = accent`: Windows' instead
+    pub focused_border: Option<u32>, // focused window border; None = auto (accent_source)
     pub unfocused_border: u32,     // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
@@ -1252,8 +1252,7 @@ impl Config {
             browser: String::new(),
             unfocused_opacity: 0.8,
             border_enabled: true,
-            focused_border: DEFAULT_FOCUSED_BORDER,
-            focused_border_accent: false,
+            focused_border: None,
             unfocused_border: parse_color("#223A5E", 0x005E3A22),
             cursor_follows_focus: true,
             focus_follows_mouse: false,
@@ -1515,13 +1514,6 @@ impl Config {
             self.popup_accent.or(sys).unwrap_or(fill),
             self.popup_accent_fg.or(sys.map(text_on)).unwrap_or(text),
         )
-    }
-
-    /// Does the focused window's border take the Windows accent? Asked for by
-    /// itself, or by `accent_source` while the border colour is the shipped one.
-    pub fn border_uses_accent(&self) -> bool {
-        self.focused_border_accent
-            || (self.accent_windows && self.focused_border == DEFAULT_FOCUSED_BORDER)
     }
 
     /// The capsule colour `widget_colors` gives `widget` under the roles `r`:
@@ -1886,8 +1878,8 @@ window_anim = glide
 theme = dark
 
 # Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
-# legacy bar (not RSB) and the focused window's border. A colour you set yourself still wins; for
-# the border that is any colour but the shipped #66AAFF.
+# legacy bar (not RSB) and the focused window's border. A colour you set
+# yourself still wins.
 #   astur   = Astur's own blue (default)
 #   windows = the Windows accent colour
 # values: astur | windows
@@ -1922,9 +1914,9 @@ unfocused_opacity = 0.8
 
 # Coloured window borders. Requires Windows 11 (no effect on Windows 10).  bool
 border_enabled = true
-# Border colour of the focused window; `accent` follows the Windows accent
-# colour.                                 colour | accent
-focused_border = #66AAFF
+# Border colour of the focused window; auto = the accent_source colour.
+#                                         colour | auto
+focused_border = auto
 # Border colour of unfocused windows.     colour
 unfocused_border = #223A5E
 
@@ -2951,20 +2943,16 @@ pub fn pin_theme_color(c: u32, legacy_default: u32) -> u32 {
 /// Parse a #RRGGBB hex string into a Win32 COLORREF (0x00BBGGRR). Falls back to
 /// `fallback` on any malformed input.
 fn parse_color(v: &str, fallback: u32) -> u32 {
-    parse_hex(v).unwrap_or(fallback)
-}
-
-/// A #RRGGBB hex string as a COLORREF; None on any malformed input.
-fn parse_hex(v: &str) -> Option<u32> {
     let s = v.trim().trim_start_matches('#');
-    if s.len() != 6 {
-        return None;
+    if s.len() == 6 {
+        if let Ok(rgb) = u32::from_str_radix(s, 16) {
+            let r = (rgb >> 16) & 0xFF;
+            let g = (rgb >> 8) & 0xFF;
+            let b = rgb & 0xFF;
+            return (b << 16) | (g << 8) | r;
+        }
     }
-    let rgb = u32::from_str_radix(s, 16).ok()?;
-    let r = (rgb >> 16) & 0xFF;
-    let g = (rgb >> 8) & 0xFF;
-    let b = rgb & 0xFF;
-    Some((b << 16) | (g << 8) | r)
+    fallback
 }
 
 /// Resolve a config file path: the `env` override, else <Astur folder>\<name>.
@@ -3327,12 +3315,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             }
             "border_enabled" => c.border_enabled = parse_bool(v),
             "focused_border" => {
-                if v.trim().eq_ignore_ascii_case("accent") {
-                    c.focused_border_accent = true;
-                } else if let Some(colour) = parse_hex(v) {
-                    c.focused_border_accent = false;
-                    c.focused_border = colour;
-                }
+                c.focused_border = parse_theme_color(v, DEFAULT_FOCUSED_BORDER, c.focused_border)
             }
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
@@ -3989,7 +3972,6 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         unfocused_opacity,
         border_enabled,
         focused_border,
-        focused_border_accent,
         unfocused_border,
         cursor_follows_focus,
         focus_follows_mouse,
@@ -4183,7 +4165,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // which screens reserve one at all.
     diff!(wm: bar_shape, bar_monitors);
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
-    diff!(style: focused_border_accent, accent_windows);
+    diff!(style: accent_windows);
     diff!(bar: accent_windows);
     diff!(live: accent_windows);
     // wp_publish: whether any animation reads the wallpaper cache.
@@ -6261,7 +6243,7 @@ floating = true"
         );
 
         let mut c = base.clone();
-        c.focused_border = 0x0012_3456;
+        c.focused_border = Some(0x0012_3456);
         let g = reload_groups(&base, &c);
         assert_eq!(
             g,
@@ -6552,36 +6534,6 @@ floating = true"
     }
 
     #[test]
-    fn focused_border_accepts_the_windows_accent() {
-        let c = parse_text("focused_border = Accent");
-        assert!(c.focused_border_accent);
-        // The colour underneath stays, for when the accent is switched off.
-        assert_eq!(c.focused_border, Config::defaults().focused_border);
-        let c = parse_text("focused_border = accent\nfocused_border = #112233");
-        assert!(!c.focused_border_accent);
-        assert_eq!(c.focused_border, 0x0033_2211);
-        assert!(!Config::defaults().focused_border_accent);
-        let mut on = Config::defaults();
-        on.focused_border_accent = true;
-        assert!(reload_groups(&Config::defaults(), &on).style);
-    }
-
-    #[test]
-    fn a_malformed_focused_border_keeps_the_last_choice() {
-        let c = parse_text(
-            "focused_border = accent
-focused_border = #xyz",
-        );
-        assert!(c.focused_border_accent);
-        let c = parse_text(
-            "focused_border = #112233
-focused_border = #xyz",
-        );
-        assert!(!c.focused_border_accent);
-        assert_eq!(c.focused_border, 0x0033_2211);
-    }
-
-    #[test]
     fn the_windows_accent_source_reaches_every_surface_left_alone() {
         let sys = 0x00D4_7800;
         let off = Config::defaults();
@@ -6592,7 +6544,7 @@ focused_border = #xyz",
                 .accent,
             off.bar_roles(false).accent
         );
-        assert!(!off.border_uses_accent());
+        assert_eq!(off.focused_border, None);
 
         let on = parse_text("accent_source = Windows");
         assert!(on.accent_windows);
@@ -6603,7 +6555,7 @@ focused_border = #xyz",
                 .accent,
             sys
         );
-        assert!(on.border_uses_accent());
+        assert_eq!(on.focused_border, None);
 
         // A colour set by hand wins.
         let own = parse_text(
@@ -6615,7 +6567,9 @@ focused_border = #xyz",
                 .accent,
             0x0066_5544
         );
-        assert!(!own.border_uses_accent());
+        assert_eq!(own.focused_border, Some(0x0099_8877));
+        // The blue older files spell out is not a choice.
+        assert_eq!(parse_text("focused_border = #66AAFF").focused_border, None);
 
         assert!(parse_text("accent_source = windows\naccent_source = pink").accent_windows);
         let g = reload_groups(&off, &on);
