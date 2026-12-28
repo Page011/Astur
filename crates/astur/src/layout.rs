@@ -735,6 +735,9 @@ pub(crate) enum Center {
 pub(crate) enum Vis {
     Full,
     Peek,
+    /// Would peek, but its overhang lands on another monitor: placed like
+    /// Park, its sliver shown by a peek ghost.
+    Bleed,
     Park,
 }
 
@@ -1147,9 +1150,9 @@ fn intersects(a: RECT, b: RECT) -> bool {
     a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
 }
 
-/// Full / Peek / Park for tile rect `r` on monitor `own` (FULL monitor rects;
-/// `others` excludes `own`). Peek only when the part hanging off `own` lands
-/// on no other monitor, so a scrolled strip never bleeds onto a neighbour.
+/// Full / Peek / Bleed / Park for tile rect `r` on monitor `own` (FULL monitor
+/// rects; `others` excludes `own`). Peek only when the part hanging off `own`
+/// lands on no other monitor, so a scrolled strip never bleeds onto a neighbour.
 pub(crate) fn classify(r: RECT, own: RECT, others: &[RECT]) -> Vis {
     if r.left >= own.left && r.top >= own.top && r.right <= own.right && r.bottom <= own.bottom {
         return Vis::Full;
@@ -1187,7 +1190,7 @@ pub(crate) fn classify(r: RECT, own: RECT, others: &[RECT]) -> Vis {
         .iter()
         .any(|&p| others.iter().any(|&o| intersects(p, o)))
     {
-        Vis::Park
+        Vis::Bleed
     } else {
         Vis::Peek
     }
@@ -1774,7 +1777,10 @@ mod tests {
         let own = r(0, 0, 1920, 1080);
         let right = r(1920, 0, 3840, 1080);
         assert_eq!(classify(r(100, 900, 500, 1300), own, &[right]), Vis::Peek);
-        assert_eq!(classify(r(1800, 900, 2100, 1300), own, &[right]), Vis::Park);
+        assert_eq!(
+            classify(r(1800, 900, 2100, 1300), own, &[right]),
+            Vis::Bleed
+        );
     }
 
     #[test]
@@ -1953,10 +1959,10 @@ mod tests {
         // Hangs off the left edge, nothing there: the Niri peek.
         assert_eq!(classify(r(-300, 100, 200, 500), own, &[right]), Vis::Peek);
         // Hangs onto the right-hand monitor: bleed, so park.
-        assert_eq!(classify(r(1700, 100, 2200, 500), own, &[right]), Vis::Park);
+        assert_eq!(classify(r(1700, 100, 2200, 500), own, &[right]), Vis::Bleed);
         // Monitor below: bleeding down parks too.
         let below = r(0, 1080, 1920, 2160);
-        assert_eq!(classify(r(100, 900, 500, 1300), own, &[below]), Vis::Park);
+        assert_eq!(classify(r(100, 900, 500, 1300), own, &[below]), Vis::Bleed);
         // Fully off own, or only touching its edge.
         assert_eq!(classify(r(2000, 100, 2500, 500), own, &[]), Vis::Park);
         assert_eq!(classify(r(1920, 0, 2400, 500), own, &[]), Vis::Park);
@@ -2208,7 +2214,7 @@ mod tests {
         // The overhang (y 500..900) lands on it: park.
         assert_eq!(
             classify(r(1700, 500, 2200, 900), own, &[lower_right]),
-            Vis::Park
+            Vis::Bleed
         );
         // Sharing only an edge (overhang ends at y 600) is not a bleed.
         assert_eq!(

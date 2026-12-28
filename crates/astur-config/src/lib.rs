@@ -43,6 +43,10 @@ pub struct HotkeyDef {
     pub argument: String,
 }
 
+/// What `focused_border = auto` is without the Windows accent, #66AAFF: also
+/// the hex older files spell out.
+pub const DEFAULT_FOCUSED_BORDER: u32 = 0x00FF_AA66;
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -72,7 +76,7 @@ pub struct Config {
     pub browser: String,           // Alt+Shift+Enter; empty = default browser
     pub unfocused_opacity: f32,    // 0.0-1.0 alpha for unfocused windows (1.0 = off)
     pub border_enabled: bool,      // draw coloured DWM borders (Windows 11)
-    pub focused_border: u32,       // COLORREF for the focused window border
+    pub focused_border: Option<u32>, // focused window border; None = auto (accent_source)
     pub unfocused_border: u32,     // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
@@ -80,6 +84,7 @@ pub struct Config {
     pub animation_ms: i32,         // animation duration in ms (0 disables; clamp 0..2000)
     pub workspace_slide: bool,     // back-compat: false forces workspace_anim = off
     pub workspace_anim: String,    // workspace-switch style: off | slide | fade
+    pub workspace_slide_axis: String, // the slide's axis: horizontal | vertical
     pub window_anim: String,       // window move/open/close/resize: off | glide
     pub popup_font_name: String,
     pub popup_font_size: i32,
@@ -139,6 +144,8 @@ pub struct Config {
     pub yasb_port: u16,
     /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
     pub status_bar: Option<StatusBar>,
+    /// `auto_launch`; `None` leaves the Startup shortcut as it is.
+    pub auto_launch: Option<bool>,
     /// Allow the IPC `launch` verb to run arbitrary commands. Off by default:
     /// scripting a window manager rarely needs arbitrary exec, and leaving it on
     /// makes Astur a convenient parent process for something else already
@@ -158,6 +165,9 @@ pub struct Config {
     /// `home` (%USERPROFILE%\.astur). The WM moves the folder there at
     /// startup (`folder_move`); nothing applies it live.
     pub config_folder: String,
+    /// Show the Astur icon in the Windows notification area (system tray).
+    /// false runs Astur quietly in the background with no tray icon.
+    pub tray_icon: bool,
     /// Diagnostics verbosity: off | error | info | debug. Astur ships without a
     /// console, so this file log is the only way a user can report what broke.
     pub log_level: String,
@@ -225,6 +235,7 @@ pub struct Config {
     pub key_consume_right: u32,  // Alt+<key> scrolling: consume/expel right (default ])
     pub key_cycle_layout: u32, // Alt+<key> next layout of this workspace, +Shift previous (default Y)
     pub theme: String,         // popup palette: dark | light | auto (follows Windows)
+    pub accent_windows: bool,  // accent_source = windows: colours left alone take it
     pub acrylic: bool,         // experimental acrylic blur behind the popups
     pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
     pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
@@ -987,6 +998,16 @@ const CLASSIC_LIGHT_SWATCHES: [u32; 8] = [
     rgb(0xA8457F),
 ];
 
+/// The shade of the Windows accent its own controls use: light 2 on a dark
+/// surface, dark 1 on a light one. `palette` is `AccentPalette` (HKCU,
+/// ...\Explorer\Accent): eight RGBA entries from light 3 to dark 3. COLORREF;
+/// None when it is too short.
+pub fn accent_shade(palette: &[u8], light: bool) -> Option<u32> {
+    let at = if light { 4 } else { 1 } * 4;
+    let rgb = palette.get(at..at + 3)?;
+    Some(u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0]))
+}
+
 /// The palette `name` names; classic for anything else.
 pub fn palette(name: &str) -> &'static Palette {
     PALETTES
@@ -1231,7 +1252,7 @@ impl Config {
             browser: String::new(),
             unfocused_opacity: 0.8,
             border_enabled: true,
-            focused_border: parse_color("#66AAFF", 0x00FFAA66),
+            focused_border: None,
             unfocused_border: parse_color("#223A5E", 0x005E3A22),
             cursor_follows_focus: true,
             focus_follows_mouse: false,
@@ -1239,6 +1260,7 @@ impl Config {
             animation_ms: 140,
             workspace_slide: true,
             workspace_anim: "slide".to_string(),
+            workspace_slide_axis: "horizontal".to_string(),
             window_anim: "glide".to_string(),
             popup_font_name: "Segoe UI".to_string(),
             popup_font_size: 18,
@@ -1310,11 +1332,13 @@ impl Config {
             yasb_enabled: false,
             yasb_port: 6123,
             status_bar: None,
+            auto_launch: None,
             ipc_allow_launch: false,
             foreground_lock_disable: true,
             async_window_pos: true,
             persist_state: true,
             config_folder: "appdata".to_string(),
+            tray_icon: true,
             log_level: "error".to_string(),
             unknown_keys: Vec::new(),
             extra_hotkeys: vec![HotkeyDef {
@@ -1377,6 +1401,7 @@ impl Config {
             key_cycle_layout: 0x59,   // Y
             main_key: MainKey::LAlt,
             theme: "dark".to_string(),
+            accent_windows: false,
             acrylic: false,
             bar_floating: false,
             bar_margin: 8,
@@ -1462,6 +1487,33 @@ impl Config {
             accent_fg: self.bar_accent_fg.unwrap_or(accent_fg),
             swatches: base.swatches,
         }
+    }
+
+    /// `r` with the Windows accent `sys` (None = unread) in place of the
+    /// palette's, for `accent_source = windows` or `palette = system`. A
+    /// pinned `accent` wins; the text on it is black or white by its
+    /// luminance unless `accent_fg` is pinned.
+    pub fn with_windows_accent(&self, mut r: BarRoles, sys: Option<u32>) -> BarRoles {
+        let Some(sys) = sys.filter(|_| self.accent_windows || self.bar_palette == "system") else {
+            return r;
+        };
+        if self.bar_accent.is_none() {
+            r.accent = sys;
+        }
+        if self.bar_accent_fg.is_none() {
+            r.accent_fg = text_on(r.accent);
+        }
+        r
+    }
+
+    /// The launcher's and menus' selection (fill, text) over the theme's
+    /// `fill` and `text`, with the Windows accent at `sys`.
+    pub fn popup_accent_pair(&self, fill: u32, text: u32, sys: Option<u32>) -> (u32, u32) {
+        let sys = sys.filter(|_| self.accent_windows && self.popup_accent.is_none());
+        (
+            self.popup_accent.or(sys).unwrap_or(fill),
+            self.popup_accent_fg.or(sys.map(text_on)).unwrap_or(text),
+        )
     }
 
     /// The capsule colour `widget_colors` gives `widget` under the roles `r`:
@@ -1790,6 +1842,11 @@ animation_ms = 140
 # (spring, the old overshooting slide, is retired and reads as slide.)
 # string
 workspace_anim = slide
+# Which way the workspace slide moves:
+#   horizontal - next workspace comes in from the right (default)
+#   vertical   - next workspace comes in from below, like niri
+# Applies to every monitor. Only for workspace_anim = slide.  string
+workspace_slide_axis = horizontal
 # Back-compat toggle. false forces workspace_anim = off; true leaves it as set.
 # Prefer workspace_anim above. Needs animations = true.  bool
 workspace_slide = true
@@ -1820,6 +1877,14 @@ window_anim = glide
 # values: dark | light | auto
 theme = dark
 
+# Accent colour of Astur's own surfaces: the launcher and menus, Settings, the
+# legacy bar (not RSB) and the focused window's border. A colour you set
+# yourself still wins.
+#   astur   = Astur's own blue (default)
+#   windows = the Windows accent colour
+# values: astur | windows
+accent_source = astur
+
 # EXPERIMENTAL: acrylic blur behind the launcher and system menu (frosted-glass
 # look). Uses an undocumented Windows API; if popups render oddly, turn it off.
 # bool
@@ -1849,8 +1914,9 @@ unfocused_opacity = 0.8
 
 # Coloured window borders. Requires Windows 11 (no effect on Windows 10).  bool
 border_enabled = true
-# Border colour of the focused window.    colour
-focused_border = #66AAFF
+# Border colour of the focused window; auto = the accent_source colour.
+#                                         colour | auto
+focused_border = auto
 # Border colour of unfocused windows.     colour
 unfocused_border = #223A5E
 
@@ -1957,6 +2023,10 @@ persist_state = true
 # builds before 2.5.0 read only %USERPROFILE%\\.astur: set home and restart
 # Astur before switching to one.
 config_folder = appdata
+# Show the Astur icon in the system tray. Set false to run Astur quietly in
+# the background with no tray icon (hot-reloaded). It stays while
+# system_menu_enabled is false: Quit would be nowhere.  bool
+tray_icon = true
 # Diagnostics log: astur.log in Astur's folder (see Location at the top;
 # rotates at 1 MB).
 #   off   = write nothing
@@ -2007,6 +2077,10 @@ foreground_lock_disable = true
 # after a re-tile; Astur then waits for each app, as it did before this key
 # existed.  bool
 async_window_pos = true
+# Start Astur when you sign in to Windows, with a shortcut in your Startup
+# folder, for the copy that ran last. Empty leaves it as the installer set it.
+# Not changed while Astur runs as administrator.  bool
+auto_launch =
 # Extra bindings: chord|action|argument ;; chord|action|argument
 # A chord is keys joined by +: MOD (the main key, see main_key below), CTRL,
 # SHIFT, ALT, WIN and one key name. It needs MOD, ALT or WIN. With
@@ -2891,6 +2965,14 @@ pub fn config_path(env: &str, name: &str) -> PathBuf {
     resolve_path(env, name, |k| std::env::var(k).ok(), |p| p.is_dir())
 }
 
+/// The shortcut that starts Astur at sign-in; the installer makes the same one.
+/// ponytail: the standard Startup folder, not one a policy moved elsewhere.
+pub fn login_link() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let startup = r"Microsoft\Windows\Start Menu\Programs\Startup\Astur.lnk";
+    Some(PathBuf::from(appdata).join(startup))
+}
+
 fn resolve_path(
     env: &str,
     name: &str,
@@ -3233,7 +3315,9 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "border_enabled" => c.border_enabled = parse_bool(v),
-            "focused_border" => c.focused_border = parse_color(v, c.focused_border),
+            "focused_border" => {
+                c.focused_border = parse_theme_color(v, DEFAULT_FOCUSED_BORDER, c.focused_border)
+            }
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
             "focus_follows_mouse" => c.focus_follows_mouse = parse_bool(v),
@@ -3250,6 +3334,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     m @ ("off" | "slide" | "fade") => c.workspace_anim = m.to_string(),
                     "spring" => c.workspace_anim = "slide".to_string(),
                     _ => {}
+                }
+            }
+            "workspace_slide_axis" => {
+                if let a @ ("horizontal" | "vertical") = v.trim().to_ascii_lowercase().as_str() {
+                    c.workspace_slide_axis = a.to_string();
                 }
             }
             "window_anim" => {
@@ -3409,6 +3498,14 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
+            // A typo must not delete the shortcut: only a clear no is off.
+            "auto_launch" => {
+                let off = matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "false" | "no" | "0" | "off"
+                );
+                c.auto_launch = (off || parse_bool(v)).then_some(!off);
+            }
             "ipc_pipe" => {
                 if !v.is_empty() {
                     c.ipc_pipe = v.to_string()
@@ -3421,6 +3518,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.config_folder = m
                 }
             }
+            "tray_icon" => c.tray_icon = parse_bool(v),
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
@@ -3587,6 +3685,11 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "show_cpu" | "bar_show_cpu" => c.bar_show_cpu = parse_bool(v),
             "show_mem" | "show_memory" | "bar_show_mem" => c.bar_show_mem = parse_bool(v),
             "show_battery" | "bar_show_battery" => c.bar_show_battery = parse_bool(v),
+            "accent_source" => match v.trim().to_ascii_lowercase().as_str() {
+                "windows" => c.accent_windows = true,
+                "astur" => c.accent_windows = false,
+                _ => {}
+            },
             "theme" => {
                 let m = v.trim().to_ascii_lowercase();
                 if matches!(m.as_str(), "dark" | "light" | "auto") {
@@ -3877,6 +3980,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         animation_ms,
         workspace_slide,
         workspace_anim,
+        workspace_slide_axis,
         window_anim,
         popup_font_name,
         popup_font_size,
@@ -3934,11 +4038,13 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_enabled,
         yasb_port,
         status_bar,
+        auto_launch,
         ipc_allow_launch,
         foreground_lock_disable,
         async_window_pos,
         persist_state,
         config_folder,
+        tray_icon,
         log_level,
         unknown_keys,
         extra_hotkeys,
@@ -3997,6 +4103,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         key_cycle_layout,
         main_key,
         theme,
+        accent_windows,
         acrylic,
         bar_floating,
         bar_margin,
@@ -4059,8 +4166,12 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // which screens reserve one at all.
     diff!(wm: bar_shape, bar_monitors);
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
+    diff!(style: accent_windows);
+    diff!(bar: accent_windows);
+    diff!(live: accent_windows);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
+    diff!(anim: workspace_slide_axis);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
     // would reach it through the manager's next bar update anyway; statics
     // read at paint (padding, cell width, gap, radius, fonts) need the rebuild.
@@ -4084,7 +4195,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(bar: bar_workspace_apps, bar_monitors, bar_separator_style, bar_hover);
     diff!(bar: bar_title_format, bar_title_bold);
     // LA_REFRESH: the enumerated app list, and the size its icons resolve at.
-    diff!(launcher: launcher_source_apps, launcher_entries, launcher_icon_size);
+    diff!(launcher: launcher_enabled, launcher_source_apps, launcher_entries, launcher_icon_size);
     // Read where used: hooks and hotkeys (apply_hook_config), popups and the
     // launcher (UI_CFG / apply_theme), manager commands (mgr.cfg), workers.
     diff!(live: start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
@@ -4092,7 +4203,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: popup_font_name, popup_font_size, popup_font_weight, popup_radius);
     diff!(live: popup_border_width, popup_opacity, popup_bg, popup_fg, popup_muted);
     diff!(live: popup_accent, popup_accent_fg, popup_border);
-    diff!(live: launcher_enabled, launcher_width, launcher_wide_width, launcher_height);
+    diff!(live: launcher_width, launcher_wide_width, launcher_height);
     diff!(live: launcher_row_height, launcher_padding, launcher_selection_radius);
     diff!(live: launcher_placement, launcher_source_files, launcher_source_calc);
     diff!(live: launcher_source_web, launcher_source_windows, launcher_source_clipboard);
@@ -4105,9 +4216,10 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: yasb_enabled, yasb_port);
-    diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
+    diff!(live: auto_launch, persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
+    diff!(live: tray_icon);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
@@ -4963,6 +5075,15 @@ outer_gap = 4
     }
 
     #[test]
+    fn auto_launch_left_empty_changes_nothing() {
+        assert_eq!(default_config().auto_launch, None);
+        assert_eq!(parse_text("auto_launch =").auto_launch, None);
+        assert_eq!(parse_text("auto_launch = true").auto_launch, Some(true));
+        assert_eq!(parse_text("auto_launch = Off").auto_launch, Some(false));
+        assert_eq!(parse_text("auto_launch = ture").auto_launch, None);
+    }
+
+    #[test]
     fn parse_bool_variants() {
         for t in ["true", "yes", "1", "on", "TRUE", "On"] {
             assert!(parse_bool(t), "{t} should be true");
@@ -5079,6 +5200,14 @@ outer_gap = 4
         assert_eq!(c.window_anim, "glide");
         assert_eq!(c.workspace_anim, "slide");
         assert_eq!(parse_text("workspace_anim = Fade").workspace_anim, "fade");
+        // The slide's axis: horizontal by default, anything unknown ignored.
+        assert_eq!(parse_text("").workspace_slide_axis, "horizontal");
+        let v = parse_text("workspace_slide_axis = Vertical");
+        assert_eq!(v.workspace_slide_axis, "vertical");
+        assert_eq!(
+            parse_text("workspace_slide_axis = diagonal").workspace_slide_axis,
+            "horizontal"
+        );
         assert!(c.unknown_keys.is_empty(), "{:?}", c.unknown_keys);
         assert_eq!(parse_text("window_anim = off").window_anim, "off");
         assert_eq!(parse_text("window_anim = wobble").window_anim, "glide");
@@ -5837,6 +5966,8 @@ outer_gap = 4
             "home",
             "stack",
             "legacy",
+            "vertical",
+            "windows",
         ];
         let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
         assert!(reload_groups(&base, &base).is_empty());
@@ -6113,7 +6244,7 @@ floating = true"
         );
 
         let mut c = base.clone();
-        c.focused_border = 0x0012_3456;
+        c.focused_border = Some(0x0012_3456);
         let g = reload_groups(&base, &c);
         assert_eq!(
             g,
@@ -6389,6 +6520,61 @@ floating = true"
                 ("date", "pink")
             ]
         );
+    }
+
+    #[test]
+    fn the_accent_is_lighter_on_dark_than_on_light() {
+        // Windows' default blue, as AccentPalette holds it.
+        let palette: [u8; 32] = [
+            0x99, 0xEB, 0xFF, 0, 0x4C, 0xC2, 0xFF, 0, 0x00, 0x91, 0xF8, 0, 0x00, 0x78, 0xD4, 0,
+            0x00, 0x67, 0xC0, 0, 0x00, 0x3E, 0x92, 0, 0x00, 0x1A, 0x68, 0, 0xF7, 0x63, 0x0C, 0,
+        ];
+        assert_eq!(accent_shade(&palette, false), Some(0x00FF_C24C)); // #4CC2FF
+        assert_eq!(accent_shade(&palette, true), Some(0x00C0_6700)); // #0067C0
+        assert_eq!(accent_shade(&palette[..6], false), None);
+    }
+
+    #[test]
+    fn the_windows_accent_source_reaches_every_surface_left_alone() {
+        let sys = 0x00D4_7800;
+        let off = Config::defaults();
+        assert!(!off.accent_windows);
+        assert_eq!(off.popup_accent_pair(1, 2, Some(sys)), (1, 2));
+        assert_eq!(
+            off.with_windows_accent(off.bar_roles(false), Some(sys))
+                .accent,
+            off.bar_roles(false).accent
+        );
+        assert_eq!(off.focused_border, None);
+
+        let on = parse_text("accent_source = Windows");
+        assert!(on.accent_windows);
+        assert_eq!(on.popup_accent_pair(1, 2, Some(sys)), (sys, text_on(sys)));
+        assert_eq!(on.popup_accent_pair(1, 2, None), (1, 2), "unread accent");
+        assert_eq!(
+            on.with_windows_accent(on.bar_roles(false), Some(sys))
+                .accent,
+            sys
+        );
+        assert_eq!(on.focused_border, None);
+
+        // A colour set by hand wins.
+        let own = parse_text(
+            "accent_source = windows\npopup_accent = #112233\naccent = #445566\nfocused_border = #778899",
+        );
+        assert_eq!(own.popup_accent_pair(1, 2, Some(sys)), (0x0033_2211, 2));
+        assert_eq!(
+            own.with_windows_accent(own.bar_roles(false), Some(sys))
+                .accent,
+            0x0066_5544
+        );
+        assert_eq!(own.focused_border, Some(0x0099_8877));
+        // The blue older files spell out is not a choice.
+        assert_eq!(parse_text("focused_border = #66AAFF").focused_border, None);
+
+        assert!(parse_text("accent_source = windows\naccent_source = pink").accent_windows);
+        let g = reload_groups(&off, &on);
+        assert!(g.bar && g.style);
     }
 
     #[test]
