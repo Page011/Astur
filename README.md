@@ -18,8 +18,9 @@ A free, portable tiling window manager for Windows 10 and 11, written in Rust.
   columns, rows, grid, monocle, scrolling, vertical scrolling, mosaic and floating.
 - 10 workspaces, up to 20.
 - Hold Alt and drag anywhere on a window to move it, or right-drag to resize it.
-- A status bar on every monitor: RSB, which you can restyle and give your own
-  widgets ([how](https://github.com/Page011/Astur/blob/main/rsb/docs/tutorial.md)),
+- A status bar on every monitor: RSB, which you can restyle, give your own
+  widgets ([how](https://github.com/Page011/Astur/blob/main/rsb/docs/tutorial.md))
+  or a look someone shared,
   Astur's own bar from 2.5, [YASB](https://github.com/Page011/Astur/blob/main/integrations/yasb/README.md),
   or none. Upgrading from 2.5 keeps the bar you had.
 - A launcher with file search, and a system menu for power and Settings.
@@ -39,8 +40,13 @@ Download from the [latest release](https://github.com/Page011/Astur/releases/lat
   own bar. To start it when you sign in, set `auto_launch = true` in `astur.conf`
   (not while it runs as administrator).
 
-Quit: right-click the tray icon > **Quit**. With the icon hidden:
-Alt+Shift+Space > **Setup** > **Quit Astur**.
+Quit: right-click the tray icon > **Quit**, or Alt+Shift+Space > **Setup** >
+**Quit Astur**.
+
+> [!WARNING]
+> Download Astur and RSB only from this repo's releases. Install a shared status
+> bar (a `.rsblook` file) only from the [RSB Showcase](https://astur.app/showcase)
+> or someone you trust: it can include widgets, which are code that runs on your PC.
 
 ## Keys
 

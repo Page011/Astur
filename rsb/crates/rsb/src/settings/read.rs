@@ -197,6 +197,7 @@ fn preset_json(p: &PresetView) -> Value {
         "tune": p.tune.iter().map(tune_json).collect::<Vec<_>>(),
         "contrast": contrast,
         "error": p.error,
+        "installed": p.installed.as_ref().map(|i| json!({"author": i.author, "verified": i.verified, "edited": i.edited, "allowed": i.allowed})),
     })
 }
 

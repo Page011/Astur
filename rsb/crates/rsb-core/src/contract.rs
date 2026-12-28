@@ -404,6 +404,7 @@ error_codes! {
     UnknownWidget = "unknown_widget", 2;
     WidgetNotPlaced = "widget_not_placed", 2;
     AmbiguousWidget = "ambiguous_widget", 2;
+    NotInstalled = "not_installed", 2;
     FileBroken = "file_broken", 1;
     Elevated = "elevated", 1;
     ConfigTooNew = "config_too_new", 1;
@@ -422,6 +423,9 @@ error_codes! {
     UndoBroken = "undo_broken", 1;
     NothingToRestore = "nothing_to_restore", 1;
     RenderFailed = "render_failed", 1;
+    BadLook = "bad_look", 1;
+    LookBlocked = "look_blocked", 1;
+    LookConflict = "look_conflict", 1;
     Internal = "internal", 1;
 }
 
@@ -530,6 +534,12 @@ pub enum Reply {
     /// A JSON object. `contract` and `ok` are added when it lacks them.
     Ok(Value),
     Err(SettingsError),
+}
+
+impl From<Result<Value, SettingsError>> for Reply {
+    fn from(r: Result<Value, SettingsError>) -> Reply {
+        r.map_or_else(Reply::Err, Reply::Ok)
+    }
 }
 
 impl Reply {
@@ -774,7 +784,7 @@ mod tests {
 
     #[test]
     fn every_error_code_has_one_name_and_the_documented_exit_code() {
-        assert_eq!(ErrorCode::ALL.len(), 32);
+        assert_eq!(ErrorCode::ALL.len(), 36);
         for &code in ErrorCode::ALL {
             let json = serde_json::to_value(code).unwrap();
             assert_eq!(json, json!(code.as_str()), "the serde name is the documented name");
@@ -796,14 +806,15 @@ mod tests {
                 "unknown_bar",
                 "unknown_widget",
                 "widget_not_placed",
-                "ambiguous_widget"
+                "ambiguous_widget",
+                "not_installed"
             ]
         );
         assert!(ErrorCode::ALL.iter().all(|c| matches!(c.exit_code(), 1 | 2)), "3, 4 and 5 are never settings codes");
         let mut names: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 32);
+        assert_eq!(names.len(), 36);
     }
 
     #[test]

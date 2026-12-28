@@ -1,4 +1,4 @@
-//! The shape of every reply: one golden file per verb and per error code,
+//! The shape of every reply: one golden file per verb and one for a refusal,
 //! holding the field names and the kind of value each carries (never the
 //! values). `docs/settings.md` must name every field a golden holds, and
 //! `docs/settings-schema.json` is the committed output of `settings schema`.
@@ -103,6 +103,8 @@ fn change() -> Request {
 fn fake() -> Fake {
     let fake = Fake::default();
     *fake.loaded.borrow_mut() = loaded();
+    // An installed look first: the golden shows an array by its first item.
+    fake.presets.borrow_mut().push(installed_preset_view("page011-studio"));
     fake.presets.borrow_mut().push(preset_view("default"));
     fake.written.set(crate::cfgwrite::Written { bar_toml: Some(BAR_HASH), style_css: Some(CSS_HASH) });
     fake.last_good.set(true);
@@ -213,6 +215,7 @@ fn replies() -> Vec<(String, Value)> {
         theme: rsb_core::preset::Scheme::Dark,
         mine: false,
         zones_from_preset: false,
+        stopped: Vec::new(),
         path: PathBuf::from("C:\\cache\\glass-dark-1920x100-abc.png"),
         width: 1920,
         height: 56,
@@ -230,16 +233,14 @@ fn replies() -> Vec<(String, Value)> {
         cache_dir: None,
     };
     add("preview", super::preview(&args, &ctx(&dir), &fake));
-    out
-}
-
-/// A refusal with every field filled in.
-fn full_error(code: ErrorCode) -> SettingsError {
-    SettingsError::new(code, "message")
+    // Every field filled in; every code answers in this one shape.
+    let error = SettingsError::new(ErrorCode::Busy, "message")
         .with_file(ConfigFile::BarToml)
         .with_at("bar.toml:7:3")
         .with_next("next")
-        .with_copies(vec!["C:\\x\\.undo\\1\\before.bar.toml".into()])
+        .with_copies(vec!["C:\\x\\.undo\\1\\before.bar.toml".into()]);
+    add("error", Reply::Err(error));
+    out
 }
 
 #[test]
@@ -249,16 +250,9 @@ fn settings_reply_goldens() {
         keys_of(&shape, &mut keys);
         check(&name, &shape);
     }
-    for &code in ErrorCode::ALL {
-        let reply = Reply::Err(full_error(code));
-        let golden = json!({"code": code.as_str(), "exit": code.exit_code(), "shape": shape(&reply.to_json())});
-        keys_of(&golden["shape"], &mut keys);
-        check(&format!("error_{}", code.as_str()), &golden);
-    }
     assert!(keys.len() > 80, "{} field names in all", keys.len());
-    // No golden is left over from a verb or a code that no longer exists.
-    let mut wanted: BTreeSet<String> = replies().into_iter().map(|(n, _)| format!("{n}.json")).collect();
-    wanted.extend(ErrorCode::ALL.iter().map(|c| format!("error_{}.json", c.as_str())));
+    // No golden is left over from a verb that no longer exists.
+    let wanted: BTreeSet<String> = replies().into_iter().map(|(n, _)| format!("{n}.json")).collect();
     let on_disk: BTreeSet<String> = std::fs::read_dir(golden_dir())
         .unwrap()
         .flatten()
@@ -280,7 +274,10 @@ fn settings_md_names_every_field_every_code_and_every_verb() {
     for (_, shape) in replies() {
         keys_of(&shape, &mut keys);
     }
-    keys_of(&shape(&Reply::Err(full_error(ErrorCode::Busy)).to_json()), &mut keys);
+
+    // Written by tests\cli.rs.
+    let look_check = serde_json::from_str(include_str!("../../tests/golden/look_check.json")).unwrap();
+    keys_of(&look_check, &mut keys);
     let mut missing: Vec<String> = keys.iter().filter(|k| !text.contains(&format!("`{k}`"))).cloned().collect();
     for &code in ErrorCode::ALL {
         if !text.contains(&format!("`{}`", code.as_str())) {

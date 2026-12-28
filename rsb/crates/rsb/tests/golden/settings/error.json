@@ -1,0 +1,15 @@
+{
+  "contract": "number",
+  "error": {
+    "at": "string",
+    "code": "string",
+    "copies": [
+      "string"
+    ],
+    "file": "string",
+    "fix": "null",
+    "message": "string",
+    "next": "string"
+  },
+  "ok": "bool"
+}

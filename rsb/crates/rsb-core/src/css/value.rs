@@ -572,6 +572,9 @@ fn parse_transition(comps: &[Comp]) -> Result<Vec<Longhand>, String> {
     ])
 }
 
+/// Most stops in a gradient and most shadows on a box: each one costs time in every frame.
+const MAX_PARTS: usize = 64;
+
 fn parse_gradient(inner: &str) -> Result<LinearGradient, String> {
     let args = split_top(inner, b',');
     let mut angle = 180.0f32;
@@ -631,6 +634,9 @@ fn parse_gradient(inner: &str) -> Result<LinearGradient, String> {
     }
     if stops.len() < 2 {
         return Err("a gradient needs at least two colours".into());
+    }
+    if stops.len() > MAX_PARTS {
+        return Err(format!("a gradient has at most {MAX_PARTS} colours"));
     }
     let n = stops.len();
     if stops[0].0.is_none() {
@@ -786,6 +792,9 @@ fn parse_shadow(comps: &[Comp], ctx: Ctx) -> Result<Longhand, String> {
             spread: *lens.get(3).unwrap_or(&Len::Px(0.0)),
             color: col.unwrap_or(ColorVal::Current),
         });
+    }
+    if out.len() > MAX_PARTS {
+        return Err(format!("a box has at most {MAX_PARTS} shadows"));
     }
     Ok(Longhand::BoxShadow(out))
 }

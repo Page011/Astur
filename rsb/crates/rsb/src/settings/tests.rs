@@ -913,6 +913,7 @@ fn preview_of(name: &str, theme: rsb_core::preset::Scheme, cached: bool) -> crat
         theme,
         mine: false,
         zones_from_preset: false,
+        stopped: Vec::new(),
         path: PathBuf::from(format!("C:\\cache\\{name}-{}-1920x100-abc.png", theme.name())),
         width: 1920,
         height: 56,

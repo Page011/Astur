@@ -410,6 +410,8 @@ impl App {
                 self.refresh_plate();
             }
             UiMsg::WidgetFile { notified_wall_ms } => {
+                // An update may have changed an image and left its path alone: ask for each again.
+                self.images_requested = ImageRequests::default();
                 self.pending = Some(Pending { kind: "luau", notified: notified_wall_ms, armed: false });
             }
             UiMsg::Sim(action) => {

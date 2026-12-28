@@ -44,13 +44,16 @@ const ABOUT_KEYS: &[&str] = &["title", "visible", "needs_options", "opens"];
 /// ```json
 /// {"title":"Media","visible":true,"needs_options":false,"opens":[],
 ///  "summary":"The current media session.",
-///  "options":[{"key":"max_width","type":"number","default":280}]}
+///  "options":[{"key":"max_width","type":"number","default":280}],
+///  "permissions":{"control":["media"]}}
 /// ```
 ///
 /// `options` are in alphabetical order. `type` is the default's Luau type
 /// (`string`, `number`, `bool`, `table`); an option with no default is `any`
-/// with a null `default`. `Err` carries a message for the person: the module
-/// did not load, or took too long.
+/// with a null `default`. `permissions` is the declared table as it is, not
+/// checked: `{}` when it declares none, null when it cannot be copied
+/// whole, so nothing is ever left out of it unsaid. `Err` carries a message for the
+/// person: the module did not load, or took too long.
 pub fn widget(name: &str, source: &str) -> Result<Value, String> {
     if source.len() > MAX_SOURCE {
         return Err(format!("the file is larger than {} KiB", MAX_SOURCE / 1024));
@@ -73,6 +76,11 @@ pub fn widget(name: &str, source: &str) -> Result<Value, String> {
         .into_iter()
         .map(|(key, default, ty)| serde_json::json!({"key": key, "type": ty, "default": default}))
         .collect();
+    let mut cut = false;
+    let permissions = match spec.table.get::<Lv>("permissions").map_err(|e| e.to_string())? {
+        Lv::Nil => Value::Object(Map::new()),
+        declared => json_of(&declared, 0, &mut cut),
+    };
     Ok(serde_json::json!({
         "title": about.title,
         "visible": about.visible,
@@ -80,6 +88,7 @@ pub fn widget(name: &str, source: &str) -> Result<Value, String> {
         "opens": about.opens,
         "summary": summary_of(source),
         "options": options,
+        "permissions": if cut { Value::Null } else { permissions },
     }))
 }
 
@@ -283,15 +292,16 @@ fn about_of(name: &str, spec: &LoadedSpec) -> Result<About, String> {
 /// The Luau type name of a default and its value as JSON.
 fn describe_default(value: &Lv) -> (&'static str, Value) {
     match value {
-        Lv::Boolean(_) => ("bool", json_of(value, 0)),
-        Lv::Integer(_) | Lv::Number(_) => ("number", json_of(value, 0)),
-        Lv::String(_) => ("string", json_of(value, 0)),
-        Lv::Table(_) => ("table", json_of(value, 0)),
+        Lv::Boolean(_) => ("bool", json_of(value, 0, &mut false)),
+        Lv::Integer(_) | Lv::Number(_) => ("number", json_of(value, 0, &mut false)),
+        Lv::String(_) => ("string", json_of(value, 0, &mut false)),
+        Lv::Table(_) => ("table", json_of(value, 0, &mut false)),
         _ => ("any", Value::Null),
     }
 }
 
-fn json_of(value: &Lv, depth: usize) -> Value {
+/// `value` as JSON within the caps above; `cut` is set when something did not fit.
+fn json_of(value: &Lv, depth: usize, cut: &mut bool) -> Value {
     match value {
         Lv::Boolean(b) => Value::Bool(*b),
         Lv::Integer(i) => Value::from(*i),
@@ -302,28 +312,41 @@ fn json_of(value: &Lv, depth: usize) -> Value {
                 Number::from_f64(*n).map_or(Value::Null, Value::Number)
             }
         }
-        Lv::String(s) => Value::String(s.to_string_lossy().chars().take(MAX_DEFAULT_TEXT).collect()),
+        Lv::String(s) => {
+            let text = s.to_string_lossy();
+            let mut chars = text.chars();
+            let kept = chars.by_ref().take(MAX_DEFAULT_TEXT).collect();
+            *cut |= chars.next().is_some();
+            Value::String(kept)
+        }
         Lv::Table(t) if depth < MAX_DEFAULT_DEPTH => {
             let len = t.raw_len();
+            let all = t.pairs::<Lv, Lv>().count();
+            *cut |= all > MAX_DEFAULT_ITEMS || (len > 0 && all != len);
             if len > 0 {
                 Value::Array(
                     t.sequence_values::<Lv>()
                         .take(MAX_DEFAULT_ITEMS)
                         .filter_map(Result::ok)
-                        .map(|v| json_of(&v, depth + 1))
+                        .map(|v| json_of(&v, depth + 1, cut))
                         .collect(),
                 )
             } else {
                 let mut map = Map::new();
                 for pair in t.pairs::<Lv, Lv>().take(MAX_DEFAULT_ITEMS).filter_map(Result::ok) {
                     if let Lv::String(k) = pair.0 {
-                        map.insert(k.to_string_lossy().to_string(), json_of(&pair.1, depth + 1));
+                        map.insert(k.to_string_lossy().to_string(), json_of(&pair.1, depth + 1, cut));
+                    } else {
+                        *cut = true;
                     }
                 }
                 Value::Object(map)
             }
         }
-        _ => Value::Null,
+        _ => {
+            *cut = true;
+            Value::Null
+        }
     }
 }
 
@@ -402,6 +425,38 @@ mod tests {
                 {"key": "progress", "type": "bool", "default": false},
             ])
         );
+    }
+
+    #[test]
+    fn describe_returns_declared_permissions() {
+        assert_eq!(widget("media", MEDIA).unwrap()["permissions"], json!({"control": ["media"]}));
+        let plain = "local rsb = require(\"@rsb\")\nreturn rsb.widget { setup = function() end }\n";
+        assert_eq!(widget("x", plain).unwrap()["permissions"], json!({}));
+        // As written, even what the permission check would refuse: the caller judges it.
+        let src = "local rsb = require(\"@rsb\")\nlocal host = \"a.org\"\nreturn rsb.widget {\n\tpermissions = { exec = { {\"tasklist\", \"/fo\", \"csv\"} }, net = { host }, colour = \"red\" },\n\tsetup = function() end,\n}\n";
+        assert_eq!(
+            widget("x", src).unwrap()["permissions"],
+            json!({"exec": [["tasklist", "/fo", "csv"]], "net": ["a.org"], "colour": "red"})
+        );
+    }
+
+    #[test]
+    fn permissions_too_long_to_list_are_null() {
+        let of = |p: &str| {
+            let src = format!(
+                "local rsb = require(\"@rsb\")\nlocal many = {{}}\nfor i = 1, 65 do many[i] = \"h\" .. i .. \".org\" end\nreturn rsb.widget {{ permissions = {p}, setup = function() end }}\n"
+            );
+            widget("x", &src).unwrap()["permissions"].clone()
+        };
+        assert_eq!(of("{ exec = { { \"a\", string.rep(\"x\", 200) } } }")["exec"][0][1].as_str().unwrap().len(), 200);
+        for left_out in [
+            "{ exec = { { \"a\", string.rep(\"x\", 201) } } }",
+            "{ net = many }",
+            "{ net = { { { { \"a\" } } } } }",
+            "{ net = { [2] = \"a.org\" } }",
+        ] {
+            assert_eq!(of(left_out), Value::Null, "{left_out}");
+        }
     }
 
     #[test]

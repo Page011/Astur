@@ -5,6 +5,12 @@
 use std::path::PathBuf;
 
 use rsb_core::ipc;
+use rsb_core::preset::Scheme;
+
+/// Narrowest and widest preview picture, logical px.
+const PREVIEW_WIDTH: std::ops::RangeInclusive<u32> = 200..=7680;
+/// Smallest and largest preview scale.
+const PREVIEW_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
 pub const USAGE: &str = "\
 rsb: a status bar for Windows
@@ -25,9 +31,10 @@ usage:
                                change everything about it (then: preset = \"custom\")
   rsb types                   write types\\rsb.d.luau for luau-lsp
   rsb render --out <file.png> [--width N] [--scale S] [--theme dark|light]
-             [--preset NAME] [--live] [--wait-ms N]
+             [--preset NAME] [--live | --no-io] [--wait-ms N]
                                draw the bar to a PNG without a window (sample data;
-                               --live reads this PC; --preset draws that preset as shipped)
+                               --live reads this PC; --preset draws that preset as shipped;
+                               --no-io refuses every program, web request and file read)
   rsb inspect [widget] [--bar NAME] [--style] [--depth N] [--redact] [--json]
                                what each widget draws and costs: element tree, services,
                                timings and memory (--style adds the computed style)
@@ -46,6 +53,11 @@ usage:
   rsb settings undo [N]            undo the last settings change (N must be the newest)
   rsb settings restore <bar.toml|style.css>   put back the last copy that loaded clean
   rsb settings log [--last N]      the settings changes that can be undone, newest first
+  rsb install --check <file.rsblook> [--theme dark|light|both] [--width N] [--scale S]
+                               check a shared look and say what it asks for; keeps a copy
+  rsb install <hash> [--approve <widget>=<item>]... [--developer]
+                               install the copy --check kept, with only the items approved
+  rsb uninstall <id> [--force] remove an installed look's files (--force: changed ones too)
   rsb --help | --version
 
 options:
@@ -55,11 +67,12 @@ options:
 
 settings verbs also take --contract N. The ones that write also take --expect
 bar.toml=<version> or style.css=<version>, --dry-run and --no-wait; set takes
---reset; preview takes --cache-dir <dir>. Each prints one line of JSON.
+--reset; preview takes --cache-dir <dir>. Each prints one line of JSON, as do
+install and uninstall once their arguments are read.
 
 exit codes: 0 done, 1 the command failed, 2 bad usage, 3 no bar is running,
 4 the bar could not be reached, 5 the bar could not start
-(the settings verbs answer 0, 1 or 2 only)";
+(the settings verbs, install and uninstall answer 0, 1 or 2 only)";
 
 /// What the user asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +95,30 @@ pub enum Cmd {
     Settings(crate::settings::grammar::SettingsCmd),
     /// `inspect`: what the running bar's widgets draw and cost.
     Inspect(crate::inspect::InspectOpts),
+    /// `install --check <file>`: validate a `.rsblook`, keep a copy of its
+    /// bytes, and say what it asks for.
+    InstallCheck {
+        file: PathBuf,
+        picture: PictureOpts,
+    },
+    /// `install <hash>`: install the copy `--check` kept. `approve` holds
+    /// (widget ref, item id) pairs.
+    Install {
+        hash: String,
+        approve: Vec<(String, String)>,
+        developer: bool,
+    },
+    /// `uninstall <id> [--force]`.
+    Uninstall {
+        id: String,
+        force: bool,
+    },
+    /// `look-sandbox <folder>-<pid>` (not in `--help`): the Low-integrity child
+    /// of `install --check` that runs the look's Luau.
+    LookSandbox {
+        run: String,
+        picture: PictureOpts,
+    },
     Help,
     Version,
 }
@@ -105,6 +142,23 @@ pub struct RenderOpts {
     /// Draw as if the local time were this (the clock and date then look
     /// the same in every run). Not in `--help`.
     pub now: Option<rsb_core::time::LocalTime>,
+    /// `--no-io`: every widget's programs, web requests and file reads are
+    /// refused softly (what an installed look's preview gets).
+    pub no_io: bool,
+}
+
+/// The pictures a preview, `install --check` and its sandbox child draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureOpts {
+    pub themes: Vec<Scheme>,
+    pub width: u32,
+    pub scale: f32,
+}
+
+impl Default for PictureOpts {
+    fn default() -> PictureOpts {
+        PictureOpts { themes: Scheme::ALL.to_vec(), width: 1440, scale: 1.0 }
+    }
 }
 
 /// `rsb render --timeline <file> --out-dir <dir>` (not in `--help`).
@@ -380,6 +434,7 @@ fn parse_render(rest: &[String]) -> Result<RenderOpts, String> {
         live: false,
         wait_ms: None,
         now: None,
+        no_io: false,
     };
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -398,9 +453,13 @@ fn parse_render(rest: &[String]) -> Result<RenderOpts, String> {
             "--preset" => opts.preset = Some(value("--preset")?),
             "--wait-ms" => opts.wait_ms = Some(number("--wait-ms", &value("--wait-ms")?)?),
             "--live" => opts.live = true,
+            "--no-io" => opts.no_io = true,
             "--now" => opts.now = Some(local_time("--now", &value("--now")?)?),
             other => return Err(format!("render: unknown option '{other}'")),
         }
+    }
+    if opts.live && opts.no_io {
+        return Err("--no-io cannot be used with --live: --live reads this PC, --no-io reads nothing".into());
     }
     opts.out = out.ok_or("render needs --out <file.png>")?;
     if !(64..=16384).contains(&opts.width) {
@@ -511,6 +570,84 @@ fn parse_inspect(rest: &[String]) -> Result<crate::inspect::InspectOpts, String>
     Ok(opts)
 }
 
+const INSTALL_USAGE: &str = "usage: rsb install --check <file.rsblook> [--theme dark|light|both] [--width N] [--scale S] | rsb install <hash> [--approve <widget>=<item>]... [--developer]";
+
+/// One of `--theme dark|light|both`, `--width N`, `--scale S`.
+pub(crate) fn picture_flag(p: &mut PictureOpts, flag: &str, v: &str) -> Result<(), String> {
+    match flag {
+        "--theme" if v == "both" => p.themes = Scheme::ALL.to_vec(),
+        "--theme" => {
+            p.themes = vec![Scheme::from_name(v).ok_or_else(|| format!("--theme: '{v}' is not dark, light or both"))?]
+        }
+        "--width" => p.width = number(flag, v)?,
+        _ => p.scale = number(flag, v)?,
+    }
+    if !PREVIEW_WIDTH.contains(&p.width) {
+        return Err(format!("--width must be {} to {}", PREVIEW_WIDTH.start(), PREVIEW_WIDTH.end()));
+    }
+    if !PREVIEW_SCALE.contains(&p.scale) {
+        return Err("--scale must be 0.5 to 4".into());
+    }
+    Ok(())
+}
+
+/// `install --check <file> [picture options]` or
+/// `install <hash> [--approve <ref>=<item>]... [--developer]`. The
+/// hash and the items are checked by the install itself, so a mistake there
+/// is a JSON refusal like every other.
+fn parse_install(rest: &[String]) -> Result<Cmd, String> {
+    let mut picture = PictureOpts::default();
+    let (mut file, mut hash, mut approve) = (None, None, Vec::new());
+    let (mut drawn, mut developer) = (false, false);
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value; {INSTALL_USAGE}"));
+        match arg.as_str() {
+            "--check" => file = Some(PathBuf::from(value(arg)?)),
+            "--theme" | "--width" | "--scale" => {
+                picture_flag(&mut picture, arg, &value(arg)?)?;
+                drawn = true;
+            }
+            "--approve" => {
+                let v = value(arg)?;
+                // A widget ref never holds `=`; an item may.
+                let pair = v.split_once('=').filter(|(r, i)| !r.is_empty() && !i.is_empty());
+                let (r, i) = pair.ok_or_else(|| format!("--approve: '{v}' is not <widget>=<item>"))?;
+                approve.push((r.to_string(), i.to_string()));
+            }
+            "--developer" => developer = true,
+            flag if flag.starts_with("--") => return Err(format!("install: unknown option '{flag}'; {INSTALL_USAGE}")),
+            word if hash.is_none() => hash = Some(word.to_string()),
+            _ => return Err(INSTALL_USAGE.into()),
+        }
+    }
+    match (file, hash) {
+        (Some(file), None) if approve.is_empty() && !developer => Ok(Cmd::InstallCheck { file, picture }),
+        (None, Some(hash)) if !drawn => Ok(Cmd::Install { hash, approve, developer }),
+        _ => Err(INSTALL_USAGE.into()),
+    }
+}
+
+/// `look-sandbox <folder>-<pid> [picture options]`. The run name is checked by
+/// the sandbox itself.
+fn parse_sandbox(rest: &[String]) -> Result<Cmd, String> {
+    const USAGE_LINE: &str = "usage: rsb look-sandbox <run> [--theme dark|light|both] [--width N] [--scale S]";
+    let mut picture = PictureOpts::default();
+    let mut run = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--theme" | "--width" | "--scale" => {
+                let v = it.next().ok_or_else(|| format!("{arg} needs a value; {USAGE_LINE}"))?;
+                picture_flag(&mut picture, arg, v)?;
+            }
+            word if run.is_none() && !word.starts_with("--") => run = Some(word.to_string()),
+            _ => return Err(USAGE_LINE.into()),
+        }
+    }
+    Ok(Cmd::LookSandbox { run: run.ok_or(USAGE_LINE)?, picture })
+}
+
 /// Parses the arguments after the program name. An `Err` is a usage error
 /// (exit code 2): the text says what to fix.
 pub fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -587,16 +724,37 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
         Some("render") => done(Cmd::Render(parse_render(&rest[1..])?)),
         Some("settings") => done(Cmd::Settings(crate::settings::grammar::parse(&rest[1..]))),
         Some("inspect") => done(Cmd::Inspect(parse_inspect(&rest[1..])?)),
+        Some("install") => done(parse_install(&rest[1..])?),
+        Some("uninstall") => match &rest[1..] {
+            [id] if !id.starts_with("--") => done(Cmd::Uninstall { id: id.clone(), force: false }),
+            [id, flag] | [flag, id] if flag == "--force" && !id.starts_with("--") => {
+                done(Cmd::Uninstall { id: id.clone(), force: true })
+            }
+            _ => Err("usage: rsb uninstall <id> [--force]".into()),
+        },
+        // Hidden: not in USAGE and never suggested.
+        Some("look-sandbox") => done(parse_sandbox(&rest[1..])?),
         Some(other) => {
             let hint = rsb_core::suggest::hint(
                 other,
                 [
-                    "reload", "quit", "toggle", "status", "trigger", "popup", "eject", "types", "render", "settings",
+                    "reload",
+                    "quit",
+                    "toggle",
+                    "status",
+                    "trigger",
+                    "popup",
+                    "eject",
+                    "types",
+                    "render",
+                    "settings",
                     "inspect",
+                    "install",
+                    "uninstall",
                 ],
             );
             Err(format!(
-                "unknown command '{other}'{hint} (reload, quit, toggle, status, trigger, popup, eject, types, render, settings, inspect)"
+                "unknown command '{other}'{hint} (reload, quit, toggle, status, trigger, popup, eject, types, render, settings, inspect, install, uninstall)"
             ))
         }
     }
@@ -903,7 +1061,140 @@ mod tests {
         ] {
             assert!(USAGE.contains(line), "{line}");
         }
-        assert!(USAGE.contains("(the settings verbs answer 0, 1 or 2 only)"));
+        assert!(USAGE.contains("(the settings verbs, install and uninstall answer 0, 1 or 2 only)"));
+    }
+
+    #[test]
+    fn install_check_parses_its_options() {
+        let Cmd::InstallCheck { file, picture } = p(&["install", "--check", "a.rsblook"]).unwrap().cmd else {
+            panic!()
+        };
+        assert_eq!(file, PathBuf::from("a.rsblook"));
+        assert_eq!(picture, PictureOpts { themes: vec![Scheme::Dark, Scheme::Light], width: 1440, scale: 1.0 });
+        let words = ["install", "--theme", "light", "--check", "a.rsblook", "--width", "800", "--scale", "2"];
+        let Cmd::InstallCheck { picture, .. } = p(&words).unwrap().cmd else { panic!() };
+        assert_eq!(picture, PictureOpts { themes: vec![Scheme::Light], width: 800, scale: 2.0 });
+        for bad in [
+            &["install", "--check"][..],
+            &["install", "--check", "a", "--theme", "blue"],
+            &["install", "--check", "a", "--width", "10"],
+            &["install", "--check", "a", "--scale", "9"],
+            &["install", "--check", "a", "--developer"],
+            &["install", "--check", "a", "--approve", "x/y=read:media"],
+            &["install", "--check", "a", "sha256:0123"],
+            &["install", "--check", "a", "--bogus"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        assert!(USAGE.contains("rsb install --check <file.rsblook> [--theme dark|light|both] [--width N] [--scale S]"));
+    }
+
+    #[test]
+    fn install_takes_a_hash_approvals_and_flags() {
+        let hash = "sha256:0123";
+        assert_eq!(
+            p(&["install", hash]).unwrap().cmd,
+            Cmd::Install { hash: hash.into(), approve: Vec::new(), developer: false }
+        );
+        let words = [
+            "install",
+            "--approve",
+            "page011/np=read:media",
+            hash,
+            "--approve",
+            "page011/np=exec:[\"tasklist\",\"/fo\",\"csv\"]",
+            "--approve",
+            "page011/np=file:a=b",
+            "--developer",
+        ];
+        let approve = [
+            ("page011/np", "read:media"),
+            ("page011/np", "exec:[\"tasklist\",\"/fo\",\"csv\"]"),
+            ("page011/np", "file:a=b"),
+        ]
+        .map(|(r, i)| (r.to_string(), i.to_string()))
+        .to_vec();
+        assert_eq!(p(&words).unwrap().cmd, Cmd::Install { hash: hash.into(), approve, developer: true });
+        // The hash is checked by the install (a JSON refusal), not here.
+        assert_eq!(
+            p(&["install", "nope"]).unwrap().cmd,
+            Cmd::Install { hash: "nope".into(), approve: Vec::new(), developer: false }
+        );
+        for bad in [
+            &["install"][..],
+            &["install", hash, "--approve"],
+            &["install", hash, "--approve", "page011/np"],
+            &["install", hash, "--approve", "=read:media"],
+            &["install", hash, "--approve", "page011/np="],
+            &["install", hash, "another"],
+            &["install", hash, "--width", "800"],
+            &["install", hash, "--apply"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        assert!(USAGE.contains("rsb install <hash> [--approve <widget>=<item>]... [--developer]"));
+    }
+
+    #[test]
+    fn uninstall_needs_an_id() {
+        let id = "page011-studio";
+        for (words, force) in [
+            (&["uninstall", id][..], false),
+            (&["uninstall", id, "--force"], true),
+            (&["uninstall", "--force", id], true),
+        ] {
+            assert_eq!(p(words).unwrap().cmd, Cmd::Uninstall { id: id.into(), force }, "{words:?}");
+        }
+        for bad in [&["uninstall"][..], &["uninstall", "a", "b"], &["uninstall", "--all"], &["uninstall", "--force"]] {
+            assert!(p(bad).unwrap_err().contains("usage: rsb uninstall <id> [--force]"), "{bad:?}");
+        }
+        assert!(USAGE.contains("rsb uninstall <id> [--force]"));
+        assert!(p(&["unintsall"]).unwrap_err().contains("did you mean 'uninstall'?"));
+        assert!(p(&["instal"]).unwrap_err().contains("did you mean 'install'?"));
+    }
+
+    #[test]
+    fn render_no_io_refuses_live() {
+        let Cmd::Render(r) = p(&["render", "--out", "a.png"]).unwrap().cmd else { panic!() };
+        assert!(!r.no_io);
+        let Cmd::Render(r) = p(&["render", "--out", "a.png", "--no-io", "--preset", "glass"]).unwrap().cmd else {
+            panic!()
+        };
+        assert!(r.no_io && !r.live);
+        for bad in
+            [&["render", "--out", "a.png", "--no-io", "--live"][..], &["render", "--live", "--no-io", "--out", "a"]]
+        {
+            assert!(p(bad).unwrap_err().contains("--no-io cannot be used with --live"), "{bad:?}");
+        }
+        assert!(USAGE.contains("[--live | --no-io]"));
+    }
+
+    #[test]
+    fn look_sandbox_is_not_in_usage() {
+        assert!(!USAGE.contains("look-sandbox"));
+        let words = [
+            "look-sandbox",
+            "0123456789abcdef0123456789abcdef-42",
+            "--theme",
+            "dark",
+            "--width",
+            "1440",
+            "--scale",
+            "1.5",
+        ];
+        assert_eq!(
+            p(&words).unwrap().cmd,
+            Cmd::LookSandbox {
+                run: "0123456789abcdef0123456789abcdef-42".into(),
+                picture: PictureOpts { themes: vec![Scheme::Dark], width: 1440, scale: 1.5 }
+            }
+        );
+        for bad in [&["look-sandbox"][..], &["look-sandbox", "a", "b"], &["look-sandbox", "a", "--live"]] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
+        // Never suggested, and not in the list of commands.
+        let e = p(&["look-sandbx"]).unwrap_err();
+        assert!(!e.contains("look-sandbox"), "{e}");
     }
 
     #[test]

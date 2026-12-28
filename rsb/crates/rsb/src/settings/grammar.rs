@@ -14,16 +14,13 @@ use rsb_core::contract::{
 use rsb_core::preset::Scheme;
 use serde_json::Value;
 
+use crate::args::{PictureOpts, picture_flag};
+
 /// The verbs in the order the help lists them; "did you mean" reads this.
 pub const VERBS: &[&str] = &[
     "get", "presets", "preview", "widgets", "schema", "set", "unset", "move", "add", "remove", "change", "undo",
     "restore", "log",
 ];
-
-/// Widest and narrowest picture a preview may ask for, logical px.
-pub const PREVIEW_WIDTH: std::ops::RangeInclusive<u32> = 200..=7680;
-/// Smallest and largest preview scale.
-pub const PREVIEW_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
 /// What `rsb settings ...` asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,9 +109,7 @@ struct Words {
     from: Option<String>,
     last: Option<u32>,
     cache_dir: Option<PathBuf>,
-    theme: Option<String>,
-    width: Option<u32>,
-    scale: Option<f32>,
+    picture: PictureOpts,
     mine: bool,
     zones: Option<String>,
     all: bool,
@@ -123,7 +118,7 @@ struct Words {
 const WRITING: &[&str] = &["set", "unset", "move", "add", "remove", "change", "undo", "restore"];
 
 fn collect(verb: &str, words: &[String]) -> Result<Words, String> {
-    let mut w = Words::default();
+    let mut w = Words { picture: PictureOpts { width: 1920, ..PictureOpts::default() }, ..Words::default() };
     let mut it = words.iter();
     let writes = WRITING.contains(&verb);
     while let Some(word) = it.next() {
@@ -177,19 +172,9 @@ fn collect(verb: &str, words: &[String]) -> Result<Words, String> {
                 allowed(verb == "preview")?;
                 w.cache_dir = Some(PathBuf::from(value()?));
             }
-            "--theme" => {
+            "--theme" | "--width" | "--scale" => {
                 allowed(verb == "preview")?;
-                w.theme = Some(value()?);
-            }
-            "--width" => {
-                allowed(verb == "preview")?;
-                let v = value()?;
-                w.width = Some(v.parse().map_err(|_| format!("--width: '{v}' is not a number"))?);
-            }
-            "--scale" => {
-                allowed(verb == "preview")?;
-                let v = value()?;
-                w.scale = Some(v.parse().map_err(|_| format!("--scale: '{v}' is not a number"))?);
+                picture_flag(&mut w.picture, word, &value()?)?;
             }
             "--mine" => {
                 allowed(verb == "preview")?;
@@ -370,12 +355,6 @@ fn build(verb: &str, w: Words) -> Result<SettingsCmd, String> {
             if p.len() > 1 {
                 return Err("name one preset, or use --all".into());
             }
-            let themes = match w.theme.as_deref() {
-                None | Some("both") => Scheme::ALL.to_vec(),
-                Some(name) => vec![
-                    Scheme::from_name(name).ok_or_else(|| format!("--theme: '{name}' is not dark, light or both"))?,
-                ],
-            };
             let zones_from_preset = match w.zones.as_deref() {
                 None | Some("mine") => false,
                 Some("preset") => true,
@@ -384,14 +363,7 @@ fn build(verb: &str, w: Words) -> Result<SettingsCmd, String> {
             if w.zones.is_some() && !w.mine {
                 return Err("--zones goes with --mine".into());
             }
-            let width = w.width.unwrap_or(1920);
-            let scale = w.scale.unwrap_or(1.0);
-            if !PREVIEW_WIDTH.contains(&width) {
-                return Err(format!("--width must be {} to {}", PREVIEW_WIDTH.start(), PREVIEW_WIDTH.end()));
-            }
-            if !PREVIEW_SCALE.contains(&scale) {
-                return Err("--scale must be 0.5 to 4".into());
-            }
+            let PictureOpts { themes, width, scale } = w.picture.clone();
             done(Call::Preview(PreviewArgs {
                 presets: p.clone(),
                 all: w.all,

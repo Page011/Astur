@@ -50,16 +50,16 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    EnumDisplayMonitors, ExtCreatePen, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject,
-    InvalidateRect, LineTo, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx,
-    PolyBezier, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, BS_SOLID, CAPTUREBLT,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    EnumDisplayMonitors, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject,
+    InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, ANTIALIASED_QUALITY,
+    BACKGROUND_MODE, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_GEOMETRIC, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    RGN_OR, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -131,9 +131,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
-    DestroyIcon, DestroyMenu, DrawIconEx, LoadIconW, PostQuitMessage, TrackPopupMenu, DI_NORMAL,
-    HICON, ICONINFO, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING, SC_KEYMENU, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
+    DestroyIcon, DestroyMenu, DrawIconEx, LoadCursorW, LoadIconW, PostQuitMessage, TrackPopupMenu,
+    DI_NORMAL, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING,
+    SC_KEYMENU, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -736,6 +736,13 @@ const CLICK_THROUGH_MAX_MS: i32 = 250;
 /// At most CLICK_THROUGH_MAX_MS, so a floored glide stays click-through.
 const STRIP_GLIDE_MIN_MS: i32 = 200;
 const _: () = assert!(STRIP_GLIDE_MIN_MS <= CLICK_THROUGH_MAX_MS);
+
+/// The class cursor of every Astur window the mouse can be over. A class
+/// without one keeps whatever pointer its thread has, which starts as the
+/// hourglass (#71).
+fn arrow_cursor() -> HCURSOR {
+    unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default()
+}
 
 /// Extended style for the slide and glide overlays. Up to
 /// CLICK_THROUGH_MAX_MS they are layered + transparent, so clicks, the wheel
@@ -17403,7 +17410,7 @@ unsafe fn bar_widget_draw(
                         DI_NORMAL,
                     );
                 } else {
-                    draw_builtin_icon(hdc, "command", bx + 5, iy, bar_icon_px(), data.inactive);
+                    draw_builtin_icon(hdc, "window", bx + 5, iy, bar_icon_px(), data.inactive);
                 }
                 if data.show_app_labels {
                     SetTextColor(hdc, COLORREF(data.fg));
@@ -17582,7 +17589,7 @@ unsafe fn draw_workspaces(cv: &BarCanvas, it: &BarItem, data: &BarData, mb: &Mon
                 let hicon = HICON(icon as *mut c_void);
                 let _ = DrawIconEx(hdc, ix, iy, hicon, px, px, 0, None, DI_NORMAL);
             } else {
-                draw_builtin_icon(hdc, "command", ix, iy, px, data.inactive);
+                draw_builtin_icon(hdc, "window", ix, iy, px, data.inactive);
             }
             ix += px + dpi_px(2, dpi);
         }
@@ -19447,7 +19454,7 @@ unsafe fn paint_tab_bar(h: HWND) {
                         DI_NORMAL,
                     );
                 } else {
-                    draw_builtin_icon(hdc, "command", x, iy, d.icon_px, inactive);
+                    draw_builtin_icon(hdc, "window", x, iy, d.icon_px, inactive);
                 }
                 x += d.icon_px + pad / 2;
             }
@@ -23713,390 +23720,87 @@ fn launcher_row_hit(st: &LauncherState, ht: i32, y: i32) -> Option<usize> {
     (idx < st.filtered.len()).then_some(idx)
 }
 
+/// Astur's icon names as glyphs of the Windows icon font: codepoints that show
+/// the same thing in Segoe Fluent Icons and Segoe MDL2 Assets. Pure.
+fn builtin_glyph(name: &str) -> Option<u16> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "app" | "grid" => 0xF0E2,
+        "browser" | "web" => 0xE774,
+        "calculator" => 0xE8EF,
+        "clipboard" => 0xE77F,
+        "command" | "terminal" => 0xE756,
+        "file" => 0xE7C3,
+        "folder" => 0xED25,
+        "hibernate" => 0xE74E, // save: it does, then powers off
+        "lock" => 0xE72E,
+        "media" => 0xE768,
+        "power" | "power-circle" => 0xE7E8,
+        "quit" => 0xEA39,
+        "reload" => 0xE895,
+        "restart" => 0xE777,
+        "screenshot" => 0xE722,
+        "search" => 0xE721,
+        "settings" => 0xE713,
+        "setup" => 0xE90F, // a wrench
+        "signout" => 0xF3B1,
+        "sleep" => 0xE708,
+        "wallpaper" => 0xEB9F,
+        "window" => 0xE737,
+        _ => return None,
+    })
+}
+
 fn is_builtin_icon(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "app"
-            | "browser"
-            | "calculator"
-            | "clipboard"
-            | "command"
-            | "file"
-            | "folder"
-            | "grid"
-            | "lock"
-            | "media"
-            | "power"
-            | "power-circle"
-            | "reload"
-            | "restart"
-            | "screenshot"
-            | "search"
-            | "settings"
-            | "signout"
-            | "sleep"
-            | "setup"
-            | "terminal"
-            | "wallpaper"
-            | "web"
-            | "window"
-    )
+    builtin_glyph(name).is_some()
 }
 
-#[inline]
-fn icon_coord(origin: i32, size: i32, value: i32) -> i32 {
-    origin + (value * size + 12) / 24
-}
-
-unsafe fn icon_path(hdc: HDC, x: i32, y: i32, size: i32, points: &[(i32, i32)]) {
-    let Some(&(x0, y0)) = points.first() else {
-        return;
-    };
-    let _ = MoveToEx(hdc, icon_coord(x, size, x0), icon_coord(y, size, y0), None);
-    for &(px, py) in &points[1..] {
-        let _ = LineTo(hdc, icon_coord(x, size, px), icon_coord(y, size, py));
-    }
-}
-
-/// Draw one or more cubic Bezier segments. Lucide paths used here need at most
-/// four segments, so fixed stack storage avoids paint-time allocation.
-unsafe fn icon_bezier(hdc: HDC, x: i32, y: i32, size: i32, points: &[(i32, i32)]) {
-    const MAX_POINTS: usize = 13;
-    let mut scaled = [POINT { x: 0, y: 0 }; MAX_POINTS];
-    if points.len() < 4 || points.len() > MAX_POINTS || !(points.len() - 1).is_multiple_of(3) {
-        return;
-    }
-    for (dst, &(px, py)) in scaled.iter_mut().zip(points) {
-        dst.x = icon_coord(x, size, px);
-        dst.y = icon_coord(y, size, py);
-    }
-    let _ = PolyBezier(hdc, &scaled[..points.len()]);
-}
-
-unsafe fn icon_circle(hdc: HDC, x: i32, y: i32, size: i32, cx: i32, cy: i32, radius: i32) {
-    let _ = Ellipse(
-        hdc,
-        icon_coord(x, size, cx - radius),
-        icon_coord(y, size, cy - radius),
-        icon_coord(x, size, cx + radius),
-        icon_coord(y, size, cy + radius),
-    );
-}
-
-unsafe fn icon_round_rect(
-    hdc: HDC,
-    x: i32,
-    y: i32,
-    size: i32,
-    rect: (i32, i32, i32, i32),
-    radius: i32,
-) {
-    let diameter = icon_coord(0, size, radius * 2);
-    let _ = RoundRect(
-        hdc,
-        icon_coord(x, size, rect.0),
-        icon_coord(y, size, rect.1),
-        icon_coord(x, size, rect.2),
-        icon_coord(y, size, rect.3),
-        diameter,
-        diameter,
-    );
-}
-
-/// Lucide 24x24 icon geometry adapted to allocation-free GDI primitives.
-/// Geometric pens preserve Lucide's round caps/joins at small popup sizes.
+/// Draw a named icon in the `size` box at (x, y); an unknown name gets the
+/// `app` icon. The font is made per call (microseconds, once per row): the bar
+/// and the popups paint on different threads at different scales.
 unsafe fn draw_builtin_icon(hdc: HDC, name: &str, x: i32, y: i32, size: i32, color: u32) {
-    let s = size.max(12);
-    let pen_width = ((s * 2 + 12) / 24).max(1);
-    let brush = LOGBRUSH {
-        lbStyle: BS_SOLID,
-        lbColor: COLORREF(color),
-        lbHatch: 0,
+    let face = if icon_face_is_fluent() {
+        w!("Segoe Fluent Icons")
+    } else {
+        w!("Segoe MDL2 Assets")
     };
-    let pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID, pen_width as u32, &brush, None);
-    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    match name.trim().to_ascii_lowercase().as_str() {
-        "power-circle" => {
-            icon_circle(hdc, x, y, s, 12, 12, 10);
-            icon_path(hdc, x, y, s, &[(12, 7), (12, 11)]);
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (8, 9),
-                    (5, 12),
-                    (7, 17),
-                    (10, 18),
-                    (13, 20),
-                    (19, 15),
-                    (16, 9),
-                ],
-            );
-        }
-        "power" => {
-            icon_path(hdc, x, y, s, &[(12, 2), (12, 12)]);
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (18, 7),
-                    (22, 11),
-                    (21, 17),
-                    (17, 20),
-                    (12, 23),
-                    (4, 21),
-                    (3, 15),
-                    (2, 11),
-                    (4, 8),
-                    (6, 7),
-                ],
-            );
-        }
-        "lock" => {
-            icon_round_rect(hdc, x, y, s, (3, 11, 21, 22), 2);
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[(7, 11), (7, 5), (9, 2), (12, 2), (15, 2), (17, 5), (17, 11)],
-            );
-        }
-        "sleep" => {
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (21, 13),
-                    (19, 20),
-                    (12, 23),
-                    (6, 19),
-                    (0, 15),
-                    (3, 5),
-                    (12, 3),
-                    (8, 9),
-                    (13, 15),
-                    (21, 13),
-                ],
-            );
-        }
-        "signout" => {
-            icon_path(hdc, x, y, s, &[(16, 17), (21, 12), (16, 7)]);
-            icon_path(hdc, x, y, s, &[(21, 12), (9, 12)]);
-            icon_path(
-                hdc,
-                x,
-                y,
-                s,
-                &[(9, 21), (5, 21), (3, 19), (3, 5), (5, 3), (9, 3)],
-            );
-        }
-        "restart" => {
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (21, 12),
-                    (21, 17),
-                    (17, 21),
-                    (12, 21),
-                    (7, 21),
-                    (3, 17),
-                    (3, 12),
-                    (3, 7),
-                    (7, 3),
-                    (12, 3),
-                    (15, 3),
-                    (17, 4),
-                    (19, 6),
-                ],
-            );
-            icon_path(hdc, x, y, s, &[(19, 6), (21, 8)]);
-            icon_path(hdc, x, y, s, &[(21, 3), (21, 8), (16, 8)]);
-        }
-        "reload" => {
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[(3, 12), (3, 7), (7, 3), (12, 3), (15, 3), (17, 4), (19, 6)],
-            );
-            icon_path(hdc, x, y, s, &[(19, 6), (21, 8)]);
-            icon_path(hdc, x, y, s, &[(21, 3), (21, 8), (16, 8)]);
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (21, 12),
-                    (21, 17),
-                    (17, 21),
-                    (12, 21),
-                    (9, 21),
-                    (7, 20),
-                    (5, 18),
-                ],
-            );
-            icon_path(hdc, x, y, s, &[(5, 18), (3, 16)]);
-            icon_path(hdc, x, y, s, &[(8, 16), (3, 16), (3, 21)]);
-        }
-        "settings" => {
-            icon_path(hdc, x, y, s, &[(14, 17), (5, 17)]);
-            icon_path(hdc, x, y, s, &[(19, 7), (10, 7)]);
-            icon_circle(hdc, x, y, s, 17, 17, 3);
-            icon_circle(hdc, x, y, s, 7, 7, 3);
-        }
-        "setup" => {
-            icon_path(hdc, x, y, s, &[(10, 5), (3, 5)]);
-            icon_path(hdc, x, y, s, &[(21, 5), (14, 5)]);
-            icon_path(hdc, x, y, s, &[(14, 3), (14, 7)]);
-            icon_path(hdc, x, y, s, &[(8, 12), (3, 12)]);
-            icon_path(hdc, x, y, s, &[(21, 12), (12, 12)]);
-            icon_path(hdc, x, y, s, &[(8, 10), (8, 14)]);
-            icon_path(hdc, x, y, s, &[(12, 19), (3, 19)]);
-            icon_path(hdc, x, y, s, &[(21, 19), (16, 19)]);
-            icon_path(hdc, x, y, s, &[(16, 17), (16, 21)]);
-        }
-        "folder" => {
-            icon_path(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (2, 14),
-                    (2, 5),
-                    (4, 3),
-                    (8, 3),
-                    (11, 6),
-                    (18, 6),
-                    (20, 8),
-                    (20, 10),
-                ],
-            );
-            icon_path(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (2, 14),
-                    (6, 14),
-                    (8, 10),
-                    (20, 10),
-                    (22, 12),
-                    (20, 19),
-                    (18, 21),
-                    (4, 21),
-                    (2, 19),
-                    (2, 14),
-                ],
-            );
-        }
-        "screenshot" => {
-            icon_path(hdc, x, y, s, &[(3, 7), (3, 5), (5, 3), (7, 3)]);
-            icon_path(hdc, x, y, s, &[(17, 3), (19, 3), (21, 5), (21, 7)]);
-            icon_path(hdc, x, y, s, &[(21, 17), (21, 19), (19, 21), (17, 21)]);
-            icon_path(hdc, x, y, s, &[(7, 21), (5, 21), (3, 19), (3, 17)]);
-            icon_path(hdc, x, y, s, &[(7, 12), (17, 12)]);
-        }
-        "wallpaper" => {
-            icon_round_rect(hdc, x, y, s, (3, 3, 21, 21), 2);
-            icon_circle(hdc, x, y, s, 9, 9, 2);
-            icon_path(hdc, x, y, s, &[(6, 21), (15, 12), (17, 12), (21, 16)]);
-        }
-        "command" | "terminal" => {
-            icon_round_rect(hdc, x, y, s, (2, 3, 22, 21), 2);
-            icon_path(hdc, x, y, s, &[(6, 8), (10, 12), (6, 16)]);
-            icon_path(hdc, x, y, s, &[(13, 16), (18, 16)]);
-        }
-        "clipboard" => {
-            icon_round_rect(hdc, x, y, s, (5, 4, 19, 22), 2);
-            icon_round_rect(hdc, x, y, s, (8, 2, 16, 6), 1);
-        }
-        "web" | "browser" => {
-            icon_circle(hdc, x, y, s, 12, 12, 10);
-            icon_bezier(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (12, 2),
-                    (7, 6),
-                    (7, 18),
-                    (12, 22),
-                    (17, 18),
-                    (17, 6),
-                    (12, 2),
-                ],
-            );
-            icon_path(hdc, x, y, s, &[(3, 9), (21, 9)]);
-            icon_path(hdc, x, y, s, &[(3, 15), (21, 15)]);
-        }
-        "calculator" => {
-            icon_round_rect(hdc, x, y, s, (4, 2, 20, 22), 2);
-            icon_path(hdc, x, y, s, &[(4, 8), (20, 8)]);
-            icon_path(hdc, x, y, s, &[(8, 12), (8, 18)]);
-            icon_path(hdc, x, y, s, &[(6, 15), (10, 15)]);
-            icon_path(hdc, x, y, s, &[(14, 13), (18, 17)]);
-            icon_path(hdc, x, y, s, &[(18, 13), (14, 17)]);
-        }
-        "file" => {
-            icon_path(hdc, x, y, s, &[(14, 2), (14, 8), (20, 8)]);
-            icon_path(
-                hdc,
-                x,
-                y,
-                s,
-                &[
-                    (14, 2),
-                    (6, 2),
-                    (4, 4),
-                    (4, 20),
-                    (6, 22),
-                    (18, 22),
-                    (20, 20),
-                    (20, 8),
-                    (14, 2),
-                ],
-            );
-        }
-        "window" => {
-            icon_round_rect(hdc, x, y, s, (2, 4, 22, 20), 2);
-            icon_path(hdc, x, y, s, &[(2, 9), (22, 9)]);
-        }
-        "media" => {
-            icon_path(hdc, x, y, s, &[(6, 3), (20, 12), (6, 21), (6, 3)]);
-        }
-        "search" => {
-            icon_circle(hdc, x, y, s, 11, 11, 8);
-            icon_path(hdc, x, y, s, &[(17, 17), (22, 22)]);
-        }
-        "app" | "grid" => {
-            icon_round_rect(hdc, x, y, s, (3, 3, 9, 9), 1);
-            icon_round_rect(hdc, x, y, s, (15, 3, 21, 9), 1);
-            icon_round_rect(hdc, x, y, s, (3, 15, 9, 21), 1);
-            icon_round_rect(hdc, x, y, s, (15, 15, 21, 21), 1);
-        }
-        _ => {
-            icon_circle(hdc, x, y, s, 12, 12, 8);
-        }
-    }
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
+    // The glyphs fill their em; app icons in the same box keep a margin. A
+    // multiple of 4: between those a thin stroke falls on half pixels, pale.
+    // Greyscale: ClearType smooths no horizontal edge, so curves look stepped.
+    let font = CreateFontW(
+        -((size * 5 / 6 + 2) / 4 * 4).max(8),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        0,
+        face,
+    );
+    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+    let old_color = SetTextColor(hdc, COLORREF(color));
+    let old_mode = SetBkMode(hdc, TRANSPARENT);
+    let mut r = RECT {
+        left: x,
+        top: y,
+        right: x + size,
+        bottom: y + size,
+    };
+    DrawTextW(
+        hdc,
+        &mut [builtin_glyph(name).unwrap_or(0xF0E2)],
+        &mut r,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
+    );
+    SetBkMode(hdc, BACKGROUND_MODE(old_mode as u32));
+    SetTextColor(hdc, old_color);
+    SelectObject(hdc, old_font);
+    let _ = DeleteObject(HGDIOBJ(font.0));
 }
 
 /// Physical px of a `logical`-size icon on each connected monitor, deduped.
@@ -24971,6 +24675,7 @@ fn launcher_thread() {
             lpfnWndProc: Some(launcher_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_launcher"),
             ..Default::default()
         };
@@ -25113,7 +24818,12 @@ fn builtin_sys_item(id: &str, wallpaper_dir: &str) -> Option<SysItem> {
     match id.trim().to_ascii_lowercase().as_str() {
         "lock" => Some(sys_action("Lock", "lock", SysAct::Lock, false)),
         "sleep" => Some(sys_action("Sleep", "sleep", SysAct::Sleep, false)),
-        "hibernate" => Some(sys_action("Hibernate", "sleep", SysAct::Hibernate, false)),
+        "hibernate" => Some(sys_action(
+            "Hibernate",
+            "hibernate",
+            SysAct::Hibernate,
+            false,
+        )),
         "sign_out" | "signout" => Some(sys_action("Sign out", "signout", SysAct::SignOut, true)),
         "restart" => Some(sys_action("Restart", "restart", SysAct::Restart, true)),
         "shutdown" | "shut_down" => Some(sys_action("Shut down", "power", SysAct::Shutdown, true)),
@@ -25211,10 +24921,8 @@ fn build_system_root() -> Vec<SysItem> {
         .iter()
         .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
         .collect();
-    // The tray's Quit goes with its icon, so the menu has one then.
-    if !cfg.tray_icon {
-        setup.push(sys_action("Quit Astur", "power", SysAct::QuitAstur, true));
-    }
+    // Whatever the lists say: with the tray icon hidden this is the only Quit.
+    setup.push(sys_action("Quit Astur", "quit", SysAct::QuitAstur, true));
     let mut extras: Vec<(String, Vec<SysItem>)> = Vec::new();
     for action in cfg.system_actions {
         let category = action.category.clone();
@@ -25254,7 +24962,7 @@ fn build_system_root() -> Vec<SysItem> {
     for (label, items) in extras {
         root.push(SysItem {
             label,
-            icon: "command".to_string(),
+            icon: "app".to_string(),
             kind: SysKind::Category(items),
         });
     }
@@ -25598,7 +25306,7 @@ unsafe fn sysmenu_paint(h: HWND) {
         } else {
             SetTextColor(hdc, COLORREF(p.fg));
         }
-        let icon_x = row.left + 10;
+        let icon_x = row.left + dpi_px(10, ui_dpi());
         let icon_y = top + (la_row_h() - la_icon_px()) / 2;
         let icon_color = if i == st.sel { p.selfg } else { p.dim };
         let custom = sysmenu_custom_icon(&item.icon);
@@ -25618,7 +25326,7 @@ unsafe fn sysmenu_paint(h: HWND) {
             draw_builtin_icon(hdc, &item.icon, icon_x, icon_y, la_icon_px(), icon_color);
         }
         let mut r = RECT {
-            left: row.left + 20 + la_icon_px(),
+            left: row.left + dpi_px(20, ui_dpi()) + la_icon_px(),
             ..row
         };
         let mut v: Vec<u16> = item.label.encode_utf16().collect();
@@ -25633,7 +25341,7 @@ unsafe fn sysmenu_paint(h: HWND) {
             let mut cr = RECT {
                 left: row.left,
                 top,
-                right: row.right - 12,
+                right: row.right - dpi_px(12, ui_dpi()),
                 bottom: top + la_row_h(),
             };
             let mut cv: Vec<u16> = "\u{203a}".encode_utf16().collect();
@@ -25878,6 +25586,7 @@ fn sysmenu_thread() {
             lpfnWndProc: Some(sysmenu_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_sysmenu"),
             ..Default::default()
         };
@@ -27010,6 +26719,7 @@ fn main() {
             lpfnWndProc: Some(slide_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(0)),
+            hCursor: arrow_cursor(),
             lpszClassName: SLIDE_CLASS,
             ..Default::default()
         };
@@ -27022,6 +26732,7 @@ fn main() {
         let tabs_wc = WNDCLASSW {
             lpfnWndProc: Some(tab_wndproc),
             hInstance: hinst,
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_tabs"),
             ..Default::default()
         };
@@ -27032,6 +26743,7 @@ fn main() {
         let peek_wc = WNDCLASSW {
             lpfnWndProc: Some(ghost_wndproc),
             hInstance: hinst,
+            hCursor: arrow_cursor(),
             hbrBackground: CreateSolidBrush(COLORREF(0)),
             lpszClassName: w!("astur_peek"),
             ..Default::default()
@@ -27082,6 +26794,7 @@ fn main() {
             lpfnWndProc: Some(bar_wndproc),
             hInstance: hinst,
             hbrBackground: bar_brush,
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_bar"),
             ..Default::default()
         };
@@ -30844,8 +30557,8 @@ mod tests {
         assert_eq!(g(BarWidget::Clock, true, 0, false, 0, false, false), None);
     }
 
-    /// Every codepoint stat_glyph can return, per font, and the music
-    /// buttons'.
+    /// Every codepoint stat_glyph can return, per font, the music buttons' and
+    /// the named icons'.
     fn all_stat_glyphs(fluent: bool) -> Vec<u16> {
         let mut v: Vec<u16> = MEDIA_GLYPHS.iter().map(|&c| c as u16).collect();
         for wgt in [
@@ -30867,9 +30580,45 @@ mod tests {
                 }
             }
         }
+        v.extend(BUILTIN_ICONS.split(' ').map(|n| builtin_glyph(n).expect(n)));
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// The names Settings offers (its ICON_NAMES).
+    const BUILTIN_ICONS: &str = "app browser calculator clipboard command file folder grid hibernate lock media power power-circle quit reload restart screenshot search settings setup signout sleep terminal wallpaper web window";
+
+    #[test]
+    fn the_power_menus_items_never_share_an_icon() {
+        for ids in [
+            &[
+                "lock",
+                "sleep",
+                "hibernate",
+                "sign_out",
+                "restart",
+                "shutdown",
+            ][..],
+            &[
+                "settings",
+                "open_config",
+                "reload",
+                "restart_astur",
+                "screenshot",
+            ],
+        ] {
+            let mut seen = vec![
+                builtin_glyph("quit").unwrap(),
+                builtin_glyph("wallpaper").unwrap(),
+            ];
+            for id in ids {
+                let icon = builtin_glyph(&builtin_sys_item(id, "").unwrap().icon).unwrap();
+                assert!(!seen.contains(&icon), "{id}");
+                seen.push(icon);
+            }
+        }
+        assert_eq!(builtin_glyph("C:\\x.ico"), None);
     }
 
     #[test]

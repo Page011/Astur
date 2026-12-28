@@ -47,6 +47,7 @@ mod workspaces;
 
 pub use hub::{Hub, HubTiming};
 pub use ioreq::UrlOpener;
+pub use ioreq::exec::run_hardened;
 pub use real::RealFactory;
 /// The child process that reads the Start menu (`rsb --apps-reader`).
 pub use real::apps::reader as apps_reader;

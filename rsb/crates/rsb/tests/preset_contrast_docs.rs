@@ -21,7 +21,8 @@ fn the_guide_says_what_about_holds_and_its_example_parses() {
     ] {
         assert!(doc.contains(needle), "the guide lacks {needle}");
     }
-    let block = doc
+    let section = doc.split("### Preset metadata").nth(1).unwrap();
+    let block = section
         .split("```toml\n")
         .skip(1)
         .filter_map(|rest| rest.split("```").next())

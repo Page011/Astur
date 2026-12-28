@@ -72,11 +72,19 @@ enum VarErr {
 /// First variable a value used: its name and where it was defined.
 type FirstVar = Option<(String, Option<SourcePos>)>;
 
+/// Most bytes `var()` may fill in, for one value and for all of a node's own
+/// custom properties together: `--b: var(--a) var(--a)` repeated doubles each time.
+const MAX_FILLED: usize = 64 * 1024;
+/// How many custom properties deep a `var()` chain may go.
+const MAX_CHAIN: usize = 32;
+
+/// `raw` with each `var()` filled in, at most `left` bytes.
 fn substitute(
     raw: &str,
     lookup: &mut dyn FnMut(&str) -> Lookup,
     first: &mut FirstVar,
     depth: usize,
+    left: usize,
 ) -> Result<String, VarErr> {
     if depth > 16 {
         return Err(VarErr::Syntax("var() nests too deeply".into()));
@@ -126,10 +134,13 @@ fn substitute(
                             if first.is_none() {
                                 *first = Some((name.to_string(), None));
                             }
-                            out.push_str(&substitute(f, lookup, first, depth + 1)?);
+                            out.push_str(&substitute(f, lookup, first, depth + 1, left)?);
                         }
                         None => return Err(VarErr::Undefined(name.to_string())),
                     },
+                }
+                if out.len() > left {
+                    return Err(VarErr::Syntax("var() makes it too long".into()));
                 }
                 i = close + 1;
             }
@@ -240,7 +251,7 @@ fn expand(decls: &[&Decl], vars: &Arc<Vars>, input: &NodeInput, diags: &mut Vec<
                 let warn = |diags: &mut Vec<Diagnostic>, m: String| {
                     diags.push(Diagnostic::warning(DiagKind::Style, at.clone(), m));
                 };
-                match substitute(raw, &mut lk, &mut first, 0) {
+                match substitute(raw, &mut lk, &mut first, 0, MAX_FILLED) {
                     Ok(text) => {
                         let mut notes = Vec::new();
                         match parse_property_w(info, &text, Ctx { inline: *inline }, &mut notes) {
@@ -473,9 +484,10 @@ fn resolve_locals(
 ) -> Vars {
     let mut out = Vars { map: parent.map.clone() };
     let mut done: BTreeMap<Arc<str>, Option<VarDef>> = BTreeMap::new();
+    let mut left = MAX_FILLED;
     for name in local.keys() {
         let mut stack = Vec::new();
-        resolve_one(name, local, parent, &mut done, &mut stack, diags);
+        resolve_one(name, local, parent, &mut done, &mut stack, &mut left, diags);
     }
     for (name, def) in done {
         match def {
@@ -496,6 +508,7 @@ fn resolve_one(
     parent: &Arc<Vars>,
     done: &mut BTreeMap<Arc<str>, Option<VarDef>>,
     stack: &mut Vec<Arc<str>>,
+    left: &mut usize,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<VarDef> {
     if let Some(d) = done.get(name) {
@@ -503,7 +516,11 @@ fn resolve_one(
     }
     let (raw, pos) = &local[name];
     stack.push(name.clone());
-    let def = if has_var(raw) {
+    let def = if stack.len() > MAX_CHAIN {
+        let msg = format!("bad value for '{name}': var() nests too deeply");
+        diags.push(Diagnostic::warning(DiagKind::Style, pos.clone(), msg));
+        None
+    } else if has_var(raw) {
         let mut first = None;
         let res = {
             // The closure resolves other local names on demand.
@@ -513,7 +530,7 @@ fn resolve_one(
                         return Lookup::Cycle;
                     }
                     let key = key.clone();
-                    return match resolve_one(&key, local, parent, done, stack, diags) {
+                    return match resolve_one(&key, local, parent, done, stack, left, diags) {
                         Some(d) => Lookup::Found(d.value, d.pos),
                         None => Lookup::Missing,
                     };
@@ -523,8 +540,15 @@ fn resolve_one(
                     None => Lookup::Missing,
                 }
             };
-            substitute(raw, &mut lk, &mut first, 0)
-        };
+            substitute(raw, &mut lk, &mut first, 0, MAX_FILLED)
+        }
+        .and_then(|v| match left.checked_sub(v.len()) {
+            Some(n) => {
+                *left = n;
+                Ok(v)
+            }
+            None => Err(VarErr::Syntax("var() fills in too much here".into())),
+        });
         match res {
             // A value taken from another custom property is reported where that one was written, under its
             // name (a preset rule `--accent-text: var(--accent)` hands on the user's `--accent` and its line).

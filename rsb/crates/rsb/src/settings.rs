@@ -213,6 +213,7 @@ pub fn preview(args: &PreviewArgs, ctx: &Ctx, be: &dyn Backend) -> Reply {
         scale: args.scale,
         mine: args.mine,
         zones_from_preset: args.zones_from_preset,
+        no_io: false,
     };
     match be.previews(&names, &opts) {
         Ok(previews) => Reply::Ok(json!({

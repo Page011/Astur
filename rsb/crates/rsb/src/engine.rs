@@ -55,6 +55,8 @@ pub struct EngineOptions {
     /// No bar on screen (a render, a timeline, a preview): a call may take 5 s of wall time instead of
     /// 250 ms, so a busy PC does not stop a widget that only waited for the CPU. The CPU limits are the same.
     pub offline: bool,
+    /// A deny-all render: every widget's I/O is refused softly (`IoGrant::no_io`).
+    pub no_io: bool,
 }
 
 /// Called on the hub's thread for each service event.
@@ -159,6 +161,7 @@ pub fn start_with(options: EngineOptions, factory: Box<dyn ServiceFactory>, out:
             dark: options.dark,
             thread_time: Some(Arc::new(LazyCycleTime(OnceLock::new()))),
             heartbeat: Arc::clone(&heartbeat),
+            no_io: options.no_io,
         },
         Box::new(hub_port.clone()),
         out,
@@ -241,6 +244,7 @@ mod tests {
             images,
             observe: None,
             offline: false,
+            no_io: false,
         }
     }
 

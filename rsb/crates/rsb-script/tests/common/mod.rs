@@ -151,6 +151,23 @@ impl Harness {
     }
 
     pub fn with(limits: Limits, thread_time: Option<Arc<dyn ThreadTime>>) -> Harness {
+        Harness::build(limits, thread_time, false, |store| store as Arc<dyn SourceStore>)
+    }
+
+    /// A harness whose runtime reads its sources through `wrap(store)` (a
+    /// store that also answers `installed` and `scan`), with
+    /// `ScriptOptions::no_io` as given. `user` and `builtin` still fill
+    /// `store`.
+    pub fn with_sources(no_io: bool, wrap: impl FnOnce(Arc<MemStore>) -> Arc<dyn SourceStore>) -> Harness {
+        Harness::build(Limits::default(), None, no_io, wrap)
+    }
+
+    fn build(
+        limits: Limits,
+        thread_time: Option<Arc<dyn ThreadTime>>,
+        no_io: bool,
+        wrap: impl FnOnce(Arc<MemStore>) -> Arc<dyn SourceStore>,
+    ) -> Harness {
         init_log();
         let store = Arc::new(MemStore { user: Default::default(), builtin: Default::default() });
         let clock = Arc::new(ManualClock::new(start_time()));
@@ -161,7 +178,7 @@ impl Harness {
         let config_dir = PathBuf::from("C:\\Users\\tester\\AppData\\Roaming\\rsb");
         let rt = Runtime::new(
             ScriptOptions {
-                sources: store.clone(),
+                sources: wrap(store.clone()),
                 clock: clock.clone(),
                 config_dir: config_dir.clone(),
                 path_env: path_env(),
@@ -169,6 +186,7 @@ impl Harness {
                 dark: true,
                 thread_time,
                 heartbeat: heartbeat.clone(),
+                no_io,
             },
             Box::new(FakeHub(hub.clone(), heartbeat.clone(), hub_busy.clone())),
             Box::new(FakeSink(out.clone())),

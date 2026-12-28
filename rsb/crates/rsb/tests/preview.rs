@@ -27,6 +27,7 @@ fn opts(dir: &Path, mine: bool) -> PreviewOpts {
         scale: 1.0,
         mine,
         zones_from_preset: false,
+        no_io: false,
     }
 }
 

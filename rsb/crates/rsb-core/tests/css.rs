@@ -817,3 +817,39 @@ fn backdrop_outside_the_bar_is_reported_where_it_was_written() {
     assert_eq!(d[0].diagnostic.to_string(), "warning: style.css:2:6: backdrop only works on bar");
     assert_eq!(d[0].instance, Some(rsb_core::element::InstanceId(1)));
 }
+
+/// Sheets a stranger could write to hang or crash the bar.
+#[test]
+fn a_sheet_made_to_blow_up_stays_small_and_quick() {
+    use rsb_core::contrast::resolve_vars;
+    use rsb_core::preset::Scheme;
+    let start = std::time::Instant::now();
+    let vars = |body: String| {
+        let sheet = Stylesheet::parse(&format!(":root {{ --ok: #fff; {body} }}"), "s.css").0;
+        let vars = resolve_vars(&sheet, Scheme::Dark);
+        assert!(vars.contains_key("ok"));
+        vars.len()
+    };
+    // Each value twice the one before: 2^200 bytes.
+    let doubled: String = (1..=200).map(|i| format!("--a{i}: var(--a{}) var(--a{});", i - 1, i - 1)).collect();
+    assert_eq!(vars(format!("--a0: abcd; {doubled}")), 1);
+    // Many large values: 3000 of 60 kB.
+    let many: String = (0..3000).map(|i| format!("--b{i}: var(--a);")).collect();
+    assert_eq!(vars(format!("--a: {}; {many}", "x".repeat(60_000))), 1);
+    // A chain thousands deep, met from its far end.
+    let chain: String = (0..5000).map(|i| format!("--c{i:04}: var(--c{:04});", i + 1)).collect();
+    assert_eq!(vars(format!("{chain} --c5000: red;")), 1 + 18, "the last few still reach the colour");
+    // Long values that are no colour: nobody asks which colour was meant.
+    let long: String = (0..20).map(|i| format!("--d{i}: {};", "ab ".repeat(60_000))).collect();
+    assert_eq!(vars(long), 1);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+
+    let many = |n: usize, part: &str| vec![part; n].join(", ");
+    for (css, why) in [
+        (format!("bar {{ background: linear-gradient({}); }}", many(65, "red")), "a gradient has at most 64 colours"),
+        (format!("bar {{ box-shadow: {}; }}", many(65, "0 0 1px red")), "a box has at most 64 shadows"),
+    ] {
+        let diags = Stylesheet::parse(&css, "s.css").1;
+        assert!(diags.len() == 1 && diags[0].message.contains(why), "{diags:?}");
+    }
+}

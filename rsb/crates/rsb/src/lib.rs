@@ -24,8 +24,10 @@ pub mod headless;
 pub mod icons;
 pub mod images;
 pub mod inspect;
+pub mod install;
 pub mod instance;
 pub mod logger;
+pub mod look_check;
 pub mod msg;
 pub mod paths;
 pub mod pipe;
@@ -45,6 +47,7 @@ pub mod timeline;
 pub mod timeline_run;
 pub mod watchdog;
 pub mod winlayer;
+pub mod winsec;
 
 #[cfg(test)]
 mod testutil;
@@ -81,6 +84,24 @@ pub fn main_with(args: Vec<String>) -> ExitCode {
         args::Cmd::Timeline(opts) => timeline_run::run(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), opts),
         args::Cmd::Settings(cmd) => cli::settings(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), cmd),
         args::Cmd::Inspect(opts) => cli::inspect(opts),
+        args::Cmd::InstallCheck { file, picture } => {
+            cli::look(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), |config, _| {
+                look_check::check(config, file, picture)
+            })
+        }
+        args::Cmd::Install { hash, approve, developer } => {
+            cli::look(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), |config, log| {
+                install::install(config, log, hash, approve, *developer)
+            })
+        }
+        args::Cmd::Uninstall { id, force } => {
+            cli::look(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), |config, log| {
+                install::uninstall(config, log, id, *force)
+            })
+        }
+        args::Cmd::LookSandbox { run, picture } => {
+            cli::look(parsed.config_dir.as_deref(), parsed.log_dir.as_deref(), |_, _| look_check::sandbox(run, picture))
+        }
         args::Cmd::Run(opts) => run::run(&parsed, opts),
     }
 }

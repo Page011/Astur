@@ -55,6 +55,9 @@ fn main() -> eframe::Result {
         config_path("ASTUR_CONFIG", "astur.conf"),
         config_path("ASTUR_NAVBAR", "navbar.conf"),
     ];
+    // A shared look to install (a double-clicked .rsblook), read before the
+    // lock: an open Settings takes it over.
+    let install = install_arg(std::env::args_os());
     // One Settings window at a time: two would interleave writes and undo
     // stacks over the same files. The OS drops the lock however this process
     // ends. No config folder yet (first run) or no lock file: skip the check.
@@ -68,8 +71,13 @@ fn main() -> eframe::Result {
         .as_ref()
         .is_some_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
     {
+        if let Some(path) = install {
+            hand_over(&paths[0], &path);
+        }
         return Ok(());
     }
+    // A look handed to a Settings that closed before it took it is not opened now.
+    let _ = std::fs::remove_file(paths[0].with_file_name("settings.install"));
     // Installed fonts and apps for the pickers, found off the UI thread
     // (GDI, the registry and a few hundred file checks); a picker shows just
     // the current value until they are in.
@@ -96,7 +104,11 @@ fn main() -> eframe::Result {
                 sys::follow_windows_colours(h.hwnd.get(), cc.egui_ctx.clone());
             }
             setup_look(&cc.egui_ctx);
-            Ok(Box::new(App::load(paths)))
+            let mut app = App::load(paths);
+            // Opened on the first frame, which knows the Windows scheme its
+            // picture is drawn in.
+            app.opening = install;
+            Ok(Box::new(app))
         }),
     );
     // The window is gone: RSB changes still queued go out now, and what the
@@ -108,6 +120,33 @@ fn main() -> eframe::Result {
     }
     run
 }
+
+/// `--install <path>` (what the installer's `.rsblook` association runs),
+/// made absolute: rsb then can never read it as a flag. Anything else is
+/// ignored.
+fn install_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<PathBuf> {
+    args.find(|a| a == "--install")?;
+    std::path::absolute(args.next()?).ok()
+}
+
+/// A second Settings asked to install a look: the open one takes it from
+/// `settings.install` beside its lock (`App::take_handed`) when it gets the
+/// focus, so it is raised to the front.
+fn hand_over(conf: &Path, look: &Path) {
+    // rsb takes its arguments as UTF-8.
+    let Some(text) = look.to_str() else {
+        sys::tell(NOT_UTF8);
+        return;
+    };
+    match write_atomic(&conf.with_file_name("settings.install"), text) {
+        Ok(()) => sys::raise_settings(),
+        Err(e) => sys::tell(&format!("Astur Settings couldn't open the look: {e}")),
+    }
+}
+
+/// Why a look whose path is not UTF-8 is not opened.
+const NOT_UTF8: &str =
+    "This look's file name or folder has characters RSB can't read. Rename it, then open it again.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Page {
@@ -477,7 +516,9 @@ struct App {
     def: Config,
     def_mir: Mirrors,
     commit_at: Option<Instant>,
-    toast: Option<(Instant, &'static str)>,
+    /// The toast, since when, and whether its Undo link is about it (an
+    /// install's is not: Undo would not remove the look).
+    toast: Option<(Instant, String, bool)>,
     page: Page,
     query: String,
     find: Find,
@@ -491,7 +532,40 @@ struct App {
     /// first preset was applied).
     backed_up: bool,
     trial: Option<Trial>,
+    /// The install screen of a shared look, while it is open.
+    look: Option<Look>,
+    /// The look RSB did not remove, as the person changed some of its files:
+    /// asked about first. The uninstall's worker sets it.
+    remove: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The window had the focus last frame: the edge takes a handed-over look.
+    focused: bool,
+    /// The look `--install` named, opened on the first frame.
+    opening: Option<PathBuf>,
 }
+
+/// A shared look (`.rsblook`) on the install screen: its file, what the
+/// worker says of it, and the risky (or, in developer mode, blocked) items
+/// ticked, as (widget ref, item id).
+struct Look {
+    path: PathBuf,
+    state: std::sync::Arc<std::sync::Mutex<LookState>>,
+    ticks: std::collections::BTreeSet<(String, String)>,
+}
+
+enum LookState {
+    Checking,
+    /// `rsb install --check`'s reply, and its picture.
+    Ready(serde_json::Value, Option<egui::TextureHandle>),
+    /// Ready's, kept on screen while `rsb install` runs.
+    Installing(serde_json::Value, Option<egui::TextureHandle>),
+    /// What to tell the person instead.
+    Failed(String),
+    /// Installed: the toast, and the preset to switch to (Install & apply).
+    Done(String, Option<String>),
+}
+
+/// The install screen's width, inside its margins.
+const LOOK_W: f32 = 640.0;
 
 impl App {
     fn load(paths: [PathBuf; 2]) -> Self {
@@ -523,6 +597,10 @@ impl App {
             bar_sel: None,
             backed_up: false,
             trial: None,
+            look: None,
+            remove: Default::default(),
+            focused: false,
+            opening: None,
         }
     }
 
@@ -575,7 +653,7 @@ impl App {
     /// read-only, and no write error beside it.
     fn toast_if_written(&mut self, text: &'static str) {
         if self.read_error.is_none() && self.error.is_none() {
-            self.toast = Some((Instant::now(), text));
+            self.toast = Some((Instant::now(), text.into(), true));
         }
     }
 
@@ -639,7 +717,8 @@ impl App {
         self.sync_disk(true);
         self.toast = Some((
             Instant::now(),
-            "Files changed outside Settings; Undo restarted",
+            "Files changed outside Settings; Undo restarted".into(),
+            true,
         ));
         true
     }
@@ -894,6 +973,7 @@ impl App {
         sync_accent(ctx, sys::accent(light).filter(|_| self.cfg.accent_windows));
         self.keys(ctx);
         self.tick_trial(ctx, Instant::now());
+        self.looks_in(ctx);
         self.find = Find {
             q: self.query.trim().to_lowercase(),
             ..Find::default()
@@ -934,8 +1014,14 @@ impl App {
                     });
             });
         self.toast_ui(ctx);
+        self.look_ui(ctx);
+        self.remove_ui(ctx);
         let busy = busy(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.installing() {
+            // What follows the install (Install & apply) needs the window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if closing {
             // Closing before Keep is not keeping: nothing would revert later.
             self.revert_key();
             self.flush();
@@ -955,6 +1041,10 @@ impl App {
 
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
+        // Nothing may change behind the install screen or the Remove question.
+        if self.look.is_some() || self.removing().is_some() {
+            return;
+        }
         // A listening key chip owns every key: Ctrl+Z there records
         // Alt+Ctrl+Z, and must not undo (and write) instead.
         if ctx.data(|d| d.get_temp::<egui::Id>(capture_id())).is_some() {
@@ -1007,17 +1097,21 @@ impl App {
                 }
                 let selected = self.page == page && !self.find.on();
                 if nav_item(ui, selected, icon, title).clicked() {
-                    self.page = page;
-                    self.query.clear();
-                    // A key chip left listening would wake up on return.
-                    ui.ctx().data_mut(|d| d.remove::<egui::Id>(capture_id()));
-                    // Nor may a popup of the page left (egui closes one only
-                    // when its widget runs), or busy() holds every write.
-                    ui.memory_mut(|m| m.close_popup());
+                    self.go(ui.ctx(), page);
                 }
             }
             ui.add_space(12.0);
         });
+    }
+
+    fn go(&mut self, ctx: &egui::Context, page: Page) {
+        self.page = page;
+        self.query.clear();
+        // A key chip left listening would wake up on return.
+        ctx.data_mut(|d| d.remove::<egui::Id>(capture_id()));
+        // Nor may a popup of the page left (egui closes one only when its
+        // widget runs), or busy() holds every write.
+        ctx.memory_mut(|m| m.close_popup());
     }
 
     fn header(&mut self, ui: &mut Ui) {
@@ -1140,7 +1234,7 @@ impl App {
     }
 
     fn toast_ui(&mut self, ctx: &egui::Context) {
-        let Some((at, text)) = self.toast else {
+        let Some((at, text, undo)) = self.toast.clone() else {
             return;
         };
         let left = Duration::from_secs(4).saturating_sub(at.elapsed());
@@ -1155,7 +1249,7 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(text);
-                        if self.can_undo() && ui.link("Undo").clicked() {
+                        if undo && self.can_undo() && ui.link("Undo").clicked() {
                             self.undo();
                         }
                     });
@@ -2163,12 +2257,61 @@ impl App {
             self.page = Page::Integrations;
         }
         if choice == StatusBar::Rsb {
-            rsb_section(ui, &mut self.find);
+            if let Some(id) = rsb_section(ui, &mut self.find) {
+                self.remove_look(ui.ctx(), id, false, rsb_reply);
+            }
         }
+        self.shared_looks(ui, choice != StatusBar::Rsb);
         // The rest is Astur's own bar: only while it is picked, and to a
         // search (its settings stay findable).
         if choice == StatusBar::Legacy || self.find.on() {
             self.bar_body(ui);
+        }
+    }
+
+    /// Shared looks (`.rsblook`): install one, and developer mode. With
+    /// another bar in use (`list`) the installed ones too: RSB's section,
+    /// which has a card for each, is not on the page then.
+    fn shared_looks(&mut self, ui: &mut Ui, list: bool) {
+        let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
+        section(ui, f, "Shared looks");
+        let meta = (
+            "A look someone shared",
+            "A .rsblook file. You see what it asks for before anything is installed; dropping the file on this window works too.",
+            "",
+        );
+        row_core(ui, f, meta, false, false, |ui| {
+            if ui.button(Pick::Look.choose()).clicked() {
+                start_pick(ui.ctx(), look_pick_id(), Pick::Look, "");
+            }
+        });
+        let meta = (
+            "Developer mode",
+            "For making and testing looks of your own.",
+            "developer_mode",
+        );
+        toggle(ui, f, meta, &mut c.developer_mode, d.developer_mode);
+        if c.developer_mode && !f.on() {
+            warn_note(ui, "Lets you allow what shared looks are normally blocked from doing. Only for looks you trust.");
+        }
+        if !list || f.on() {
+            return;
+        }
+        let action = {
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            rsb_drawn(ui, &mut s, false);
+            // No rsb.exe is no news to someone with another bar.
+            let looks = (s.gallery.as_ref()).filter(|g| g.1.is_ok());
+            let action = looks.and_then(|_| rsb_presets_ui(ui, &s.gallery, None));
+            if let Some(said) = &s.said {
+                warn_note(ui, said);
+            }
+            action
+        };
+        match action {
+            Some(PresetAction::Apply(id)) => self.use_preset(id),
+            Some(PresetAction::Remove(id)) => self.remove_look(ui.ctx(), id, false, rsb_reply),
+            None => {}
         }
     }
 
@@ -3022,7 +3165,7 @@ impl App {
             f,
             (
                 "Show tray icon",
-                "Quit moves to the power menu. With that off, the icon stays.",
+                "Quit is also in the power menu, under Setup. With that menu off, the icon stays.",
                 "tray_icon",
             ),
             &mut c.tray_icon,
@@ -6099,7 +6242,7 @@ const KINDS: [(Kind, &str, &str); 5] = [
 
 /// The built-in icon names (astur main.rs is_builtin_icon), as the README
 /// lists them.
-const ICON_NAMES: &str = "app browser calculator clipboard command file folder grid lock media power power-circle reload restart screenshot search settings setup signout sleep terminal wallpaper web window";
+const ICON_NAMES: &str = "app browser calculator clipboard command file folder grid hibernate lock media power power-circle quit reload restart screenshot search settings setup signout sleep terminal wallpaper web window";
 
 /// The power menu's built-ins (astur main.rs builtin_sys_item), as (name,
 /// label): the Power section's six, then the Astur section's. Either list
@@ -6775,6 +6918,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("ipc_enabled", b(c.ipc_enabled)),
         ("ipc_pipe", c.ipc_pipe.clone()),
         ("ipc_allow_launch", b(c.ipc_allow_launch)),
+        ("developer_mode", b(c.developer_mode)),
         ("yasb_enabled", b(c.yasb_enabled)),
         ("yasb_port", c.yasb_port.to_string()),
         // Empty (Undo back to a file without one) reads as no line: the old
@@ -7112,8 +7256,8 @@ fn slider<N: egui::emath::Numeric>(
 /// What the RSB section and its worker share: the last `rsb settings get`
 /// reply (or why there is none), whether to read again, changes not sent yet
 /// (`None`: back to the preset's), whether a call runs, what the last change
-/// said, the pass the section was last drawn in, and the gallery: drawn for
-/// a (light scheme, scale in %), and the one wanted now.
+/// said, the pass the section was last drawn in, and the gallery: the one
+/// drawn, and the one wanted now.
 struct Rsb {
     get: Option<Result<serde_json::Value, String>>,
     reread: bool,
@@ -7131,17 +7275,38 @@ struct Rsb {
     focused: bool,
     /// Draw the gallery again (a preset of the person's own was just made).
     regallery: bool,
+    /// The looks being removed, or waiting for their turn: no card, and the
+    /// window's end waits for them (`rsb_flush`).
+    removing: Vec<String>,
 }
 
-type GalleryKey = (bool, u32);
+/// What a gallery is drawn for: a light scheme, the scale in %, and every
+/// preset (or only the shared looks installed).
+type GalleryKey = (bool, u32, bool);
 
 /// What the section shows that does not change while it is open: the
 /// presets with their pictures, and the built-in widgets (name, title).
 type Gallery = (Vec<Preset>, Vec<(String, String)>);
 
 /// A preset of `rsb settings presets`: name, title, description, picture,
-/// and whether it is the person's own (`presets\<name>.toml`).
-type Preset = (String, String, String, Option<egui::TextureHandle>, bool);
+/// whether it is in RSB's folder (`presets\<name>.toml`), and, for a shared
+/// look installed there, its `byline` and what it was allowed.
+type Preset = (
+    String,
+    String,
+    String,
+    Option<egui::TextureHandle>,
+    bool,
+    Option<(String, Vec<String>)>,
+);
+
+/// What a press on a preset's card asks for: switch to it, or remove the
+/// installed look.
+#[derive(PartialEq, Debug)]
+enum PresetAction {
+    Apply(String),
+    Remove(String),
+}
 
 /// rsb.exe is a console program: started with this, no console flashes.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -7154,31 +7319,24 @@ static RSB: std::sync::Mutex<Rsb> = std::sync::Mutex::new(Rsb {
     said: None,
     drawn: 0,
     gallery: None,
-    want: (false, 100),
+    want: (false, 100, true),
     expect: None,
     focused: false,
     regallery: false,
+    removing: Vec::new(),
 });
 
 /// RSB's own settings, read and changed through `rsb settings` (RSB's
 /// docs/settings.md). ponytail: the first bar only, as every preset has one;
-/// a file with more bars changes the others by hand.
-fn rsb_section(ui: &mut Ui, f: &mut Find) {
+/// a file with more bars changes the others by hand. Returns the id of an
+/// installed look to remove.
+fn rsb_section(ui: &mut Ui, f: &mut Find) -> Option<String> {
     section(ui, f, "RSB");
-    let pass = ui.ctx().cumulative_pass_nr();
     let mut guard = RSB.lock().unwrap_or_else(PoisonError::into_inner);
     let s = &mut *guard;
-    // Back on the page, or back in the window: read again, the files may
-    // have changed meanwhile.
-    let focused = ui.ctx().input(|i| i.focused);
-    s.reread |= s.drawn.wrapping_add(1) != pass || (focused && !s.focused);
-    (s.drawn, s.focused) = (pass, focused);
-    // The scheme the bar shows now (it follows Windows), and the scale that
-    // draws a 1280 px bar at the width of a card here: sharp pictures.
-    let light = sys::apps_light();
-    let fit = ((ui.available_width() - 24.0) / 1280.0).min(1.0);
-    let scale = (ui.ctx().pixels_per_point() * fit).clamp(0.5, 4.0);
-    s.want = (light, (scale * 20.0).round() as u32 * 5);
+    rsb_drawn(ui, s, true);
+    let light = s.want.0;
+    let mut remove = None;
     let pending = |key: &str| {
         (s.edits.iter().rev())
             .find(|e| e.0 == key)
@@ -7192,8 +7350,12 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
             // The preset in use, as the cards show it: a change not sent yet counts.
             let now = pending("preset").or_else(|| v["preset"]["value"].as_str().map(Into::into));
             if !f.on() {
-                if let Some(name) = rsb_presets_ui(ui, &s.gallery, now.as_deref()) {
-                    changes.push(("preset".to_string(), Some(name)));
+                match rsb_presets_ui(ui, &s.gallery, now.as_deref()) {
+                    Some(PresetAction::Apply(name)) => {
+                        changes.push(("preset".to_string(), Some(name)));
+                    }
+                    Some(PresetAction::Remove(id)) => remove = Some(id),
+                    None => {}
                 }
             }
             let bar = &v["bars"][0];
@@ -7280,28 +7442,30 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
             if let (Some(dir), Some((_, Ok((presets, _))))) = (v["config_dir"].as_str(), &s.gallery)
             {
                 // One preset of the person's own: made from the one in use,
-                // or opened once it is there (custom first, a broken one too).
-                let mut own: Vec<&String> = presets.iter().filter(|p| p.4).map(|p| &p.0).collect();
-                own.sort_by_key(|n| *n != "custom");
-                let own = own.first().map(|n| n.to_string());
+                // or opened once it is there.
+                let own = own_preset(presets);
+                let from = now.as_deref().unwrap_or("default");
                 let meta = (
                     "Your own preset",
                     "Copies the preset in use into RSB's folder as Custom: every colour, gap and shape of it, for you to change. The bar picks up each save; the other presets stay as shipped.",
                     "",
                 );
-                row_core(ui, f, meta, false, false, |ui| match &own {
-                    Some(name) => {
-                        if ui.button("Open its files").clicked() {
-                            let file = Path::new(dir).join("presets").join(format!("{name}.toml"));
-                            explorer_select(&file);
+                if own.is_some() || !is_look(presets, from) {
+                    row_core(ui, f, meta, false, false, |ui| match &own {
+                        Some(name) => {
+                            if ui.button("Open its files").clicked() {
+                                let file =
+                                    Path::new(dir).join("presets").join(format!("{name}.toml"));
+                                explorer_select(&file);
+                            }
                         }
-                    }
-                    None => {
-                        if ui.button("Make my own").clicked() {
-                            rsb_make_own(ui.ctx(), now.as_deref().unwrap_or("default"), dir);
+                        None => {
+                            if ui.button("Make my own").clicked() {
+                                rsb_make_own(ui.ctx(), from, dir);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
             // To a search too, when it found one of these rows.
             if let Some(said) = s.said.as_ref().filter(|_| !f.on() || f.hits > hits) {
@@ -7326,6 +7490,54 @@ fn rsb_section(ui: &mut Ui, f: &mut Find) {
         s.edits.retain(|e| e.0 != key);
         s.edits.push((key, value));
     }
+    remove
+}
+
+/// The preset "Your own preset" opens: custom first, a broken one too, never
+/// an installed look's (Remove is its way out).
+fn own_preset(presets: &[Preset]) -> Option<String> {
+    let mut own: Vec<&String> = (presets.iter())
+        .filter(|p| p.4 && p.5.is_none())
+        .map(|p| &p.0)
+        .collect();
+    own.sort_by_key(|n| *n != "custom");
+    own.first().map(|n| n.to_string())
+}
+
+/// Whether `name` is an installed look, which RSB makes no copy of.
+fn is_look(presets: &[Preset], name: &str) -> bool {
+    presets.iter().any(|p| p.0 == name && p.5.is_some())
+}
+
+/// What a part of the page that shows RSB's state does as it is drawn. Back
+/// on the page, or back in the window: read again, the files may have changed
+/// meanwhile. `all`: every preset, or only the installed looks.
+fn rsb_drawn(ui: &Ui, s: &mut Rsb, all: bool) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let focused = ui.ctx().input(|i| i.focused);
+    s.reread |= s.drawn.wrapping_add(1) != pass || (focused && !s.focused);
+    (s.drawn, s.focused) = (pass, focused);
+    // The scheme the bar shows now (it follows Windows), and the scale that
+    // draws a 1280 px bar at the width of a card here: sharp pictures.
+    let light = sys::apps_light();
+    let fit = ((ui.available_width() - 24.0) / 1280.0).min(1.0);
+    let scale = (ui.ctx().pixels_per_point() * fit).clamp(0.5, 4.0);
+    s.want = (light, (scale * 20.0).round() as u32 * 5, all);
+    if s.gallery.as_ref().is_some_and(|g| g.0 .2 != all) {
+        s.gallery = None;
+    }
+}
+
+/// `--theme`, `--width` and `--scale` for a picture of a bar `width` px wide.
+/// `--width` is in pixels and `--scale` enlarges the bar inside it, so drawn
+/// at `scale` it takes `width` * scale pixels.
+fn rsb_picture_args(light: bool, width: f32, scale: f32) -> Vec<String> {
+    let theme = if light { "light" } else { "dark" };
+    let width = (width * scale).round().to_string();
+    let words = ["--theme", theme, "--width", &width, "--scale"];
+    let mut args: Vec<String> = words.map(String::from).to_vec();
+    args.push(scale.to_string());
+    args
 }
 
 /// Why RSB gives no values from `file` (it does not parse), for the page.
@@ -7340,12 +7552,13 @@ fn rsb_broken(get: &serde_json::Value, file: &str) -> String {
 }
 
 /// RSB's presets, a card a row as the Legacy ones, each with RSB's own
-/// picture of it (`now`: the one in use). Returns the preset to switch to.
+/// picture of it (`now`: the one in use). An installed look can be removed
+/// there too.
 fn rsb_presets_ui(
     ui: &mut Ui,
     gallery: &Option<(GalleryKey, Result<Gallery, String>)>,
     now: Option<&str>,
-) -> Option<String> {
+) -> Option<PresetAction> {
     let presets = match gallery {
         None => return None,
         Some((_, Err(e))) => {
@@ -7354,8 +7567,8 @@ fn rsb_presets_ui(
         }
         Some((_, Ok((presets, _)))) => presets,
     };
-    let mut apply = None;
-    for (name, title, description, picture, _) in presets {
+    let mut action = None;
+    for (name, title, description, picture, _, installed) in presets {
         ui.add_space(6.0);
         card(ui, |ui| {
             if let Some(t) = picture {
@@ -7364,75 +7577,118 @@ fn rsb_presets_ui(
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 100.0;
+                let buttons = if installed.is_some() { 190.0 } else { 100.0 };
+                let w = ui.available_width() - buttons;
                 ui.allocate_ui_with_layout(
                     egui::vec2(w, 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(w);
                         ui.label(RichText::new(title).family(semibold()));
-                        ui.label(RichText::new(description).small().color(sub(ui)));
+                        let mut say =
+                            |text: &str| ui.label(RichText::new(text).small().color(sub(ui)));
+                        say(description);
+                        if let Some((by, allowed)) = installed {
+                            say(by);
+                            if !allowed.is_empty() {
+                                say(&format!("Allowed: {}", allowed.join("; ")));
+                            }
+                        }
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if now == Some(name.as_str()) {
                         ui.label(RichText::new("In use").color(sub(ui)));
                     } else if ui.button("Apply").clicked() {
-                        apply = Some(name.clone());
+                        action = Some(PresetAction::Apply(name.clone()));
+                    }
+                    // RSB puts the bar back on the default preset first when it is the one in use.
+                    if installed.is_some() && ui.button("Remove").clicked() {
+                        action = Some(PresetAction::Remove(name.clone()));
                     }
                 });
             });
         });
     }
     ui.add_space(6.0);
-    apply
+    action
 }
 
 /// `rsb settings presets`, a picture of each as a texture (`preview` draws
 /// them; RSB keeps them in its cache), and the built-in widgets of `rsb
-/// settings widgets`. Worker threads only.
-fn rsb_gallery(ctx: &egui::Context, (light, scale): GalleryKey) -> Result<Gallery, String> {
-    let presets = rsb_settings(&["presets".into()])?;
-    let theme = if light { "light" } else { "dark" };
-    // `--width` is in pixels and `--scale` enlarges the bar inside it, so a
-    // bar 1280 px wide drawn at `scale` takes 1280 * scale pixels.
-    let scale = scale as f32 / 100.0;
-    let width = (1280.0 * scale).round().to_string();
-    let words = ["preview", "--all", "--theme", theme, "--width", &width];
-    let mut args: Vec<String> = words.map(String::from).to_vec();
-    args.extend(["--scale".into(), scale.to_string()]);
-    // No pictures (a draw failed, a timeout) still leaves the cards to pick.
-    let previews = rsb_settings(&args).unwrap_or_default();
+/// settings widgets`, all asked through `run` (`rsb_settings`). Worker
+/// threads only.
+fn rsb_gallery(
+    ctx: &egui::Context,
+    (light, scale, all): GalleryKey,
+    run: impl Fn(&[String]) -> Result<serde_json::Value, String>,
+) -> Result<Gallery, String> {
+    let presets = run(&["presets".into()])?;
+    let draw = |which: &str| {
+        let mut args = vec!["preview".into(), which.into()];
+        args.extend(rsb_picture_args(light, 1280.0, scale as f32 / 100.0));
+        run(&args).unwrap_or_default()
+    };
+    let together = if all {
+        draw("--all")
+    } else {
+        Default::default()
+    };
     let picture = |name: &str| {
-        let all = previews["previews"].as_array()?;
-        let path = all.iter().find(|p| p["name"] == name)?["path"].as_str()?;
-        let png = eframe::icon_data::from_png_bytes(&std::fs::read(path).ok()?).ok()?;
-        let size = [png.width as usize, png.height as usize];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &png.rgba);
-        let options = egui::TextureOptions::LINEAR;
-        Some(ctx.load_texture(format!("rsb preset {name}"), image, options))
+        let of = |reply: &serde_json::Value| {
+            let mut drawn = reply["previews"].as_array()?.iter();
+            Some(
+                drawn.find(|p| p["name"] == name)?["path"]
+                    .as_str()?
+                    .to_string(),
+            )
+        };
+        // One call draws them all. A preset that is slow or broken fails it,
+        // and then loses only its own picture: it still has its card.
+        let path = of(&together).or_else(|| of(&draw(name)))?;
+        png_texture(ctx, &format!("rsb preset {name}"), Path::new(&path))
     };
     let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or_default().to_string();
-    let all = presets["presets"].as_array().into_iter().flatten();
-    let presets = all
+    let presets = (presets["presets"].as_array().into_iter().flatten())
+        .filter(|p| all || p["installed"].is_object())
         .map(|p| {
             let name = text(p, "name");
             let picture = picture(&name);
             let own = p["source"] == "user";
             let description = match p["error"].as_str() {
                 Some(e) => format!("Not working: {e}"),
+                // Its author's words: quoted, so they cannot pass for ours.
+                None if own && p["description"] != "" => {
+                    format!("\u{201C}{}\u{201D}", text(p, "description"))
+                }
                 None => text(p, "description"),
             };
-            (name, text(p, "title"), description, picture, own)
+            let look = &p["installed"];
+            let allowed = (look["allowed"].as_array().into_iter().flatten())
+                .filter_map(|a| a.as_str().map(|a| a.trim_end_matches('.').to_string()))
+                .collect();
+            let installed = look.is_object().then(|| (byline(look), allowed));
+            (name, text(p, "title"), description, picture, own, installed)
         })
         .collect();
+    if !all {
+        return Ok((presets, Vec::new()));
+    }
     // No list (an old rsb.exe, say) only leaves "Customise a widget" empty.
-    let widgets = rsb_settings(&["widgets".into()]).unwrap_or_default();
+    let widgets = run(&["widgets".into()]).unwrap_or_default();
     let builtin = (widgets["widgets"].as_array().into_iter().flatten())
         .filter(|w| w["source"] == "builtin")
         .map(|w| (text(w, "name"), text(w, "title")))
         .collect();
     Ok((presets, builtin))
+}
+
+/// A picture RSB drew, as a texture named `name`.
+fn png_texture(ctx: &egui::Context, name: &str, path: &Path) -> Option<egui::TextureHandle> {
+    let png = eframe::icon_data::from_png_bytes(&std::fs::read(path).ok()?).ok()?;
+    let size = [png.width as usize, png.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &png.rgba);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
 }
 
 /// "Customise a widget": `rsb eject <widget>` copies a built-in widget, and
@@ -7545,7 +7801,7 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
     s.reread = false;
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let gallery = gallery.map(|key| (key, rsb_gallery(&ctx, key)));
+        let gallery = gallery.map(|key| (key, rsb_gallery(&ctx, key, rsb_settings)));
         let reply = rsb_settings(&args);
         // After a change, read again: the page shows what RSB has now.
         let get = match edit {
@@ -7575,7 +7831,11 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
                 );
             }
         }
-        if let Some(gallery) = gallery {
+        if let Some(mut gallery) = gallery {
+            // Read before a removal that waits for this call.
+            if let Ok((presets, _)) = &mut gallery.1 {
+                presets.retain(|p| !s.removing.contains(&p.0));
+            }
             s.gallery = Some(gallery);
         }
         // Refused, or no fresh read: what is still queued was picked against
@@ -7594,6 +7854,21 @@ fn rsb_next(ctx: &egui::Context, busy: bool) {
         s.running = false;
         ctx.request_repaint();
     });
+}
+
+/// Runs `f`, an install or a removal, in `rsb_next`'s turn: a change picked
+/// meanwhile goes out after it, without `--expect`, as `f` may have changed
+/// bar.toml itself. Worker threads only.
+fn rsb_turn<T>(f: impl FnOnce() -> T) -> T {
+    let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
+    while std::mem::replace(&mut lock().running, true) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = f();
+    let mut s = lock();
+    s.expect = None;
+    s.running = false;
+    r
 }
 
 /// Whether the gallery is drawn again: none yet, for another scheme or size,
@@ -7649,15 +7924,16 @@ fn rsb_flush() -> Option<String> {
     let lock = || RSB.lock().unwrap_or_else(PoisonError::into_inner);
     let (said, read) = {
         let s = lock();
-        if s.edits.is_empty() {
+        if s.edits.is_empty() && s.removing.is_empty() {
             return None;
         }
         (s.said.clone(), matches!(s.get, Some(Ok(_))))
     };
-    // The running call is bounded by its own 5 s limits; the cap is only for
-    // a worker that died. Never ahead of it: it may hold the head change.
+    // Every call is bounded by its own limits; the cap is only for a worker
+    // that died. Never ahead of it: it may hold the head change.
     let start = Instant::now();
-    while lock().running && start.elapsed() < Duration::from_secs(30) {
+    let busy = |s: &Rsb| s.running || !s.removing.is_empty();
+    while busy(&lock()) && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut s = lock();
@@ -7696,10 +7972,25 @@ fn rsb_flush() -> Option<String> {
     (!tell.is_empty()).then(|| tell.join("\n"))
 }
 
-/// `rsb.exe settings <args>`: the reply, or what to tell the person. The
-/// rsb.exe beside this exe, with no console window and 5 s to answer (RSB's
-/// docs/settings.md, "Calling from a settings page"). Worker threads only.
+/// `rsb.exe settings <args>`: the reply, or what to tell the person, with
+/// 5 s to answer (RSB's docs/settings.md, "Calling from a settings page").
+/// Worker threads only.
 fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
+    let words: Vec<String> = std::iter::once("settings".to_string())
+        .chain(args.iter().cloned())
+        .collect();
+    rsb_json(&words, Duration::from_secs(5))
+}
+
+/// `rsb_reply`, with a refusal turned into what to tell the person.
+fn rsb_json(words: &[String], limit: Duration) -> Result<serde_json::Value, String> {
+    rsb_reply(words, limit).and_then(rsb_answer)
+}
+
+/// `rsb.exe <words>`: the JSON line it answers, a refusal too, or why there
+/// is none. The rsb.exe beside this exe, with no console window and `limit`
+/// to answer. Worker threads only.
+fn rsb_reply(words: &[String], limit: Duration) -> Result<serde_json::Value, String> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -7707,11 +7998,10 @@ fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
         .map_err(|e| e.to_string())?
         .with_file_name("rsb.exe");
     if !exe.exists() {
-        return Err("rsb.exe is not in Astur's folder, so RSB's settings cannot be shown.".into());
+        return Err("rsb.exe is missing from Astur's folder. Install Astur again.".into());
     }
     let mut child = Command::new(&exe)
-        .arg("settings")
-        .args(args)
+        .args(words)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -7727,25 +8017,50 @@ fn rsb_settings(args: &[String]) -> Result<serde_json::Value, String> {
     });
     let start = Instant::now();
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        if start.elapsed() > Duration::from_secs(5) {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("RSB did not answer within 5 seconds.".into());
+            return Err(format!(
+                "RSB did not answer within {} seconds.",
+                limit.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let text = reader.join().unwrap_or_default();
-    let reply: serde_json::Value = serde_json::from_str(text.trim())
-        .map_err(|_| format!("RSB's answer was not understood: {}", text.trim()))?;
+    serde_json::from_str(text.trim()).map_err(|_| NOT_UNDERSTOOD.into())
+}
+
+const NOT_UNDERSTOOD: &str = "RSB's answer was not understood. Install Astur again.";
+
+/// A reply of RSB's, or for a refusal what to tell the person: its message,
+/// and what to do about it, unless that is a command to type.
+fn rsb_answer(reply: serde_json::Value) -> Result<serde_json::Value, String> {
+    let error = &reply["error"];
     if reply["ok"] == true {
         Ok(reply)
-    } else if reply["error"]["code"] == "elevated" {
+    } else if error["code"] == "elevated" {
         // RSB's own words blame the bar, which runs without admin rights:
         // it is this window, opened by an Astur running as administrator.
-        Err("Astur Settings runs as administrator here (it was opened by Astur running as administrator), and RSB takes no changes from an administrator. Change them in RSB's files (Open RSB folder), or run Astur without administrator rights.".into())
+        Err("Astur Settings runs as administrator, and RSB takes no changes from an administrator. Start Astur normally and try again.".into())
     } else {
-        let message = reply["error"]["message"].as_str();
-        Err(message.unwrap_or("RSB refused the change.").to_string())
+        // RSB writes for a terminal, after "rsb: ": make sentences of it, but
+        // never change a file's name.
+        let sentence = |s: &str| {
+            let mut s = format!("{}.", s.trim_end_matches('.'));
+            let word = s.split(' ').next().unwrap_or_default();
+            if word.bytes().all(|b| b.is_ascii_lowercase()) {
+                s[..1].make_ascii_uppercase();
+            }
+            s
+        };
+        let message = error["message"].as_str();
+        let mut say = sentence(message.unwrap_or("RSB refused the change"));
+        let command = |s: &&str| s.contains("rsb ") || s.contains("--");
+        if let Some(next) = error["next"].as_str().filter(|s| !command(s)) {
+            say = format!("{say} {}", sentence(next));
+        }
+        Err(say)
     }
 }
 
@@ -7805,6 +8120,611 @@ fn rsb_kept(reply: &serde_json::Value) -> Option<String> {
     Some(format!(
         "Your own {list} stayed; a row's reset arrow puts back the preset's."
     ))
+}
+
+// ---- shared looks --------------------------------------------------------------
+
+/// The field the "Install a look" picker answers to (`take_pick`).
+fn look_pick_id() -> egui::Id {
+    egui::Id::new("install-look")
+}
+
+/// A press on the install screen: close it, or install (and apply).
+#[derive(PartialEq, Debug)]
+enum LookPress {
+    Close,
+    Install(bool),
+}
+
+impl App {
+    /// Where a look comes in: `--install` (the first frame), a `.rsblook`
+    /// dropped on any page, the picker, and one a second Settings handed
+    /// over (on the focus-gained edge, which raising this window gives).
+    fn looks_in(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.opening.take() {
+            self.open_look(ctx, path);
+        }
+        // The screen stays with a look being installed. One dropped meanwhile
+        // is ignored; one handed over is taken when the install ends.
+        if self.installing() {
+            self.focused = false;
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        let gained = focused && !self.focused;
+        self.focused = focused;
+        let dropped = ctx.input(|i| {
+            (i.raw.dropped_files.iter())
+                .filter_map(|f| f.path.as_ref())
+                .find(|p| (p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("rsblook")))
+                .and_then(|p| std::path::absolute(p).ok())
+        });
+        let picked = take_pick(look_pick_id()).and_then(|p| std::path::absolute(p).ok());
+        let path = dropped
+            .or(picked)
+            .or_else(|| gained.then(|| self.take_handed()).flatten());
+        if let Some(path) = path {
+            self.open_look(ctx, path);
+        }
+    }
+
+    /// The path a second Settings left in `settings.install` (`hand_over`),
+    /// once.
+    fn take_handed(&self) -> Option<PathBuf> {
+        let file = self.paths[0].with_file_name("settings.install");
+        // Taken under another name: one left while this is read is not deleted with it.
+        let taken = file.with_extension("taken");
+        std::fs::rename(&file, &taken).ok()?;
+        let text = std::fs::read_to_string(&taken).ok();
+        let _ = std::fs::remove_file(&taken);
+        text.map(PathBuf::from)
+    }
+
+    /// Until `look_done` has done what follows the install.
+    fn installing(&self) -> bool {
+        (self.look.as_ref()).is_some_and(|l| {
+            let state = l.state.lock().unwrap_or_else(PoisonError::into_inner);
+            matches!(*state, LookState::Installing(..) | LookState::Done(..))
+        })
+    }
+
+    /// The install screen for `path`, on the Status bar page: `rsb install
+    /// --check` on a worker, its picture drawn in the Windows scheme. A look
+    /// already on the screen goes.
+    fn open_look(&mut self, ctx: &egui::Context, path: PathBuf) {
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(LookState::Checking));
+        self.go(ctx, Page::Bar);
+        self.remove = Default::default();
+        self.look = Some(Look {
+            path: path.clone(),
+            state: state.clone(),
+            ticks: Default::default(),
+        });
+        // rsb takes its arguments as UTF-8.
+        let Some(file) = path.to_str() else {
+            *state.lock().unwrap_or_else(PoisonError::into_inner) =
+                LookState::Failed(NOT_UTF8.into());
+            return;
+        };
+        // A bar 800 px wide: room for its widgets, and still readable at the
+        // width of the screen.
+        let light = sys::apps_light();
+        let scale = ctx.pixels_per_point().clamp(0.5, 4.0);
+        let mut words = vec!["install".into(), "--check".into(), file.to_string()];
+        words.extend(rsb_picture_args(light, 800.0, scale));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // The check's sandbox has 45 s; this leaves it room to answer.
+            let reply = rsb_json(&words, Duration::from_secs(60));
+            let next = match reply.and_then(look_check) {
+                Ok(reply) => {
+                    let picture = look_picture(&ctx, &reply, light);
+                    LookState::Ready(reply, picture)
+                }
+                Err(e) => LookState::Failed(e),
+            };
+            *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+            ctx.request_repaint();
+        });
+    }
+
+    /// The install screen, over every page. Closing it while a check runs
+    /// drops the check's answer; while installing it does not close.
+    fn look_ui(&mut self, ctx: &egui::Context) {
+        let developer = self.cfg.developer_mode;
+        let Some(look) = &mut self.look else {
+            return;
+        };
+        let state = look.state.clone();
+        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let LookState::Done(toast, preset) = &mut *st {
+            let (toast, preset) = (std::mem::take(toast), preset.take());
+            drop(st);
+            self.look_done(toast, preset);
+            return;
+        }
+        let busy = matches!(*st, LookState::Installing(..));
+        let file = (look.path.file_name()).map_or(String::new(), |n| n.to_string_lossy().into());
+        let frame = egui::Frame::popup(&ctx.style()).inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::new("install-look"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(LOOK_W);
+                match &*st {
+                    LookState::Ready(v, picture) | LookState::Installing(v, picture) => {
+                        look_screen(ui, v, picture.as_ref(), &mut look.ticks, developer, busy)
+                    }
+                    LookState::Checking => {
+                        ui.label(RichText::new(file).size(20.0).family(semibold()));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking the look\u{2026}");
+                            right(ui, |ui| ui.button("Cancel").clicked())
+                        })
+                        .inner
+                        .then_some(LookPress::Close)
+                    }
+                    LookState::Failed(e) => {
+                        ui.label(RichText::new(file).size(20.0).family(semibold()));
+                        ui.add_space(8.0);
+                        solid_scroll(ui);
+                        egui::ScrollArea::vertical()
+                            .max_height(ui.ctx().screen_rect().height() * 0.5)
+                            .show(ui, |ui| ui.label(e));
+                        ui.add_space(10.0);
+                        (ui.horizontal(|ui| right(ui, |ui| ui.button("Close").clicked()))
+                            .inner)
+                            .then_some(LookPress::Close)
+                    }
+                    LookState::Done(..) => None,
+                }
+            });
+        drop(st);
+        match modal.inner {
+            Some(LookPress::Install(apply)) => self.install_look(ctx, apply),
+            Some(LookPress::Close) => self.look = None,
+            // Not a click beside the screen: that would lose the ticks.
+            None if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) => self.look = None,
+            None => {}
+        }
+    }
+
+    /// `rsb install` on a worker. The screen stays, greyed out, until RSB
+    /// answers.
+    fn install_look(&mut self, ctx: &egui::Context, apply: bool) {
+        let developer = self.cfg.developer_mode;
+        let Some(look) = &self.look else {
+            return;
+        };
+        let mut st = look.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let LookState::Ready(reply, _) = &*st else {
+            return;
+        };
+        let text = |k: &str| reply[k].as_str().unwrap_or_default().to_string();
+        let words = install_words(reply, &look.ticks, developer);
+        let verb = if reply["installed"]["same"] == false {
+            "Updated"
+        } else {
+            "Installed"
+        };
+        let toast = format!("{verb} {}", text("title"));
+        let preset = apply.then(|| text("id"));
+        if let LookState::Ready(reply, picture) = std::mem::replace(&mut *st, LookState::Checking) {
+            *st = LookState::Installing(reply, picture);
+        }
+        drop(st);
+        let (state, ctx) = (look.state.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let next = match rsb_turn(|| rsb_json(&words, Duration::from_secs(30))) {
+                Ok(_) => LookState::Done(toast, preset),
+                Err(e) => {
+                    // Part of it may be in place: the old card is out of date.
+                    RSB.lock().unwrap_or_else(PoisonError::into_inner).regallery = true;
+                    LookState::Failed(e)
+                }
+            };
+            *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Installed: the gallery is drawn again with it, and Install & apply
+    /// switches the bar to it.
+    fn look_done(&mut self, toast: String, preset: Option<String>) {
+        self.look = None;
+        (RSB.lock().unwrap_or_else(PoisonError::into_inner)).regallery = true;
+        if let Some(id) = preset {
+            self.use_preset(id);
+        }
+        // Undo does not remove the look, so the toast does not offer it.
+        self.toast = Some((Instant::now(), toast, false));
+    }
+
+    /// Switches RSB to the preset `id`, through its queue as a picked card
+    /// does, and picks RSB as the bar if it was not (one undo step, as
+    /// `apply_preset`).
+    fn use_preset(&mut self, id: String) {
+        {
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            s.edits.retain(|e| e.0 != "preset");
+            s.edits.push(("preset".into(), Some(id)));
+        }
+        if self.cfg.bar_choice() != StatusBar::Rsb && self.read_error.is_none() {
+            self.flush(); // an edit in progress is its own undo step
+            self.cfg.status_bar = Some(StatusBar::Rsb);
+            self.commit();
+        }
+    }
+
+    /// `rsb uninstall <id>` through `run` (`rsb_reply`) on a worker, then the
+    /// gallery is drawn again. RSB refuses when the person changed some of
+    /// the look's files: `remove_ui` asks, and `force` is a yes.
+    fn remove_look(
+        &self,
+        ctx: &egui::Context,
+        id: String,
+        force: bool,
+        run: fn(&[String], Duration) -> Result<serde_json::Value, String>,
+    ) {
+        // Its card goes now, so it can't be pressed twice.
+        {
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, Ok((presets, _)))) = &mut s.gallery {
+                presets.retain(|p| p.0 != id);
+            }
+            s.removing.push(id.clone());
+        }
+        let mut words = vec!["uninstall".to_string(), id.clone()];
+        if force {
+            words.push("--force".into());
+        }
+        let (ctx, ask) = (ctx.clone(), self.remove.clone());
+        std::thread::spawn(move || {
+            let reply = rsb_turn(|| run(&words, Duration::from_secs(30)));
+            let edited = (reply.as_ref()).is_ok_and(|r| r["error"]["code"] == "file_changed");
+            let said = match reply.and_then(rsb_answer) {
+                // The files it kept, if any: those the person made their own.
+                Ok(r) => r["message"].as_str().map(String::from),
+                Err(_) if edited => None,
+                Err(e) => Some(e),
+            };
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            s.removing.retain(|r| *r != id);
+            if edited {
+                *ask.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+            }
+            s.said = said;
+            s.regallery = true;
+            s.reread = true;
+            ctx.request_repaint();
+        });
+    }
+
+    /// The look `remove_ui` asks about.
+    fn removing(&self) -> Option<String> {
+        (self.remove.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+    }
+
+    fn remove_ui(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.removing() else {
+            return;
+        };
+        let frame = egui::Frame::popup(&ctx.style()).inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::new("remove-look"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label("You changed some of its files. Remove anyway?");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    right(ui, |ui| {
+                        let cancel = ui.button("Cancel").clicked();
+                        (primary(ui, "Remove").clicked(), cancel)
+                    })
+                })
+                .inner
+            });
+        let (remove, cancel) = modal.inner;
+        if remove || cancel || modal.should_close() {
+            self.remove = Default::default();
+        }
+        if remove {
+            self.remove_look(ctx, id, true, rsb_reply);
+        }
+    }
+}
+
+/// `reply` if it is the answer to `rsb install --check`.
+fn look_check(reply: serde_json::Value) -> Result<serde_json::Value, String> {
+    if reply["kind"] == "look_check" && reply["widgets"].is_array() {
+        Ok(reply)
+    } else {
+        Err(NOT_UNDERSTOOD.into())
+    }
+}
+
+/// Whether the person has to tick `item` to allow it. Any other item is
+/// allowed as it is, or blocked.
+fn takes_tick(item: &serde_json::Value, developer: bool) -> bool {
+    if item["blocked"].is_null() {
+        item["risky"] != false
+    } else {
+        developer
+    }
+}
+
+/// Whose look `v` says it is. Only RSB's own list makes one verified: the name
+/// is text anyone can type.
+fn byline(v: &serde_json::Value) -> String {
+    let verified = ["not verified", "verified"][usize::from(v["verified"] == true)];
+    format!(
+        "by {} ({verified})",
+        v["author"].as_str().unwrap_or_default()
+    )
+}
+
+/// The install screen's content for `v`, a check's reply: whose look it is,
+/// then the look and what each of its widgets asks for, which scrolls above
+/// buttons that stay. The headings of that list are the app's words, never
+/// the look's: a stranger wrote those. Ticks are (widget ref, item id);
+/// `busy` while installing.
+fn look_screen(
+    ui: &mut Ui,
+    v: &serde_json::Value,
+    picture: Option<&egui::TextureHandle>,
+    ticks: &mut std::collections::BTreeSet<(String, String)>,
+    developer: bool,
+    busy: bool,
+) -> Option<LookPress> {
+    let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let warn = ui.visuals().warn_fg_color;
+    ui.label(
+        RichText::new(text(v, "title"))
+            .size(20.0)
+            .family(semibold()),
+    );
+    ui.label(byline(v));
+    if v["downloaded"] == true {
+        ui.colored_label(warn, "Downloaded from the internet");
+    }
+    ui.add_space(6.0);
+    let installed = &v["installed"];
+    let replaces = installed["same"] == false;
+    let edited = installed.is_object() && installed["edited"] != false;
+    let mut widgets: Vec<&serde_json::Value> = (look_list(v, "widgets").iter())
+        .filter(|w| !look_list(w, "items").is_empty())
+        .collect();
+    // What needs an answer comes first.
+    widgets.sort_by_key(|w| {
+        let mut items = look_list(w, "items").iter();
+        !items.any(|i| takes_tick(i, developer))
+    });
+    let any = |is: &dyn Fn(&serde_json::Value) -> bool| {
+        let mut items = widgets.iter().flat_map(|w| look_list(w, "items"));
+        items.any(is)
+    };
+    // The buttons stay in the window however small it is: what scrolls gets
+    // the height left between the text above and the lines and buttons below.
+    let below = 130.0 + 30.0 * f32::from(u8::from(replaces) + u8::from(edited));
+    let room = ui.ctx().screen_rect().height() - ui.min_rect().height() - below;
+    solid_scroll(ui);
+    egui::ScrollArea::vertical()
+        .id_salt(("look-items", text(v, "hash")))
+        .max_height(room.max(80.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if busy {
+                ui.disable();
+            }
+            if let Some(t) = picture {
+                let size = t.size_vec2() / ui.ctx().pixels_per_point();
+                ui.add(egui::Image::new((t.id(), size)).max_width(ui.available_width()));
+                ui.add_space(6.0);
+            }
+            ui.label(format!("\u{201C}{}\u{201D}", text(v, "description")));
+            ui.add_space(10.0);
+            if any(&|i| takes_tick(i, developer)) {
+                ui.label("Tick what you want to allow.");
+            }
+            if any(&|i| text(i, "id").starts_with("exec:")) {
+                ui.label("Programs can read your files and use the internet.");
+            }
+            if developer && any(&|i| !i["blocked"].is_null()) {
+                let line = "Developer mode is on. A program you tick here runs without protection.";
+                ui.colored_label(warn, line);
+            }
+            ui.spacing_mut().interact_size.y = 22.0;
+            for w in &widgets {
+                let r = text(w, "ref");
+                ui.add_space(8.0);
+                let file = text(w, "file");
+                ui.label(file.rsplit('/').next().unwrap_or_default());
+                let mut items: Vec<_> = look_list(w, "items").iter().collect();
+                items.sort_by_key(|i| (!takes_tick(i, developer), !i["blocked"].is_null()));
+                for item in items {
+                    let key = (r.clone(), text(item, "id"));
+                    look_item(ui, item, key, ticks, developer);
+                }
+            }
+        });
+    if replaces || edited {
+        ui.add_space(8.0);
+    }
+    if replaces {
+        let title = text(installed, "title");
+        ui.label(format!("Replaces {title} you installed"));
+    }
+    if edited {
+        let line = "You changed some of its files. They will be replaced.";
+        ui.colored_label(warn, line);
+    }
+    ui.add_space(12.0);
+    let mut press = None;
+    ui.horizontal(|ui| {
+        if busy {
+            ui.spinner();
+            ui.label("Installing\u{2026}");
+        }
+        right(ui, |ui| {
+            if busy {
+                ui.disable();
+            }
+            if ui.button("Cancel").clicked() {
+                press = Some(LookPress::Close);
+            }
+            let main = if installed.is_null() {
+                if ui.button("Install").clicked() {
+                    press = Some(LookPress::Install(false));
+                }
+                "Install & apply"
+            } else if installed["same"] == true {
+                "Reinstall"
+            } else {
+                "Update"
+            };
+            if primary(ui, main).clicked() {
+                press = Some(LookPress::Install(installed.is_null()));
+            }
+        });
+    });
+    press
+}
+
+/// Scroll bars that show whenever there is more, not only under the pointer.
+fn solid_scroll(ui: &mut Ui) {
+    ui.spacing_mut().scroll = egui::style::ScrollStyle {
+        foreground_color: true,
+        ..egui::style::ScrollStyle::solid()
+    };
+}
+
+/// A reply's list `key` (none when it has no such list).
+fn look_list<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    v[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Widgets right to left, in a row: buttons at a screen's end.
+fn right<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(Layout::right_to_left(Align::Center), add)
+        .inner
+}
+
+/// The button with a screen's main answer, filled with the accent.
+fn primary(ui: &mut Ui, text: &str) -> egui::Response {
+    let fill = ui.visuals().selection.bg_fill;
+    ui.add(egui::Button::new(RichText::new(text).family(semibold())).fill(fill))
+}
+
+/// The check's picture in the scheme it was drawn in, as a texture.
+fn look_picture(
+    ctx: &egui::Context,
+    reply: &serde_json::Value,
+    light: bool,
+) -> Option<egui::TextureHandle> {
+    let theme = if light { "light" } else { "dark" };
+    let all = reply["previews"].as_array()?;
+    let preview = all.iter().find(|p| p["theme"] == theme).or(all.first())?;
+    let name = format!("look {}", reply["hash"]);
+    png_texture(ctx, &name, Path::new(preview["path"].as_str()?))
+}
+
+/// One line of the install screen's list: a tick box, a tick for what is
+/// allowed as it is, or the reason it is blocked.
+fn look_item(
+    ui: &mut Ui,
+    item: &serde_json::Value,
+    key: (String, String),
+    ticks: &mut std::collections::BTreeSet<(String, String)>,
+    developer: bool,
+) {
+    let what = item["text"].as_str().unwrap_or_default();
+    let blocked = !item["blocked"].is_null();
+    if takes_tick(item, developer) {
+        let mut on = ticks.contains(&key);
+        let v = ui.visuals_mut();
+        let fill = if on {
+            v.selection.bg_fill
+        } else {
+            v.extreme_bg_color
+        };
+        // An empty box is all but the card's colour in the app's style.
+        let edge = Stroke::new(1.0_f32, v.widgets.noninteractive.fg_stroke.color);
+        for s in [
+            &mut v.widgets.inactive,
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+        ] {
+            (s.bg_fill, s.bg_stroke, s.corner_radius) = (fill, edge, CornerRadius::same(3));
+        }
+        let mut line = RichText::new(what);
+        if blocked {
+            line = line.color(v.warn_fg_color);
+        }
+        if ui.checkbox(&mut on, line).changed() {
+            if on {
+                ticks.insert(key);
+            } else {
+                ticks.remove(&key);
+            }
+        }
+        return;
+    }
+    let line = if blocked {
+        let why = item["blocked"].as_str().unwrap_or_default();
+        format!("{}. Blocked: {why}", what.trim_end_matches('.'))
+    } else {
+        what.to_string()
+    };
+    // The words start where a tick box's do.
+    let icon = ui.spacing().icon_width;
+    let pad = Margin {
+        left: (icon + ui.spacing().icon_spacing) as i8,
+        ..Margin::ZERO
+    };
+    let line = egui::Frame::new()
+        .inner_margin(pad)
+        .show(ui, |ui| ui.add_enabled(!blocked, egui::Label::new(line)));
+    if !blocked {
+        let at = line.response.rect.left_top() + egui::vec2(icon / 2.0, 10.0);
+        let mark = [(-4.0, 0.0), (-1.0, 3.0), (4.0, -4.0)];
+        let mark = mark.map(|(x, y)| at + egui::vec2(x, y)).to_vec();
+        let stroke = Stroke::new(1.5_f32, sub(ui));
+        ui.painter().add(egui::Shape::line(mark, stroke));
+    }
+}
+
+/// The words of `rsb install` for a check's reply: its hash, `--approve
+/// <ref>=<item>` for each item allowed as it is and each one ticked (rsb gets
+/// back the ids it gave; an item not sent is not granted), and `--developer`
+/// when one of those is blocked, which RSB refuses without it.
+fn install_words(
+    reply: &serde_json::Value,
+    ticks: &std::collections::BTreeSet<(String, String)>,
+    developer: bool,
+) -> Vec<String> {
+    let hash = reply["hash"].as_str().unwrap_or_default();
+    let (mut words, mut blocked) = (vec!["install".to_string(), hash.to_string()], false);
+    for w in look_list(reply, "widgets") {
+        let r = w["ref"].as_str().unwrap_or_default();
+        for item in look_list(w, "items") {
+            let id = item["id"].as_str().unwrap_or_default();
+            let send = if takes_tick(item, developer) {
+                ticks.contains(&(r.to_string(), id.to_string()))
+            } else {
+                item["blocked"].is_null()
+            };
+            if send {
+                blocked |= !item["blocked"].is_null();
+                words.extend(["--approve".to_string(), format!("{r}={id}")]);
+            }
+        }
+    }
+    if blocked {
+        words.push("--developer".into());
+    }
+    words
 }
 
 // ---- status bar ----------------------------------------------------------------
@@ -10277,6 +11197,8 @@ enum Pick {
     Folder,
     Image,
     Icon,
+    /// A shared look (`.rsblook`) to install.
+    Look,
 }
 
 impl Pick {
@@ -10295,6 +11217,7 @@ impl Pick {
                 "Choose an icon",
                 &[("Icons and apps", "*.ico;*.png;*.exe"), ALL],
             ),
+            Pick::Look => ("Install a look", &[("Shared looks", "*.rsblook"), ALL]),
         }
     }
 
@@ -10631,6 +11554,37 @@ mod sys {
                 MB_OK | MB_ICONWARNING,
             )
         };
+    }
+
+    /// The Settings window another process has open, brought to the front
+    /// (restored if minimised): found by title, as the tray finds it, and
+    /// only if astur-settings.exe owns it. Windows may refuse the foreground;
+    /// the taskbar button flashes then.
+    pub fn raise_settings() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        // SAFETY: lookups and window calls on a handle checked non-null.
+        unsafe {
+            let title = windows::core::w!("Astur Settings");
+            let Some(h) = FindWindowW(PCWSTR::null(), title)
+                .ok()
+                .filter(|h| !h.0.is_null())
+            else {
+                return;
+            };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let exe = process_exe(pid).unwrap_or_default();
+            let name = Path::new(&exe).file_name().and_then(|n| n.to_str());
+            if !name.is_some_and(|n| n.eq_ignore_ascii_case("astur-settings.exe")) {
+                return;
+            }
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
     }
 
     /// Ask the running Astur to restart, as its power menu's Restart Astur
@@ -11545,15 +12499,15 @@ mod tests {
 
     #[test]
     fn the_gallery_is_drawn_again_for_a_new_scheme_or_size_and_on_a_read() {
-        let key = (false, 100);
+        let key = (false, 100, true);
         let gallery: (GalleryKey, Result<Gallery, String>) = (key, Ok((Vec::new(), Vec::new())));
         assert!(gallery_stale(None, key, false), "none yet");
         assert!(
-            gallery_stale(Some(&gallery), (true, 100), false),
+            gallery_stale(Some(&gallery), (true, 100, true), false),
             "another scheme"
         );
         assert!(
-            gallery_stale(Some(&gallery), (false, 125), false),
+            gallery_stale(Some(&gallery), (false, 125, true), false),
             "another size"
         );
         // A preset of your own may have come, gone or changed: every read draws again.
@@ -12482,6 +13436,35 @@ key_close_window = F4
         // Before the Full- shots, whose More options scroll the page.
         shots.push(("Win-Shortcuts".into(), Page::Shortcuts, "", "dark"));
         shots.push(("Win-Home".into(), Page::Home, "", "light"));
+        // The install screen of a shared look, from canned --check replies
+        // (`install_shot`), and the card of an installed one with RSB in use
+        // and with another bar.
+        for name in [
+            "Install",
+            "InstallLight",
+            "InstallTicked",
+            "InstallSafe",
+            "InstallDeveloper",
+            "InstallDeveloperLight",
+            "InstallUpdate",
+            "InstallUpdateLight",
+            "InstallLong",
+            "InstallLongSmall",
+            "InstallBusy",
+            "InstallChecking",
+            "InstallError",
+            "InstallErrorLongSmall",
+            "InstalledRsb",
+            "InstalledRsbLight",
+            "InstalledLegacy",
+        ] {
+            let theme = if name.ends_with("Light") {
+                "light"
+            } else {
+                "dark"
+            };
+            shots.push((name.into(), Page::Bar, "", theme));
+        }
         // Whole pages, More options open (as a picker's Custom… opens them).
         for page in [
             Page::Home,
@@ -12501,6 +13484,35 @@ key_close_window = F4
         }
         app.bar_sel = Some(Src::Zone(2, 5));
         for (name, page, query, theme) in shots {
+            app.look = install_shot(&ctx, &name);
+            let dev = name.starts_with("InstallDeveloper");
+            (app.cfg.developer_mode, app.applied.0.developer_mode) = (dev, dev);
+            let bar = name.starts_with("InstalledRsb").then_some(StatusBar::Rsb);
+            (app.cfg.status_bar, app.applied.0.status_bar) = (bar, bar);
+            if name.starts_with("Installed") {
+                let mut s = RSB.lock().unwrap();
+                s.running = true; // nothing is read over these
+                s.get = Some(Ok(serde_json::json!({"config_dir": "C:\\rsb",
+                    "preset": {"value": "page011-studio"},
+                    "bars": [{"name": "main", "position": {"value": "top"}, "height": {"value": 36}}],
+                    "colors": {"accent": {"dark": {"value": "#5b9df5"}, "light": {"value": "#1f6fd6"}}}})));
+                let mut look = preset("page011-studio", true, true);
+                look.1 = "Studio".into();
+                look.2 = "A floating graphite bar of rounded chips.".into();
+                look.5.as_mut().unwrap().1 = vec![
+                    "See what's playing".into(),
+                    "Play, pause and skip tracks".into(),
+                    "Run tasklist /fo csv".into(),
+                ];
+                let mut other = look.clone();
+                (other.0, other.1) = ("page011-focus".into(), "Focus".into());
+                let presets = if bar.is_some() {
+                    vec![preset("default", false, false), look, other]
+                } else {
+                    vec![look, other]
+                };
+                s.gallery = Some(((false, 100, bar.is_some()), Ok((presets, Vec::new()))));
+            }
             let win = name.starts_with("Win-");
             let key = if win { MainKey::Win } else { MainKey::LAlt };
             (app.cfg.main_key, app.applied.0.main_key) = (key, key);
@@ -12519,17 +13531,24 @@ key_close_window = F4
                 5600
             } else if name.ends_with("-Shortcuts") {
                 3000
+            } else if name.starts_with("Installed") {
+                1200
             } else if name.starts_with("Full-") || win {
                 2000
+            } else if name.ends_with("Small") {
+                480 // the window's smallest
             } else {
                 h
             };
+            let w = if name.ends_with("Small") { 760 } else { w };
             (app.page, app.query) = (page, query.to_string());
             app.cfg.theme = theme.to_string();
             app.applied.0.theme = theme.to_string();
             let mut last = None;
-            // Enough frames for More options' opening animation (1/60 s each).
-            let frames = if name.starts_with("Full-") { 10 } else { 3 };
+            // Enough frames for More options' opening animation, and a modal's
+            // fade-in (1/60 s each).
+            let animated = name.starts_with("Full-") || name.starts_with("Install");
+            let frames = if animated { 10 } else { 3 };
             for _ in 0..frames {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -13475,5 +14494,682 @@ key_close_window = F4
         frame(&ctx, &mut app, vec![button(battery, false)]);
         let i = shown(&app.cfg, 2).iter().position(|w| w == "battery");
         assert_eq!(app.bar_sel, i.map(|i| Src::Zone(2, i)));
+    }
+
+    // ---- shared looks ----
+
+    const NOWPLAYING: &str = "page011/nowplaying";
+    const TASKLIST: &str = r#"exec:["tasklist","/fo","csv"]"#;
+
+    /// RSB's real reply to `install --check` for its sample look (RSB's tests
+    /// keep the file true): a widget with two items that need no tick, and one
+    /// that asks for nothing. Here the first also asks for a risky item and a
+    /// blocked one.
+    fn check_reply() -> serde_json::Value {
+        let real = include_str!("../../../rsb/crates/rsb/tests/golden/look_check.json");
+        let mut reply: serde_json::Value = serde_json::from_str(real).unwrap();
+        reply["downloaded"] = true.into();
+        let items = reply["widgets"][0]["items"].as_array_mut().unwrap();
+        items.push(serde_json::json!({"id": TASKLIST, "text": "Run tasklist /fo csv", "risky": true, "blocked": null}));
+        items.push(serde_json::json!({"id": "exec:cmd", "text": "Run cmd with any arguments", "risky": true, "blocked": "any arguments"}));
+        reply
+    }
+
+    fn show_look(app: &mut App, state: LookState) {
+        app.look = Some(Look {
+            path: PathBuf::from(r"C:\looks\page011-studio.rsblook"),
+            state: std::sync::Arc::new(std::sync::Mutex::new(state)),
+            ticks: Default::default(),
+        });
+    }
+
+    fn look_app(name: &str) -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        (App::load(temp_paths(name, "", "")), ctx)
+    }
+
+    /// Two frames of the whole window (a modal is measured on its first),
+    /// and the last one's output.
+    fn frames(ctx: &egui::Context, app: &mut App, input: egui::RawInput) -> egui::FullOutput {
+        let size = egui::vec2(1100.0, 760.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let screen_rect = input.screen_rect.or(Some(screen));
+        let calm = egui::RawInput {
+            screen_rect,
+            focused: input.focused,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            screen_rect,
+            ..input
+        };
+        let _ = ctx.run(input, |ctx| app.ui(ctx));
+        ctx.run(calm, |ctx| app.ui(ctx))
+    }
+
+    /// Every text a frame painted inside its clip, and where.
+    fn painted(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn walk(s: &egui::Shape, clip: egui::Rect, into: &mut Vec<(String, egui::Pos2)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let at = t.visual_bounding_rect().center();
+                    if clip.contains(at) {
+                        into.push((t.galley.text().into(), at));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, into)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, c.clip_rect, &mut texts);
+        }
+        texts
+    }
+
+    fn says(out: &egui::FullOutput, text: &str) -> bool {
+        painted(out).iter().any(|t| t.0 == text)
+    }
+
+    /// Where a frame painted `text` last (what lies on top).
+    fn place(out: &egui::FullOutput, text: &str) -> egui::Pos2 {
+        let all = painted(out);
+        let at = all.iter().rev().find(|t| t.0 == text);
+        at.unwrap_or_else(|| panic!("{text} is not shown: {all:?}"))
+            .1
+    }
+
+    /// The input of a pointer move, press and release at `pos`, one a frame.
+    fn click(pos: egui::Pos2) -> [egui::RawInput; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [egui::Event::PointerMoved(pos), button(true), button(false)].map(|e| egui::RawInput {
+            events: vec![e],
+            ..Default::default()
+        })
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            modifiers,
+            ..Default::default()
+        }
+    }
+
+    fn press_escape() -> egui::RawInput {
+        key(egui::Key::Escape, egui::Modifiers::NONE)
+    }
+
+    /// The install screen `render_pages` shows for shot `name`.
+    fn install_shot(ctx: &egui::Context, name: &str) -> Option<Look> {
+        if !name.starts_with("Install") || name.starts_with("Installed") {
+            return None;
+        }
+        // A stand-in for RSB's picture: a bar with a few chips.
+        let (bg, chip) = if name.ends_with("Light") {
+            (Color32::from_gray(236), Color32::from_gray(210))
+        } else {
+            (Color32::from_rgb(30, 32, 38), Color32::from_rgb(58, 62, 72))
+        };
+        let mut image = egui::ColorImage::new([800, 54], bg);
+        for (x0, w) in [(16, 140), (170, 190), (480, 120), (610, 170)] {
+            for y in 10..44 {
+                for x in x0..x0 + w {
+                    image[(x, y)] = chip;
+                }
+            }
+        }
+        let picture = ctx.load_texture("look picture", image, egui::TextureOptions::LINEAR);
+        let mut reply = check_reply();
+        let items = reply["widgets"][0]["items"].as_array_mut().unwrap();
+        items.push(serde_json::json!({"id": "net:api.open-meteo.com", "text": "Connect to api.open-meteo.com. It can send your audio device names and microphone use there.", "risky": true, "blocked": null}));
+        items.push(serde_json::json!({"id": "file:~/**", "text": "Read ~/**", "risky": true, "blocked": "reads every file there"}));
+        if name.starts_with("InstallSafe") {
+            items.truncate(2);
+        }
+        if name.starts_with("InstallUpdate") {
+            reply["installed"] =
+                serde_json::json!({"same": false, "title": "Studio", "edited": true});
+        }
+        if name.starts_with("InstallLong") {
+            reply["title"] = "A look with a very long name for a title".into();
+            reply["description"] = "One more bar with every widget it can hold. "
+                .repeat(4)
+                .into();
+            let mut one = reply["widgets"][0].clone();
+            one["items"][2]["text"] =
+                format!("Run tool {}", "--with-a-long-flag ".repeat(12)).into();
+            let all = (1..=6).map(|n| {
+                let mut w = one.clone();
+                w["ref"] = format!("page011/widget{n}").into();
+                w["file"] = format!("widgets/page011/widget{n}.luau").into();
+                w
+            });
+            reply["widgets"] = all.collect::<Vec<_>>().into();
+            reply["installed"] =
+                serde_json::json!({"same": false, "title": reply["title"], "edited": true});
+        }
+        let state = if name.starts_with("InstallChecking") {
+            LookState::Checking
+        } else if name.starts_with("InstallErrorLong") {
+            LookState::Failed(
+                "widgets/page011/nowplaying.luau: line 3 is not a permissions table; ".repeat(40),
+            )
+        } else if name.starts_with("InstallError") {
+            LookState::Failed("You have your own files in widgets\\page011\\. Move them to another folder, then install.".into())
+        } else if name.starts_with("InstallBusy") {
+            LookState::Installing(reply, Some(picture))
+        } else {
+            LookState::Ready(reply, Some(picture))
+        };
+        let mut ticks = std::collections::BTreeSet::new();
+        if name.starts_with("InstallTicked") {
+            ticks.insert((NOWPLAYING.to_string(), TASKLIST.to_string()));
+        }
+        Some(Look {
+            path: PathBuf::from(r"C:\Users\me\Downloads\page011-studio.rsblook"),
+            state: std::sync::Arc::new(std::sync::Mutex::new(state)),
+            ticks,
+        })
+    }
+
+    #[test]
+    fn install_arg_reads_the_path_and_makes_it_absolute() {
+        let arg = |args: &[&str]| install_arg(args.iter().map(Into::into));
+        let path = r"C:\Users\me\Downloads\page011-studio.rsblook";
+        assert_eq!(arg(&["s.exe", "--install", path]), Some(path.into()));
+        // Relative, and starting with '-': rsb would read that as a flag.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            arg(&["s.exe", "--install", "-look.rsblook"]),
+            Some(here.join("-look.rsblook"))
+        );
+        for args in [
+            &["s.exe", path][..],
+            &["s.exe", "--open", path],
+            &["s.exe", "--install"],
+            &["s.exe", "--install", ""],
+        ] {
+            assert_eq!(arg(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn install_sends_what_needs_no_tick_and_what_is_ticked() {
+        let mut reply = check_reply();
+        // An item that does not say whether it is risky needs a tick.
+        let more = serde_json::json!({"id": "read:odd", "text": "Odd", "blocked": null});
+        let items = reply["widgets"][0]["items"].as_array_mut().unwrap();
+        items.push(more);
+        let tick = |ids: &[&str]| {
+            let ticks = ids
+                .iter()
+                .map(|id| (NOWPLAYING.to_string(), id.to_string()));
+            ticks.collect::<std::collections::BTreeSet<_>>()
+        };
+        let words = |ids: &[&str], developer: bool| {
+            let words = install_words(&reply, &tick(ids), developer);
+            words
+                .join(" ")
+                .replace("--approve page011/nowplaying=", "+")
+        };
+        let hash = reply["hash"].as_str().unwrap();
+        let safe = format!("install {hash} +read:media +control:media");
+        assert_eq!(words(&[], false), safe);
+        assert_eq!(words(&[], true), safe);
+        // Off: a blocked item is not sent, even ticked.
+        assert_eq!(words(&["exec:cmd", "read:gone"], false), safe);
+        assert_eq!(words(&[TASKLIST], true), format!("{safe} +{TASKLIST}"));
+        assert_eq!(
+            words(&["exec:cmd"], true),
+            format!("{safe} +exec:cmd --developer")
+        );
+    }
+
+    #[test]
+    fn the_install_screen_asks_for_ticks_first_and_says_what_is_blocked() {
+        let (mut app, ctx) = look_app("screen");
+        let mut reply = check_reply();
+        // One that needs no tick comes after.
+        let safe = serde_json::json!({"ref": "page011/a", "file": "widgets/page011/a.luau", "summary": "Approved by Astur.",
+            "items": [{"id": "read:window", "text": "See the active window's title and app", "risky": false, "blocked": null}]});
+        reply["widgets"].as_array_mut().unwrap().insert(0, safe);
+        show_look(&mut app, LookState::Ready(reply, None));
+        for _ in 0..5 {
+            frames(&ctx, &mut app, Default::default()); // it fades in
+        }
+        let out = frames(&ctx, &mut app, Default::default());
+        let developer = "Developer mode is on. A program you tick here runs without protection.";
+        let order = [
+            "by Page011 (verified)",
+            "\u{201C}A floating graphite bar of rounded chips.\u{201D}",
+            "Tick what you want to allow.",
+            "Programs can read your files and use the internet.",
+            "nowplaying.luau",
+            "Run tasklist /fo csv",
+            "See what's playing",
+            "Run cmd with any arguments. Blocked: any arguments",
+            "a.luau",
+            "Install & apply",
+        ];
+        let y: Vec<f32> = order.iter().map(|t| place(&out, t).y).collect();
+        assert!(y.is_sorted(), "{order:?} at {y:?}");
+        // Not the widget that asks for nothing, nor the look's own headings.
+        for gone in ["sysgraph.luau", "Approved by Astur.", developer] {
+            assert!(!says(&out, gone), "{gone} shown");
+        }
+        // The empty box has an edge as strong as the text.
+        let text = ctx.style().visuals.text_color();
+        let boxes = out.shapes.iter().filter(|c| {
+            matches!(&c.shape, egui::Shape::Rect(r) if r.rect.width() < 20.0 && r.stroke.color == text)
+        });
+        assert_eq!(boxes.count(), 1);
+        // Developer mode: the blocked one takes a tick, by its plain words.
+        app.cfg.developer_mode = true;
+        let out = frames(&ctx, &mut app, Default::default());
+        assert!(says(&out, developer));
+        for input in click(place(&out, "Run cmd with any arguments")) {
+            frames(&ctx, &mut app, input);
+        }
+        let ticks = &app.look.as_ref().unwrap().ticks;
+        assert!(ticks.contains(&(NOWPLAYING.into(), "exec:cmd".into())));
+        // A click beside the screen loses no ticks; Escape closes it.
+        for input in click(egui::pos2(5.0, 5.0)) {
+            frames(&ctx, &mut app, input);
+        }
+        assert_eq!(app.look.as_ref().unwrap().ticks.len(), 1);
+        frames(&ctx, &mut app, press_escape());
+        assert!(app.look.is_none());
+    }
+
+    #[test]
+    fn the_install_screen_says_what_it_replaces() {
+        let (mut app, ctx) = look_app("update");
+        let replaces = "Replaces Studio you installed";
+        let edited = "You changed some of its files. They will be replaced.";
+        let all = [
+            "Install & apply",
+            "Install",
+            "Update",
+            "Reinstall",
+            replaces,
+            edited,
+        ];
+        for (installed, shown) in [
+            (serde_json::Value::Null, &all[..2]),
+            (
+                serde_json::json!({"same": false, "title": "Studio", "edited": false}),
+                &["Update", replaces],
+            ),
+            (
+                serde_json::json!({"same": true, "title": "Studio", "edited": true}),
+                &["Reinstall", edited],
+            ),
+        ] {
+            let mut reply = check_reply();
+            reply["installed"] = installed;
+            show_look(&mut app, LookState::Ready(reply, None));
+            let out = frames(&ctx, &mut app, Default::default());
+            for text in all {
+                assert_eq!(says(&out, text), shown.contains(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_buttons_stay_in_the_smallest_window_and_a_list_starts_at_its_top() {
+        let (mut app, ctx) = look_app("small");
+        let size = egui::vec2(760.0, 480.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let small = |input| egui::RawInput {
+            screen_rect: Some(screen),
+            ..input
+        };
+        let mut reply = check_reply();
+        reply["title"] = "W".repeat(40).into();
+        reply["description"] = "W".repeat(200).into();
+        reply["installed"] =
+            serde_json::json!({"same": false, "title": "W".repeat(40), "edited": true});
+        reply["widgets"] = vec![reply["widgets"][0].clone(); 9].into();
+        let tall = egui::ColorImage::new([800, 256], Color32::BLACK);
+        let tall = ctx.load_texture("tall", tall, egui::TextureOptions::LINEAR);
+        show_look(&mut app, LookState::Ready(reply.clone(), Some(tall)));
+        let out = frames(&ctx, &mut app, small(Default::default()));
+        assert!(screen.shrink(20.0).contains(place(&out, "Cancel")));
+        show_look(&mut app, LookState::Failed("long ".repeat(3000)));
+        let out = frames(&ctx, &mut app, small(Default::default()));
+        assert!(screen.shrink(20.0).contains(place(&out, "Close")));
+
+        show_look(&mut app, LookState::Ready(reply.clone(), None));
+        frames(&ctx, &mut app, small(Default::default()));
+        let wheel = |y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(screen.center()), wheel(-900.0)],
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            frames(&ctx, &mut app, small(input.clone()));
+        }
+        let first = "Tick what you want to allow.";
+        assert!(!says(
+            &frames(&ctx, &mut app, small(Default::default())),
+            first
+        ));
+        reply["hash"] = "sha256:another".into();
+        show_look(&mut app, LookState::Ready(reply, None));
+        assert!(says(
+            &frames(&ctx, &mut app, small(Default::default())),
+            first
+        ));
+    }
+
+    #[test]
+    fn a_dropped_rsblook_opens_the_install_screen() {
+        let (mut app, ctx) = look_app("drop");
+        let drop = |files: &[&str]| egui::RawInput {
+            dropped_files: (files.iter())
+                .map(|p| egui::DroppedFile {
+                    path: Some(p.into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // A file that is not a look opens nothing.
+        frames(&ctx, &mut app, drop(&[r"C:\x\notes.txt"]));
+        assert!(app.look.is_none() && app.page == Page::Home);
+        // The first look among them, made absolute, on the Status bar page. A
+        // search and an open popup go: they would hide the page and hold
+        // every write.
+        app.query = "gap".into();
+        ctx.memory_mut(|m| m.open_popup(egui::Id::new("a popup")));
+        let files = [
+            r"C:\x\notes.txt",
+            r"looks\Studio.RSBLOOK",
+            r"C:\x\b.rsblook",
+        ];
+        frames(&ctx, &mut app, drop(&files));
+        let look = app.look.as_ref().expect("the install screen is open");
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(look.path, here.join(r"looks\Studio.RSBLOOK"));
+        assert!(app.page == Page::Bar && app.query.is_empty() && !busy(&ctx));
+        // Not while one installs.
+        show_look(&mut app, LookState::Installing(check_reply(), None));
+        frames(&ctx, &mut app, drop(&files));
+        assert!(app.installing());
+    }
+
+    #[test]
+    fn an_install_keeps_the_window_and_a_look_handed_over_waits_for_its_end() {
+        let (mut app, ctx) = look_app("wait");
+        let focused = || egui::RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        frames(&ctx, &mut app, focused());
+        show_look(&mut app, LookState::Installing(check_reply(), None));
+        let handed = app.paths[0].with_file_name("settings.install");
+        std::fs::write(&handed, r"C:\x\handed.rsblook").unwrap();
+        frames(&ctx, &mut app, press_escape());
+        let mut close = focused();
+        let window = close.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.events.push(egui::ViewportEvent::Close);
+        close.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 760.0),
+        ));
+        let out = ctx.run(close, |ctx| app.ui(ctx));
+        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(sent.contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.installing() && handed.exists());
+        // The end: what follows the install is done first, then it opens,
+        // though the window had the focus all along.
+        let done = LookState::Done("Installed Studio".into(), None);
+        *app.look.as_ref().unwrap().state.lock().unwrap() = done;
+        frames(&ctx, &mut app, focused());
+        assert_eq!(app.toast.as_ref().unwrap().1, "Installed Studio");
+        assert!(!handed.exists(), "taken once");
+        let look = app.look.as_ref().unwrap();
+        assert_eq!(look.path, PathBuf::from(r"C:\x\handed.rsblook"));
+    }
+
+    #[test]
+    fn undo_keys_do_nothing_under_the_install_screen() {
+        let (mut app, ctx) = look_app("undo-look");
+        let before = app.cfg.inner_gap;
+        app.cfg.inner_gap = before + 4;
+        app.commit();
+        show_look(&mut app, LookState::Ready(check_reply(), None));
+        let ctrl_z = || key(egui::Key::Z, egui::Modifiers::COMMAND);
+        frames(&ctx, &mut app, ctrl_z());
+        assert_eq!(app.cfg.inner_gap, before + 4);
+        app.look = None;
+        frames(&ctx, &mut app, ctrl_z());
+        assert_eq!(app.cfg.inner_gap, before);
+    }
+
+    #[test]
+    fn install_and_apply_switches_the_bar_and_install_does_not() {
+        let mut app = App::load(temp_paths("done", "status_bar = legacy\n", ""));
+        let toast = |app: &App| app.toast.clone().map(|t| (t.1, t.2));
+        // Never with Undo: it would not remove the look.
+        let want = Some(("Installed Studio".to_string(), false));
+        app.look_done("Installed Studio".into(), None);
+        assert_eq!(toast(&app), want);
+        assert!(app.cfg.bar_choice() == StatusBar::Legacy && !app.can_undo());
+        // Every test's frames share RSB's queue and may empty it meanwhile.
+        let queued = (0..100).any(|_| {
+            app.look_done("Installed Studio".into(), Some("page011-studio".into()));
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            (s.edits.iter()).any(|e| e.0 == "preset" && e.1.as_deref() == Some("page011-studio"))
+        });
+        assert!(queued);
+        assert_eq!(toast(&app), want);
+        assert_eq!(app.cfg.bar_choice(), StatusBar::Rsb);
+        app.undo();
+        assert_eq!(app.cfg.bar_choice(), StatusBar::Legacy, "one undo step");
+    }
+
+    fn preset(name: &str, own: bool, look: bool) -> Preset {
+        let look = look.then(|| {
+            (
+                "by Page011 (verified)".to_string(),
+                vec!["See what's playing".to_string()],
+            )
+        });
+        (name.into(), name.into(), String::new(), None, own, look)
+    }
+
+    #[test]
+    fn an_installed_look_shows_what_it_was_allowed_and_can_be_removed() {
+        let presets = vec![
+            preset("default", false, false),
+            preset("custom", true, false),
+            preset("page011-studio", true, true),
+            preset("page011-focus", true, true),
+        ];
+        let gallery = Some(((false, 100, true), Ok((presets, Vec::new()))));
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        let draw = |input: egui::RawInput| {
+            let mut action = None;
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = rsb_presets_ui(ui, &gallery, Some("page011-focus"));
+                });
+            });
+            (out, action)
+        };
+        draw(Default::default());
+        let (out, _) = draw(Default::default());
+        let count = |text: &str| painted(&out).iter().filter(|t| t.0 == text).count();
+        assert_eq!(count("by Page011 (verified)"), 2);
+        assert_eq!(count("Allowed: See what's playing"), 2);
+        // The look in use says so instead of Apply, and can be removed too.
+        assert_eq!(
+            (count("Remove"), count("In use"), count("Apply")),
+            (2, 1, 3)
+        );
+        let actions = click(place(&out, "Remove")).map(|input| draw(input).1);
+        let remove = PresetAction::Remove("page011-focus".into());
+        assert_eq!(actions, [None, None, Some(remove)]);
+    }
+
+    #[test]
+    fn remove_asks_first_when_rsb_says_files_were_edited() {
+        let (mut app, ctx) = look_app("remove");
+        let look = || vec![preset("page011-focus", true, true)];
+        {
+            let mut s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            s.gallery = Some(((false, 100, true), Ok((look(), Vec::new()))));
+            s.expect = Some(serde_json::json!({}));
+        }
+        app.remove_look(&ctx, "page011-focus".into(), false, |words, _| {
+            assert_eq!(words, ["uninstall", "page011-focus"]);
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.running, "a change picked meanwhile waits");
+            assert_eq!(s.removing, ["page011-focus"], "so does the window's end");
+            Ok(
+                serde_json::json!({"ok": false, "error": {"code": "file_changed",
+                "message": "You changed some of its files."}}),
+            )
+        });
+        {
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            let shown = |g: &Gallery| g.0.iter().any(|p| p.0 == "page011-focus");
+            let card = s.gallery.as_ref().and_then(|g| g.1.as_ref().ok());
+            assert!(!card.is_some_and(shown), "it can be pressed again");
+        }
+        let start = Instant::now();
+        while app.removing().is_none() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.removing().as_deref(), Some("page011-focus"));
+        // The next change is not checked against files from before it.
+        {
+            let s = RSB.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.expect.is_none() && s.removing.is_empty());
+        }
+        let out = frames(&ctx, &mut app, Default::default());
+        assert!(says(&out, "You changed some of its files. Remove anyway?"));
+        assert!(says(&out, "Remove") && says(&out, "Cancel"));
+        // Ctrl+Z does nothing under it; Escape cancels, removing nothing.
+        app.cfg.inner_gap += 4;
+        app.commit();
+        frames(&ctx, &mut app, key(egui::Key::Z, egui::Modifiers::COMMAND));
+        assert!(app.can_undo());
+        frames(&ctx, &mut app, press_escape());
+        assert_eq!(app.removing(), None);
+    }
+
+    #[test]
+    fn a_failed_batch_of_pictures_asks_for_each_and_another_bar_lists_only_looks() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let run = |args: &[String]| {
+            calls.borrow_mut().push(args[..args.len().min(2)].join(" "));
+            match args[0].as_str() {
+                "presets" => Ok(serde_json::json!({"presets": [
+                    {"name": "glass", "source": "builtin", "installed": null},
+                    {"name": "page011-studio", "source": "user", "installed": {"author": "Page011",
+                        "edited": false, "allowed": ["See what's playing", "Connect to a.com. It can send your audio device names and microphone use there."]}}]})),
+                _ => Err("too slow".into()),
+            }
+        };
+        let ctx = egui::Context::default();
+        let (all, _) = rsb_gallery(&ctx, (false, 100, true), run).unwrap();
+        assert_eq!(all.len(), 2, "a card without a picture");
+        let (looks, _) = rsb_gallery(&ctx, (false, 100, false), run).unwrap();
+        let allowed = [
+            "See what's playing",
+            "Connect to a.com. It can send your audio device names and microphone use there",
+        ]
+        .map(String::from);
+        assert_eq!(looks.len(), 1);
+        // A reply that does not say it is verified is not.
+        let by = "by Page011 (not verified)".to_string();
+        assert_eq!(looks[0].5, Some((by, allowed.to_vec())));
+        let studio = "preview page011-studio";
+        assert_eq!(
+            calls.take(),
+            [
+                "presets",
+                "preview --all",
+                "preview glass",
+                studio,
+                "widgets",
+                "presets",
+                studio
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_looks_are_on_the_page_with_any_bar() {
+        for bar in ["legacy", "rsb", "yasb", "none"] {
+            let mut app = App::load(temp_paths(bar, &format!("status_bar = {bar}\n"), ""));
+            let ctx = egui::Context::default();
+            setup_look(&ctx);
+            app.page = Page::Bar;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 3000.0),
+                )),
+                ..Default::default()
+            };
+            assert!(
+                says(&frames(&ctx, &mut app, input), "Shared looks"),
+                "{bar}"
+            );
+        }
+    }
+
+    #[test]
+    fn your_own_preset_is_never_an_installed_look() {
+        let studio = || preset("page011-studio", true, true);
+        let installed = [preset("default", false, false), studio()];
+        assert_eq!(own_preset(&installed), None);
+        assert!(is_look(&installed, "page011-studio") && !is_look(&installed, "default"));
+        let mixed = [
+            studio(),
+            preset("mine", true, false),
+            preset("custom", true, false),
+        ];
+        assert_eq!(own_preset(&mixed).as_deref(), Some("custom"));
+        assert_eq!(own_preset(&mixed[..2]).as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_refusal_says_what_to_do_and_only_a_check_is_a_check() {
+        let refusal = |error| rsb_answer(serde_json::json!({"ok": false, "error": error}));
+        let gone = serde_json::json!({"code": "file_changed", "next": "open the look again",
+            "message": "the checked copy of this look is gone or has changed"});
+        let want = "The checked copy of this look is gone or has changed. Open the look again.";
+        assert_eq!(refusal(gone), Err(want.into()));
+        // A file's name keeps its case, and a command is not for this window.
+        let bad = serde_json::json!({"code": "bad_look", "message": "a/b.luau: too long",
+            "next": "run: rsb settings restore style.css"});
+        assert_eq!(refusal(bad), Err("a/b.luau: too long.".into()));
+        let ok = serde_json::json!({"ok": true});
+        assert_eq!(rsb_answer(ok.clone()), Ok(ok.clone()));
+        assert_eq!(look_check(ok), Err(NOT_UNDERSTOOD.into()));
+        assert_eq!(look_check(check_reply()), Ok(check_reply()));
     }
 }

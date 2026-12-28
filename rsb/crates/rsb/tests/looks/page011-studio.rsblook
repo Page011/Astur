@@ -1,0 +1,704 @@
+# page011-studio.rsblook: a look for RSB, the status bar of Astur.
+# Open it to see what it adds and install it with Astur Settings.
+rsblook = 1
+id = "page011-studio"
+title = "Studio"
+author = "Page011"
+description = "A floating graphite bar of rounded chips."
+tags = ["widgets","floating","colourful"]
+
+[widgets]
+"page011/nowplaying" = "The track playing now, with a progress line."
+"page011/sysgraph" = "A live CPU or memory graph."
+
+[files]
+"preset.css" = '''/* page011-studio: a floating graphite bar of rounded chips, a coral accent
+   and a violet memory graph. Every colour is a custom property: change one
+   in your own style.css, for example  :root { --accent: #5ac8fa; }  */
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #111217;
+		--chip: #1c1e26;
+		--chip-hover: #262934;
+		--chip-press: #30333f;
+		--panel: #1c1e26;
+		--fg: #eceef4;
+		--muted: #a9aebd;
+		--dim: #7c8192;
+		--track: rgba(255, 255, 255, 0.1);
+		--accent: #ff7a59;
+		--accent-fg: #2a0d04;
+		--accent-hover: #ff8d70;
+		--accent-press: #f26a48;
+		--accent-text: #ff9677;
+		--accent-line: #ff7a59;
+		--mem: #b39dff;
+		--warn: #ffc562;
+		--error: #ffb3b3;
+	}
+}
+
+@media (prefers-color-scheme: light) {
+	:root {
+		--bg: #f6f4f0;
+		--chip: #e9e6e0;
+		--chip-hover: #dfdbd4;
+		--chip-press: #d5d0c8;
+		--panel: #e9e6e0;
+		--fg: #1c1d22;
+		--muted: #4c4f58;
+		--dim: #6e717a;
+		--track: rgba(0, 0, 0, 0.1);
+		--accent: #ff7a59;
+		--accent-fg: #2a0d04;
+		--accent-hover: #ff8d70;
+		--accent-press: #f26a48;
+		--accent-text: #a8330f;
+		--accent-line: #c2410c;
+		--mem: #6247c9;
+		--warn: #8a4b00;
+		--error: #9b1c1c;
+	}
+}
+
+bar {
+	background: var(--bg);
+	color: var(--fg);
+	font-family: "Segoe UI", sans-serif;
+	font-size: 13px;
+	padding: 0 6px;
+}
+
+zone {
+	gap: 4px;
+}
+
+icon {
+	font-size: 15px;
+}
+
+/* ---- chips ---- */
+
+.item,
+box.workspaces {
+	height: 28px;
+	padding: 0 9px;
+	gap: 7px;
+	border-radius: 8px;
+	background: var(--chip);
+	--hover: var(--chip-hover);
+	--press: var(--chip-press);
+}
+
+.value {
+	font-weight: 600;
+}
+
+.stale,
+.paused {
+	color: var(--muted);
+}
+
+.warn {
+	color: var(--warn);
+}
+
+/* ---- workspaces ---- */
+
+box.workspaces {
+	padding: 0 3px;
+	gap: 2px;
+}
+
+.ws {
+	min-width: 24px;
+	height: 22px;
+	padding: 0 7px;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--fg);
+}
+
+.ws.empty {
+	color: var(--muted);
+}
+
+.ws.button:hover {
+	background: var(--chip-hover);
+}
+
+.ws.focused,
+.ws.focused:hover {
+	background: var(--accent);
+	color: var(--accent-fg);
+}
+
+/* ---- clock and date ---- */
+
+.item.clock .value {
+	font-weight: 700;
+	letter-spacing: 0.5px;
+}
+
+.item.date .value {
+	font-weight: 400;
+}
+
+/* ---- now playing ---- */
+
+.item.nowplaying {
+	padding: 0 6px 0 10px;
+	gap: 8px;
+}
+
+.nowplaying .np-icon {
+	font-size: 14px;
+	color: var(--accent-text);
+}
+
+.nowplaying.paused .np-icon,
+.nowplaying.stale .np-icon {
+	color: var(--muted);
+}
+
+.np-body {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 3px;
+	padding-top: 2px;
+}
+
+.np-window {
+	overflow: hidden;
+}
+
+.np-marquee {
+	flex-shrink: 0;
+}
+
+.np-text {
+	font-weight: 600;
+	flex-shrink: 0;
+}
+
+.np-text.ellipsis {
+	flex-shrink: 1;
+}
+
+.np-text.copy {
+	padding-right: 36px;
+}
+
+@keyframes np-scroll {
+	from { transform: translateX(0); }
+	20% { transform: translateX(0); }
+	to { transform: translateX(-50%); }
+}
+
+.np-line {
+	height: 2px;
+	border-radius: 1px;
+	background: var(--track);
+}
+
+.np-fill {
+	height: 100%;
+	border-radius: 1px;
+	background: var(--accent-line);
+}
+
+.nowplaying.paused .np-fill {
+	background: var(--dim);
+}
+
+/* Previous and next slide out while the pointer is over the widget. */
+.np-controls {
+	width: 0;
+	gap: 2px;
+	overflow: hidden;
+	transition: width 180ms ease-out;
+}
+
+.nowplaying:hover .np-controls {
+	width: auto;
+}
+
+.np-btn {
+	width: 24px;
+	height: 22px;
+	border-radius: 6px;
+	justify-content: center;
+	align-items: center;
+	flex-shrink: 0;
+	color: var(--fg);
+}
+
+.np-btn:hover {
+	background: var(--chip-press);
+}
+
+.np-btn:disabled {
+	color: var(--dim);
+}
+
+/* ---- system graphs ---- */
+
+.item.sysgraph {
+	gap: 6px;
+}
+
+.sysgraph .graph {
+	height: 16px;
+	gap: 2px;
+	align-items: end;
+}
+
+.spark {
+	width: 3px;
+	min-height: 2px;
+	border-radius: 1px;
+	background: var(--accent-line);
+	transition: height 300ms ease-out;
+}
+
+.metric-memory .spark {
+	background: var(--mem);
+}
+
+.spark.empty {
+	background: var(--track);
+}
+
+.spark.hot {
+	background: var(--warn);
+}
+
+.sysgraph.stale .spark {
+	background: var(--track);
+}
+
+.sysgraph .value {
+	min-width: 30px;
+	text-align: end;
+}
+
+/* ---- tooltips and menus ---- */
+
+tooltip {
+	background: var(--panel);
+	color: var(--fg);
+	border-radius: 6px;
+	padding: 4px 8px;
+	font-size: 12px;
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+menu {
+	background: var(--panel);
+	color: var(--fg);
+	border-radius: 8px;
+	padding: 4px;
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+menuitem {
+	height: 28px;
+	padding: 0 10px;
+	border-radius: 6px;
+}
+
+menuitem:hover {
+	background: var(--chip-hover);
+}
+'''
+
+"preset.toml" = '''# page011-studio: a floating graphite bar of rounded chips. Workspaces and
+# now playing (with its progress line) on the left; live CPU and memory
+# graphs and the clock on the right.
+
+[[bar]]
+name = "main"
+monitors = "*"
+position = "top"
+height = 38
+floating = true
+margin = 8
+radius = 12
+reserve = true
+fullscreen = "below"
+left = ["workspaces", "page011/nowplaying"]
+center = []
+right = ["page011/sysgraph", "page011/sysgraph#mem", "clock"]
+
+[widget.workspaces]
+hide_empty = false
+
+[widget.clock]
+format = "HH:mm"
+alt_format = ""
+hover_format = "ddd d MMM  HH:mm:ss"
+
+[widget."page011/nowplaying"]
+format = "{title} - {artist}"
+max_width = 170
+scroll = "hover"
+progress = true
+
+[widget."page011/sysgraph"]
+metric = "cpu"
+samples = 10
+warn = 80
+
+[widget."page011/sysgraph#mem"]
+metric = "memory"
+warn = 85
+
+[about]
+title = "Studio"
+description = "A floating graphite bar: now playing with progress, and live CPU and memory graphs."
+schemes = ["dark", "light"]
+tune = [{ var = "accent", label = "Accent" }, { var = "mem", label = "Memory graph" }, { var = "fg", label = "Text" }, { var = "chip", label = "Chips" }]
+
+[about.contrast]
+text = [
+    "fg on bg chip chip-hover chip-press panel",
+    "muted on chip chip-hover panel",
+    "accent-text on chip chip-hover",
+    "warn on chip",
+    "error on chip",
+    "accent-fg on accent",
+]
+icon = ["dim on chip"]
+line = [
+    "accent-line on chip chip-hover",
+    "mem on chip chip-hover",
+    "warn on chip",
+]
+decorative = ["track"]
+'''
+
+"widgets/page011/nowplaying.luau" = '''--!strict
+-- page011/nowplaying: the track playing now ("title - artist") over a thin
+-- line that shows how far into the track it is. A click plays or pauses;
+-- with the pointer over it, previous and next buttons slide out and a name
+-- too long for the widget scrolls gently. Hidden while no player has a
+-- session; a paused track still shows.
+--
+-- Options:
+--   format     what the text says: {title} {artist} {album} ("{title} - {artist}")
+--   max_width  width of the text in px; longer text is cut with "..." (220)
+--   scroll     "hover" (long text scrolls while the pointer is over it),
+--              "always" or "never"
+--   progress   true draws the progress line (needs a player that reports
+--              its position)
+--
+-- Permissions:
+--   read = media     the track's title and artist, and the player's state
+--   control = media  play / pause, previous and next
+--
+-- Classes on the root: item nowplaying, playing | paused, stale. Parts:
+-- .np-text, .np-window, .np-marquee, .np-line > .np-fill, .np-controls.
+-- Scrolling runs the @keyframes np-scroll from the preset's CSS.
+local rsb = require("@rsb")
+
+-- Milliseconds since 1970 for a UTC time (Howard Hinnant's days from civil),
+-- to age the position a player reported while its track plays.
+local function epoch_ms(t: rsb.Time): number
+	local y = if t.month <= 2 then t.year - 1 else t.year
+	local era = math.floor(y / 400)
+	local yoe = y - era * 400
+	local doy = math.floor((153 * ((t.month + 9) % 12) + 2) / 5) + t.day - 1
+	local days = era * 146097 + yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy - 719468
+	return ((days * 24 + t.hour) * 60 + t.minute) * 60000 + t.second * 1000 + t.millis
+end
+
+return rsb.widget {
+	about = { title = "Now playing" },
+	options = {
+		format = "{title} - {artist}",
+		max_width = 220,
+		scroll = "hover",
+		progress = true,
+	},
+	permissions = { read = { "media" }, control = { "media" } },
+	setup = function(props, ctx)
+		local media = rsb.services.media
+		local hovered = rsb.state(false)
+
+		local function label(): string
+			if media.stale then
+				return "--"
+			end
+			local s = string.gsub(props.format, "{(%w+)}", function(k: string): string?
+				if k == "title" or k == "artist" or k == "album" then
+					return ((media :: any)[k] :: string?) or ""
+				end
+				return nil
+			end)
+			-- Drop the " - " left over when the artist or title is unknown.
+			s = string.gsub(s, "^%s*%-%s+", "")
+			s = string.gsub(s, "%s+%-%s*$", "")
+			return s
+		end
+
+		-- Text width is a guess, about 6.5 px a character at 13 px: a widget
+		-- cannot measure text. A wrong guess only means "..." on a name that
+		-- would have fit, or a name that scrolls although it fits.
+		local CHAR_PX = 6.5
+		local function long(): boolean
+			return (utf8.len(label()) or 0) * CHAR_PX > props.max_width
+		end
+		local function scrolling(): boolean
+			return props.scroll ~= "never" and long() and (props.scroll == "always" or hovered.value)
+		end
+
+		-- The text: one line cut with "...", or while it scrolls two copies
+		-- in a row moved left by half their width, so the loop has no seam; about
+		-- 30 px a second after a short rest (an animation lasts 10 s at most).
+		local window = rsb.box {
+			class = "np-window",
+			style = { max_width = props.max_width },
+			function(): { any }
+				if not scrolling() then
+					return { rsb.text { class = "np-text ellipsis", text = label } }
+				end
+				local s = label()
+				return {
+					rsb.row {
+						class = "np-marquee",
+						animate = rsb.animate("np-scroll", {
+							duration = math.clamp(((utf8.len(s) or 0) * CHAR_PX + 36) / 25, 4, 10),
+							easing = "linear",
+							iterations = "infinite" :: any, -- RSB accepts it; its types say number? for now
+						}),
+						rsb.text { class = "np-text copy", text = s },
+						rsb.text { class = "np-text copy", text = s },
+					},
+				}
+			end,
+		}
+
+		-- Played part of the track, 0 to 1, or nil when the player gives no
+		-- position. Ticks once a second, only while a track plays.
+		local tick = rsb.state(0)
+		rsb.effect(function()
+			if props.progress and media.playing == true and not media.stale then
+				rsb.timer.every(1, function()
+					tick.value += 1
+				end)
+			end
+		end)
+		local function played(): number?
+			local _ = tick.value
+			local length = media.length :: number?
+			local position = media.position :: number?
+			if media.stale or length == nil or position == nil or length <= 0 then
+				return nil
+			end
+			local at = media.position_at :: number?
+			if media.playing == true and at ~= nil then
+				position += math.max(0, epoch_ms(rsb.time.now("utc")) - at) / 1000
+			end
+			return math.clamp(position / length, 0, 1)
+		end
+
+		local function button(icon: string, tip: string, run: () -> (), off: () -> boolean): any
+			return rsb.row {
+				class = "np-btn",
+				tooltip = tip,
+				disabled = off,
+				rsb.icon { svg = icon },
+				on_click = run,
+			}
+		end
+
+		return rsb.row {
+			visible = function(): boolean
+				return media.stale or media.available == true
+			end,
+			class = function(): string
+				if media.stale then
+					return "item button nowplaying stale"
+				end
+				return if media.playing == true then "item button nowplaying playing" else "item button nowplaying paused"
+			end,
+			tooltip = function(): string
+				return if media.playing == true then "Click to pause" else "Click to play"
+			end,
+			rsb.icon {
+				class = "np-icon",
+				svg = function(): string
+					return if media.playing == true and not media.stale then "music" else "pause"
+				end,
+			},
+			rsb.column {
+				class = "np-body",
+				window,
+				rsb.box {
+					class = "np-line",
+					visible = function(): boolean
+						return props.progress and played() ~= nil
+					end,
+					rsb.box {
+						class = "np-fill",
+						style = function(): { [string]: any }
+							return { width = string.format("%.1f%%", (played() or 0) * 100) }
+						end,
+					},
+				},
+			},
+			rsb.row {
+				class = "np-controls",
+				-- Catches clicks on a greyed-out button or the gap, so they never reach
+				-- the play/pause below; an enabled button is deeper and wins.
+				on_click = function() end,
+				button("previous", "Previous track", function()
+					media:previous()
+				end, function(): boolean
+					return media.can_previous ~= true
+				end),
+				button("next", "Next track", function()
+					media:next()
+				end, function(): boolean
+					return media.can_next ~= true
+				end),
+			},
+			on_click = function()
+				media:play_pause()
+			end,
+			on_enter = function()
+				hovered.value = true
+			end,
+			on_leave = function()
+				hovered.value = false
+			end,
+		}
+	end,
+}
+'''
+
+"widgets/page011/sysgraph.luau" = '''--!strict
+-- page011/sysgraph: a small live bar graph of CPU or memory load with the
+-- current percent beside it. One bar per sample, the newest on the right;
+-- slots with no sample yet show as a faint baseline.
+--
+-- Options:
+--   metric   "cpu" (default) or "memory"
+--   every    how often a sample is taken ("2s")
+--   samples  bars in the graph, 4 to 40 (16)
+--   label    text in place of the icon ("" keeps the icon)
+--   warn     percent from which the widget gets the class `warn` (80)
+--
+-- Permissions: none. It only reads rsb.services.system (CPU and memory
+-- load), which needs no permission.
+--
+-- Classes on the root: item sysgraph metric-cpu | metric-memory, warn,
+-- stale. Bars are `.spark` boxes inside `.graph`; a bar at or over `warn`
+-- also has the class `hot`, a slot with no sample yet `empty`.
+local rsb = require("@rsb")
+
+return rsb.widget {
+	about = { title = "System graph" },
+	options = {
+		metric = "cpu",
+		every = "2s",
+		samples = 16,
+		label = "",
+		warn = 80,
+	},
+	permissions = {},
+	setup = function(props, ctx)
+		local system = rsb.services.system
+		system:interval(props.every)
+		local memory = props.metric == "memory"
+		local n = math.clamp(math.floor(props.samples), 4, 40)
+
+		-- The live reading, nil until the first one and while it is stale.
+		local function reading(): number?
+			if system.stale then
+				return nil
+			end
+			return if memory then system.memory :: number? else system.cpu :: number?
+		end
+
+		-- The last n samples, oldest first. A timer samples while readings
+		-- arrive (a value that stays the same is still a new bar), and stops
+		-- while the service is stale.
+		local history = rsb.state({} :: { number })
+		local function sample()
+			local v = rsb.untrack(reading)
+			if v == nil then
+				return
+			end
+			local h = table.clone(history.value)
+			table.insert(h, math.clamp(v, 0, 100))
+			if #h > n then
+				table.remove(h, 1)
+			end
+			history.value = h
+		end
+		local ready = rsb.computed(function(): boolean
+			return reading() ~= nil
+		end)
+		rsb.effect(function()
+			if ready.value then
+				rsb.untrack(sample)
+				rsb.timer.every(props.every, sample)
+			end
+		end)
+
+		-- Slot i (1 = oldest) of the graph; nil while it has no sample yet.
+		local function at(i: number): number?
+			local h = history.value
+			return h[i - (n - #h)]
+		end
+
+		local bars: { any } = {}
+		for i = 1, n do
+			table.insert(
+				bars,
+				rsb.box {
+					class = function(): string
+						local v = at(i)
+						if v == nil then
+							return "spark empty"
+						end
+						return if v >= props.warn then "spark hot" else "spark"
+					end,
+					style = function(): { [string]: any }
+						return { height = string.format("%d%%", math.round(at(i) or 0)) }
+					end,
+				}
+			)
+		end
+
+		local lead = if props.label ~= ""
+			then rsb.text { class = "label", text = props.label }
+			else rsb.icon { svg = if memory then "memory" else "cpu" }
+
+		return rsb.row {
+			class = function(): string
+				local c = if memory then "item sysgraph metric-memory" else "item sysgraph metric-cpu"
+				local v = reading()
+				if system.stale then
+					return c .. " stale"
+				elseif v ~= nil and v >= props.warn then
+					return c .. " warn"
+				end
+				return c
+			end,
+			tooltip = if memory then "Memory in use, recent history" else "CPU load, recent history",
+			lead,
+			rsb.row { class = "graph", table.unpack(bars) },
+			rsb.text {
+				class = "value",
+				text = function(): string
+					local v = reading()
+					return if v == nil then "--" else `{math.round(v)}%`
+				end,
+			},
+		}
+	end,
+}
+'''

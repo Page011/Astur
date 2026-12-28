@@ -1,7 +1,8 @@
 //! `rsb.exec.*` through the hub: argument quoting, PATH lookup, timeouts,
 //! output and line caps, streaming order, process-tree kills and the caps on
-//! how many programs run at once. Only the helper program, `cmd` and
-//! `where` run, all read-only.
+//! how many programs run at once, and an installed look's hardened programs.
+//! Only the helper program, `cmd`, `where`, `whoami` and `tasklist` run,
+//! all read-only.
 
 mod common;
 
@@ -436,4 +437,260 @@ fn shutdown_kills_what_is_still_running() {
     println!("shutdown with a running tree took {} ms", t.elapsed().as_millis());
     assert!(t.elapsed() < Duration::from_secs(3));
     assert!(eventually(Duration::from_secs(3), || !process_alive(child)));
+}
+
+// ------------------------------------------------------- installed looks
+//
+// An installed look's programs (`IoGrant.hardened`). Only read-only system
+// tools run: the helper lives in the build folder, which the user can write,
+// so a hardened grant refuses it.
+
+/// The Windows system folder, where the tools these tests run live.
+fn system32() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32")
+}
+
+/// An installed look's grant for exactly these programs.
+fn hardened(exec: &[&str]) -> std::sync::Arc<rsb_core::io::IoGrant> {
+    // Before any hardened run, so the one "limits are off" line is caught.
+    logs::install();
+    let mut g = (*grant("page011/look", &test_dir("exec-hardened"), perms(exec, &[], &[]))).clone();
+    g.hardened = true;
+    std::sync::Arc::new(g)
+}
+
+fn system_spec(program: &str, args: &[&str]) -> ExecSpec {
+    ExecSpec {
+        program: ProgramRef::Name(program.into()),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        raw_tail: None,
+        cwd: None,
+        timeout: Some(Duration::from_secs(20)),
+        max_output: 1 << 16,
+    }
+}
+
+fn run_hardened_spec(spec: ExecSpec, exec: &[&str]) -> Result<ExecResult, IoError> {
+    run_granted(spec, &hardened(exec))
+}
+
+fn run_granted(spec: ExecSpec, g: &std::sync::Arc<rsb_core::io::IoGrant>) -> Result<ExecResult, IoError> {
+    let (hub, col) = hub();
+    io(&hub, 1, 1, IoRequest::ExecRun(spec), g);
+    let (_, done) = finish(&col, 1, Duration::from_secs(30)).expect("the run finishes");
+    hub.shutdown(WAIT);
+    match done {
+        IoEventKind::ExecDone(r) => r,
+        other => panic!("expected a result, got {other:?}"),
+    }
+}
+
+/// The refusal text, which shows on a plate: `exec:<program> (<why>)`.
+fn refused(r: Result<ExecResult, IoError>, why: &str) -> String {
+    match r {
+        Err(IoError::NotPermitted(n)) if n.starts_with("exec:") && n.ends_with(&format!("({why})")) => n,
+        other => panic!("expected a refusal ({why}), got {other:?}"),
+    }
+}
+
+/// True when this test runs elevated, as on GitHub's runners.
+fn elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo handle is always valid; `token` receives a new handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut e = TOKEN_ELEVATION::default();
+    let mut len = 0;
+    // SAFETY: `e` is a valid buffer of the size passed.
+    let read = unsafe {
+        GetTokenInformation(token, TokenElevation, Some((&raw mut e).cast()), size_of_val(&e) as u32, &mut len)
+    };
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { CloseHandle(token) };
+    read.is_ok() && e.TokenIsElevated != 0
+}
+
+/// A hardened run of a System32 tool. An administrator can add files to
+/// System32, so run elevated the writable check refuses every system tool:
+/// then this checks that refusal and gives None.
+fn run_system_tool(spec: ExecSpec, exec: &[&str]) -> Option<ExecResult> {
+    let r = run_hardened_spec(spec, exec);
+    if elevated() {
+        refused(r, "in a folder any app can change");
+        return None;
+    }
+    Some(r.expect("the tool runs"))
+}
+
+#[test]
+fn hardened_exec_refuses_a_shell_line() {
+    let mut spec = system_spec("cmd", &[]);
+    spec.raw_tail = Some("echo hi".into());
+    let n = refused(run_hardened_spec(spec, &["cmd"]), "installed looks can't run shell lines");
+    assert!(n.starts_with("exec:cmd "), "{n}");
+}
+
+#[test]
+fn hardened_exec_refuses_a_broad_program_on_path() {
+    refused(run_hardened_spec(system_spec("cmd", &["/c", "ver"]), &["cmd"]), "can run any program");
+}
+
+#[test]
+fn hardened_exec_refuses_a_look_blocked_program_on_path() {
+    assert!(system32().join("curl.exe").is_file(), "curl ships in System32 since Windows 10 1803");
+    let n = refused(run_hardened_spec(system_spec("curl", &["--version"]), &["curl"]), "can run scripts or send files");
+    assert!(n.starts_with("exec:curl "), "{n}");
+}
+
+#[test]
+fn developer_mode_frees_only_the_line_it_approved() {
+    let mut g = (*hardened(&["curl"])).clone();
+    g.permissions.exec_exact = vec![["cmd", "/c", "echo hi"].map(String::from).into()];
+    g.developer = [r#"exec:["cmd","/c","echo hi"]"#.to_string()].into();
+    let g = std::sync::Arc::new(g);
+    let r = run_granted(system_spec("cmd", &["/c", "echo hi"]), &g).expect("the approved line runs");
+    assert_eq!(r.code, Some(0));
+    refused(run_granted(system_spec("curl", &["--version"]), &g), "can run scripts or send files");
+}
+
+#[test]
+fn hardened_exec_refuses_a_program_in_a_writable_folder() {
+    let dir = test_dir("exec-writable");
+    let copy = dir.join("whoami.exe");
+    std::fs::copy(system32().join("whoami.exe"), &copy).unwrap();
+    let copy_text = copy.to_string_lossy().into_owned();
+    let mut spec = system_spec("whoami", &[]);
+    spec.program = ProgramRef::Path(copy.clone());
+    refused(run_hardened_spec(spec.clone(), &[&copy_text]), "in a folder any app can change");
+
+    // The same copy runs for a hand-made widget: the refusal is the look's alone.
+    let (hub, col) = hub();
+    io(&hub, 1, 1, IoRequest::ExecRun(spec), &grant("me/w", &dir, perms(&[&copy_text], &[], &[])));
+    let (_, done) = finish(&col, 1, Duration::from_secs(30)).unwrap();
+    hub.shutdown(WAIT);
+    assert!(matches!(done, IoEventKind::ExecDone(Ok(ExecResult { code: Some(0), .. }))), "{done:?}");
+
+    // Named like one of Astur's own programs, it is refused for that first.
+    let astur = dir.join("astur-settings.exe");
+    std::fs::copy(system32().join("whoami.exe"), &astur).unwrap();
+    let astur_text = astur.to_string_lossy().into_owned();
+    let mut spec = system_spec("astur-settings", &[]);
+    spec.program = ProgramRef::Path(astur);
+    refused(run_hardened_spec(spec, &[&astur_text]), "can change Astur");
+}
+
+#[test]
+fn hardened_exec_ignores_cwd() {
+    let missing = test_dir("exec-hardened-cwd").join("not-there");
+    let mut spec = system_spec("whoami", &[]);
+    spec.cwd = Some(missing);
+    // A hand-made widget gets the folder it asked for, so the start fails.
+    let e = run_err(spec.clone(), perms(&["whoami"], &[], &[]));
+    assert!(matches!(&e, IoError::Spawn(m) if m.contains("working folder")), "{e:?}");
+    // An installed look's program starts in its own folder whatever it asks.
+    let Some(r) = run_system_tool(spec, &["whoami"]) else { return };
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(!r.stdout.trim().is_empty());
+}
+
+#[test]
+fn hardened_exec_runs_a_console_tool() {
+    let Some(r) = run_system_tool(system_spec("tasklist", &["/fo", "csv"]), &["tasklist"]) else { return };
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.to_lowercase().contains("\"tasklist.exe\""), "{}", r.stdout);
+}
+
+/// Whether this test process sits in a job that forbids breaking away, as
+/// cargo's does: a hardened program then stays in it, without UI limits.
+fn in_a_job_without_breakaway() -> bool {
+    use windows::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut inside = windows::core::BOOL::default();
+    // SAFETY: the pseudo handle is always valid and `inside` a live out pointer.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut inside) }.is_err() || !inside.as_bool() {
+        return false;
+    }
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: `info` is a valid buffer of the size passed; no handle means this process's own job.
+    let read = unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            None,
+        )
+    };
+    let breakaway = JOB_OBJECT_LIMIT_BREAKAWAY_OK.0 | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK.0;
+    read.is_ok() && info.BasicLimitInformation.LimitFlags.0 & breakaway == 0
+}
+
+#[test]
+fn hardened_exec_inside_a_job_runs_without_ui_limits() {
+    for _ in 0..2 {
+        let Some(r) = run_system_tool(system_spec("whoami", &[]), &["whoami"]) else { return };
+        assert_eq!(r.code, Some(0), "{r:?}");
+    }
+    let said = || {
+        logs::all()
+            .iter()
+            .filter(|l| l.contains("clipboard and window limits are off: rsb runs inside another job"))
+            .count()
+    };
+    if in_a_job_without_breakaway() {
+        // Another test's run may have said it first; it is said once either way.
+        assert!(eventually(Duration::from_secs(1), || said() == 1), "said {} times", said());
+    }
+    assert!(said() <= 1, "said {} times", said());
+    println!("hardened programs ran {}", if said() == 1 { "without UI limits (nested job)" } else { "with UI limits" });
+}
+
+#[test]
+fn run_hardened_returns_stdout_and_stops_at_its_limit() {
+    logs::install();
+    let whoami = system32().join("whoami.exe");
+    let out = rsb_services::run_hardened(&whoami, &[], Duration::from_secs(20), 1 << 16).expect("whoami runs");
+    assert!(!String::from_utf8_lossy(&out).trim().is_empty());
+    let e = rsb_services::run_hardened(&whoami, &[], Duration::from_secs(20), 4).unwrap_err();
+    assert!(e.contains("over 4 bytes"), "{e}");
+    let t = Instant::now();
+    let args = ["-n", "30", "127.0.0.1"].map(String::from);
+    let e = rsb_services::run_hardened(&system32().join("ping.exe"), &args, Duration::from_millis(500), 1 << 16)
+        .unwrap_err();
+    assert!(e.contains("ran over 500 ms"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+#[test]
+fn hardened_exec_runs_at_low_integrity() {
+    logs::install();
+    let whoami = |arg: &str| {
+        let exe = system32().join("whoami.exe");
+        let out = rsb_services::run_hardened(&exe, &[arg.into()], Duration::from_secs(20), 1 << 16);
+        String::from_utf8_lossy(&out.expect("whoami runs")).into_owned()
+    };
+    let groups = whoami("/groups");
+    assert!(groups.contains("S-1-16-4096"), "the Low mandatory label: {groups}");
+    let privileges = whoami("/priv");
+    let held: Vec<_> =
+        privileges.lines().filter(|l| l.starts_with("Se")).filter_map(|l| l.split_whitespace().next()).collect();
+    assert_eq!(held, ["SeChangeNotifyPrivilege"]);
+    // The same for a widget's own request.
+    let Some(r) = run_system_tool(system_spec("whoami", &["/groups"]), &["whoami"]) else { return };
+    assert!(r.stdout.contains("S-1-16-4096"), "{}", r.stdout);
+}
+
+#[test]
+fn hardened_exec_cannot_start_another_program() {
+    logs::install();
+    let args = ["/c", "whoami >nul && echo child-ran || echo refused"].map(String::from);
+    let out = rsb_services::run_hardened(&system32().join("cmd.exe"), &args, Duration::from_secs(20), 1 << 16);
+    assert_eq!(String::from_utf8_lossy(&out.expect("cmd runs")).trim(), "refused");
 }

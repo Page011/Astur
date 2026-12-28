@@ -3,6 +3,9 @@
 Read this first, every session. Then read `AGENTS.md` and the relevant file in
 `plan/` before touching code.
 
+`plan/` is the maintainer's local notes folder: it is not in the repo. If you
+are contributing or reviewing a pull request, ignore the references to it.
+
 ## Standing order: keep the docs alive
 
 **Every prompt that changes behaviour, decisions, or traps → update `plan/` in the

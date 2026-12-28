@@ -49,6 +49,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
+use rsb_core::installed::InstalledWidget;
 use rsb_core::msg::{Heartbeat, HubPort, ScriptIn, ScriptSink};
 use rsb_core::permissions::PathEnv;
 use rsb_core::time::{Clock, ThreadTime};
@@ -64,6 +65,8 @@ mod snapshot;
 pub mod types;
 mod vm;
 
+pub use shared::escape_log;
+
 /// Where widget sources come from.
 pub trait SourceStore: Send + Sync {
     /// A built-in file by path relative to the assets folder, `/`
@@ -75,6 +78,17 @@ pub trait SourceStore: Send + Sync {
     /// `Ok(None)` when it does not exist. Files over
     /// `rsb_core::paths::MAX_SOURCE_BYTES` are an error.
     fn user(&self, rel_path: &str) -> std::io::Result<Option<String>>;
+    /// The manifest's view of an installed file (`installed.json`), looked
+    /// up lower-cased. `Ok(None)` when no look lists it or there is no
+    /// manifest; `Err` when the manifest is damaged.
+    fn installed(&self, _rel_path: &str) -> Result<Option<InstalledWidget>, String> {
+        Ok(None)
+    }
+    /// The antimalware scan of an installed file's text. `Err` means it was
+    /// detected; no answer from the scanner is `Ok`.
+    fn scan(&self, _rel_path: &str, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Sandbox and scheduler limits. `Default` is what the bar runs with.
@@ -170,6 +184,8 @@ pub struct ScriptOptions {
     pub thread_time: Option<Arc<dyn ThreadTime>>,
     /// Updated around every call into a VM, for the binary's watchdog.
     pub heartbeat: Arc<Heartbeat>,
+    /// A deny-all render: every grant gets `IoGrant::no_io`.
+    pub no_io: bool,
 }
 
 /// Times the script thread returned from its wait (a message or a due

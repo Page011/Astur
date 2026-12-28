@@ -1,0 +1,229 @@
+# page011-quiet.rsblook: a look for RSB, the status bar of Astur.
+# Open it to see what it adds and install it with Astur Settings.
+rsblook = 1
+id = "page011-quiet"
+title = "Quiet"
+author = "Page011"
+description = "A thin bar that stays out of the way."
+tags = ["minimal","full-width","compact"]
+
+[files]
+"preset.css" = '''/* quiet: a thin bar that keeps out of the way. Workspaces are dots with no
+   labels; the focused one stretches into a short bar and slides when the
+   focus moves. The date, volume and battery are small and muted; only the
+   clock is in the text colour. Nothing has a fill until the pointer is over it.
+   Change a colour in your own style.css, for example :root { --accent: #8fbcbb; } */
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #0e0e10;
+		--fg: #e8e6e1;
+		--muted: #9a9893;
+		--dot: #bcbab4;
+		--dot-empty: #74726d;
+		--warn: #e6c07b;
+		--error: #f0a3a3;
+		--hover: rgba(255, 255, 255, 0.07);
+		--press: rgba(255, 255, 255, 0.12);
+		--accent: #e5b989;
+		--accent-fg: #0e0e10;
+		--accent-hover: var(--accent);
+		--accent-press: var(--accent);
+		--accent-text: var(--accent);
+		--accent-line: var(--accent);
+	}
+}
+
+@media (prefers-color-scheme: light) {
+	:root {
+		--bg: #f6f5f2;
+		--fg: #1d1c1a;
+		--muted: #66645f;
+		--dot: #57554f;
+		--dot-empty: #8c8982;
+		--warn: #7a4a00;
+		--error: #a12020;
+		--hover: rgba(0, 0, 0, 0.05);
+		--press: rgba(0, 0, 0, 0.09);
+		--accent: #b0601a;
+		--accent-fg: #ffffff;
+		--accent-hover: var(--accent);
+		--accent-press: var(--accent);
+		--accent-text: var(--accent);
+		--accent-line: var(--accent);
+	}
+}
+
+bar {
+	background: var(--bg);
+	color: var(--muted);
+	font-family: "Segoe UI", sans-serif;
+	font-size: 12px;
+	padding: 0 10px;
+}
+
+icon {
+	font-size: 13px;
+}
+
+.item {
+	height: 22px;
+	padding: 0 8px;
+	gap: 6px;
+	border-radius: 11px;
+}
+
+/* ---- workspaces: dots, no labels ---- */
+
+box.workspaces {
+	height: 22px;
+	gap: 7px;
+	padding: 0 8px;
+	border-radius: 11px;
+}
+
+.ws {
+	min-width: 0;
+	width: 6px;
+	height: 6px;
+	padding: 0;
+	border-radius: 3px;
+	overflow: hidden;
+	font-size: 1px;
+	color: transparent;
+	border: 1px solid var(--dot-empty);
+	transition: width 240ms ease-out, background-color 240ms ease-out;
+}
+
+.ws.occupied,
+.ws.visible {
+	background: var(--dot);
+	border-color: var(--dot);
+}
+
+.ws.button:hover {
+	background: var(--fg);
+	border-color: var(--fg);
+	color: transparent;
+}
+
+.ws.focused,
+.ws.focused.button:hover {
+	width: 20px;
+	background: var(--accent);
+	border-color: var(--accent);
+	color: transparent;
+}
+
+/* ---- centre: the date in the muted colour, then the clock ---- */
+
+.item.date {
+	padding-right: 2px;
+}
+
+.item.clock {
+	color: var(--fg);
+	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: 1px;
+}
+
+/* ---- right: volume and battery ---- */
+
+.item.volume,
+.item.battery {
+	padding: 0 6px;
+	gap: 5px;
+}
+
+.item.battery icon {
+	font-size: 15px;
+}
+
+.item.warn,
+.item.low {
+	color: var(--warn);
+}
+
+.item.stale,
+.item.absent,
+.item.muted {
+	color: var(--muted);
+}
+
+/* ---- menus and tooltips ---- */
+
+tooltip,
+menu {
+	background: var(--bg);
+	color: var(--fg);
+	border-radius: 8px;
+	padding: 4px 8px;
+}
+
+menuitem {
+	height: 26px;
+	padding: 0 8px;
+	border-radius: 6px;
+}
+
+menuitem:hover {
+	background: var(--hover);
+}
+'''
+
+"preset.toml" = '''# quiet: a thin bar that keeps out of the way. Workspaces are dots (the
+# focused one stretches into a short bar), the date and clock sit in the
+# middle with the clock centred, and volume and battery sit on the right.
+
+[[bar]]
+name = "main"
+monitors = "*"
+position = "top"
+height = 28
+floating = false
+reserve = true
+fullscreen = "below"
+left = ["workspaces"]
+center = ["date", "clock"]
+center_on = "clock"
+right = ["volume", "battery"]
+
+[widget.workspaces]
+hide_empty = false
+
+[widget.date]
+format = "ddd d MMM"
+hover_format = "dddd d MMMM"
+
+[widget.clock]
+format = "HH:mm"
+alt_format = ""
+hover_format = "HH:mm:ss"
+
+[widget.volume]
+format = "{value}"
+step = 2
+
+[widget.battery]
+format = "{value}"
+hover_format = "{time}"
+icons = "svg"
+absent = "hide"
+
+[about]
+title = "Quiet"
+description = "A thin, near-invisible bar: dot workspaces, a centred clock, volume and battery."
+schemes = ["dark", "light"]
+tune = [{ var = "accent", label = "Focus" }, { var = "fg", label = "Text" }, { var = "bg", label = "Background" }]
+
+[about.contrast]
+text = [
+    "fg on bg bg+hover bg+press",
+    "muted on bg bg+hover",
+    "warn on bg",
+    "error on bg",
+]
+icon = ["accent on bg", "dot on bg", "muted on bg bg+hover"]
+line = ["dot-empty on bg"]
+'''

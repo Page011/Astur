@@ -1,35 +1,53 @@
 //! `rsb.exec.run` / `spawn`: programs started suspended, put in a job object
 //! before they run (so killing a widget kills the whole tree), with only
 //! their own output pipes inherited.
+//!
+//! An installed look's programs (`IoGrant.hardened`) also pass a block list
+//! and a writable-file check here, where the resolved exe is known, and run
+//! at Low integrity in a one-process job with no console.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rsb_core::element::InstanceId;
-use rsb_core::io::{ExecResult, ExecSpec, IoError, IoEventKind, IoGrant, IoId, ProgramRef, limits};
-use rsb_core::permissions::program_key;
-use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use rsb_core::io::{ExecResult, ExecSpec, IoError, IoEventKind, IoGrant, IoId, ProgramRef, limits, quote_arg};
+use rsb_core::permissions::{Need, Permissions, listed_block, program_key};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING, ReadFile,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+    JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+    JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForMultipleObjects,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::send;
 use crate::Sink;
@@ -131,35 +149,6 @@ impl ExecManager {
 
 // ------------------------------------------------------------ command line
 
-/// Quotes one argument for a Windows command line so `split_command_line`
-/// (and the C runtime) read it back unchanged.
-pub(crate) fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            }
-            c => {
-                out.extend(std::iter::repeat_n('\\', backslashes));
-                backslashes = 0;
-                out.push(c);
-            }
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
-}
-
 /// The program on PATH (absolute entries only, `.exe` only) or the absolute
 /// path asked for. Never the current folder or the app folder.
 pub(crate) fn resolve_program(program: &ProgramRef) -> Result<PathBuf, IoError> {
@@ -251,13 +240,23 @@ fn open_nul() -> Result<Owned, IoError> {
     .map_err(|e| IoError::Spawn(format!("stdin: {e}")))
 }
 
-fn make_job() -> Result<Owned, IoError> {
+fn make_job(sandbox: Option<&Sandbox>) -> Result<Owned, IoError> {
     // SAFETY: no pointers are passed; the job handle is owned by the result.
     let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
         .map(Owned)
         .map_err(|e| IoError::Spawn(format!("job: {e}")))?;
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(s) = sandbox {
+        // One process: anything it tries to start fails, so nothing runs
+        // outside these limits.
+        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
+        if let Some(bytes) = s.memory {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.ProcessMemoryLimit = bytes;
+        }
+    }
     // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION and the size passed is its size.
     unsafe {
         SetInformationJobObject(
@@ -278,11 +277,114 @@ struct Started {
     err: Owned,
 }
 
-fn create(exe: &Path, line: &str, cwd: &Path) -> Result<Started, IoError> {
+/// What a hardened program runs inside, on top of the usual job.
+struct Sandbox {
+    /// The program as a refusal names it (`exec:tasklist`).
+    need: String,
+    /// A memory cap per process (`run_hardened`).
+    memory: Option<usize>,
+}
+
+impl Sandbox {
+    fn refuse(&self, why: &str) -> IoError {
+        IoError::NotPermitted(format!("{} ({why})", self.need))
+    }
+}
+
+/// Any step of the sandbox failing refuses the program: it never runs
+/// unsandboxed instead.
+const CANT_SANDBOX: &str = "can't sandbox programs here";
+
+/// The program as a permission names it: `exec:tasklist`, `exec:C:/x/y.exe`.
+fn need_of(program: &ProgramRef) -> String {
+    let text = match program {
+        ProgramRef::Name(n) => program_key(n),
+        ProgramRef::Path(p) => p.to_string_lossy().replace('\\', "/"),
+    };
+    Need::Exec(text).to_string()
+}
+
+/// This process's token with every privilege but change-notify dropped and
+/// a Low integrity label: what a hardened program runs as. Low integrity
+/// stops it writing the user's files and HKCU and reaching other processes
+/// and windows; it does not stop reads or the network.
+fn low_token() -> windows::core::Result<Owned> {
+    let mut own = HANDLE::default();
+    // SAFETY: the pseudo handle is always valid; `own` receives a new handle.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            &mut own,
+        )
+    }?;
+    let own = Owned(own);
+    let mut restricted = HANDLE::default();
+    // SAFETY: `own` is a live token handle; `restricted` receives a new handle.
+    unsafe { CreateRestrictedToken(own.get(), DISABLE_MAX_PRIVILEGE, None, None, None, &mut restricted) }?;
+    let restricted = Owned(restricted);
+    // u32 elements: a SID is 4-byte aligned.
+    let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let psid = PSID(sid.as_mut_ptr().cast());
+    // SAFETY: `sid` holds `size` bytes.
+    unsafe { CreateWellKnownSid(WinLowLabelSid, None, Some(psid), &mut size) }?;
+    let label =
+        TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: psid, Attributes: SE_GROUP_INTEGRITY as u32 } };
+    // SAFETY: `label` points at `sid`, which outlives the call; the length covers both.
+    unsafe {
+        SetTokenInformation(
+            restricted.get(),
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            size_of::<TOKEN_MANDATORY_LABEL>() as u32 + size,
+        )
+    }?;
+    Ok(restricted)
+}
+
+fn in_job(process: HANDLE) -> windows::core::Result<bool> {
+    let mut inside = BOOL::default();
+    // SAFETY: `process` is a live process handle and `inside` a live out pointer.
+    unsafe { IsProcessInJob(process, None, &mut inside) }?;
+    Ok(inside.as_bool())
+}
+
+/// Every UI limit on a job.
+fn limit_ui(job: &Owned) -> windows::core::Result<()> {
+    let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    };
+    // SAFETY: `ui` is a valid JOBOBJECT_BASIC_UI_RESTRICTIONS and the size passed is its size.
+    unsafe {
+        SetInformationJobObject(
+            job.get(),
+            JobObjectBasicUIRestrictions,
+            (&raw const ui).cast(),
+            size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+        )
+    }
+}
+
+fn create(exe: &Path, line: &str, cwd: &Path, sandbox: Option<&Sandbox>) -> Result<Started, IoError> {
     let out = make_pipe()?;
     let err = make_pipe()?;
     let nul = open_nul()?;
-    let job = make_job()?;
+    let job = make_job(sandbox)?;
+    let token = match sandbox {
+        Some(s) => Some(low_token().map_err(|e| {
+            log::warn!("no Low integrity token: {e}");
+            s.refuse(CANT_SANDBOX)
+        })?),
+        None => None,
+    };
 
     // Only these three handles are inherited by the child.
     let inherited = [nul.get(), out.write.get(), err.write.get()];
@@ -322,37 +424,93 @@ fn create(exe: &Path, line: &str, cwd: &Path) -> Result<Started, IoError> {
     startup.lpAttributeList = attrs;
 
     let app = wide(&exe.to_string_lossy());
-    let mut cmd = wide(line);
     let dir = wide(&cwd.to_string_lossy());
-    let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: every buffer is NUL-terminated and outlives the call; `startup` is a valid STARTUPINFOEXW
-    // (EXTENDED_STARTUPINFO_PRESENT) whose attribute list is initialised.
-    let created = unsafe {
-        CreateProcessW(
-            PCWSTR(app.as_ptr()),
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            None,
-            PCWSTR(dir.as_ptr()),
-            (&raw const startup.StartupInfo).cast(),
-            &mut info,
-        )
+    let launch = |flags: PROCESS_CREATION_FLAGS| {
+        let mut cmd = wide(line);
+        let mut info = PROCESS_INFORMATION::default();
+        let si = &raw const startup.StartupInfo;
+        // SAFETY: every buffer is NUL-terminated and outlives the call; `startup` is a valid STARTUPINFOEXW
+        // (EXTENDED_STARTUPINFO_PRESENT) whose attribute list is initialised. A restricted copy of this
+        // process's own token needs no extra privilege to start a process with.
+        let created = unsafe {
+            match &token {
+                Some(t) => CreateProcessAsUserW(
+                    Some(t.get()),
+                    PCWSTR(app.as_ptr()),
+                    Some(PWSTR(cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    flags,
+                    None,
+                    PCWSTR(dir.as_ptr()),
+                    si,
+                    &mut info,
+                ),
+                None => CreateProcessW(
+                    PCWSTR(app.as_ptr()),
+                    Some(PWSTR(cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    flags,
+                    None,
+                    PCWSTR(dir.as_ptr()),
+                    si,
+                    &mut info,
+                ),
+            }
+        };
+        created.map(|()| info)
+    };
+    let flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    let created = if token.is_some() {
+        // No console.
+        let flags = flags | DETACHED_PROCESS;
+        // Out of rsb's own job when that job allows it, so the program's job
+        // can take the UI limits.
+        match launch(flags | CREATE_BREAKAWAY_FROM_JOB) {
+            // The outer job forbids breaking away: the program stays in it.
+            Err(e) if win32_code(&e) == ERROR_ACCESS_DENIED.0 => launch(flags),
+            r => r,
+        }
+    } else {
+        launch(flags | CREATE_NO_WINDOW)
     };
     // SAFETY: the list was initialised above and is no longer needed.
     unsafe { DeleteProcThreadAttributeList(attrs) };
-    created.map_err(|e| IoError::Spawn(spawn_reason(&e)))?;
+    let info = created.map_err(|e| IoError::Spawn(spawn_reason(&e)))?;
     let process = Owned(info.hProcess);
     let thread = Owned(info.hThread);
 
     // Into the job before the first instruction runs, so nothing it starts can escape.
+    let limited = match sandbox.map(|_| in_job(process.get())) {
+        // A job with UI limits cannot nest, so a program left inside rsb's
+        // own job (cargo's and some terminals' forbid breaking away) runs
+        // without them.
+        Some(Ok(true)) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                log::warn!("clipboard and window limits are off: rsb runs inside another job");
+            }
+            Ok(())
+        }
+        Some(Ok(false)) => limit_ui(&job),
+        Some(Err(e)) => Err(e),
+        None => Ok(()),
+    };
     // SAFETY: both handles are live.
-    if let Err(e) = unsafe { AssignProcessToJobObject(job.get(), process.get()) } {
+    let assigned = limited.and_then(|()| unsafe { AssignProcessToJobObject(job.get(), process.get()) });
+    if let Err(e) = assigned {
         // SAFETY: terminates the suspended child we just made.
-        let _ = unsafe { windows::Win32::System::Threading::TerminateProcess(process.get(), 1) };
-        return Err(IoError::Spawn(format!("job: {e}")));
+        let _ = unsafe { TerminateProcess(process.get(), 1) };
+        return Err(match sandbox {
+            Some(s) => {
+                log::warn!("a hardened program could not be put in its job: {e}");
+                s.refuse(CANT_SANDBOX)
+            }
+            None => IoError::Spawn(format!("job: {e}")),
+        });
     }
     // SAFETY: `thread` is the suspended main thread of the new process.
     unsafe { ResumeThread(thread.get()) };
@@ -361,9 +519,14 @@ fn create(exe: &Path, line: &str, cwd: &Path) -> Result<Started, IoError> {
     Ok(Started { process, job, out: out.read, err: err.read })
 }
 
+/// The Windows error code inside an `HRESULT` made from one.
+fn win32_code(e: &windows::core::Error) -> u32 {
+    (e.code().0 & 0xFFFF) as u32
+}
+
 /// A readable reason that never names a path.
 fn spawn_reason(e: &windows::core::Error) -> String {
-    let code = e.code().0 & 0xFFFF;
+    let code = win32_code(e);
     match code {
         2 | 3 => "the program or its folder was not found".into(),
         5 => "access to the program was denied".into(),
@@ -498,21 +661,36 @@ fn run_process(
 ) -> Result<ExecResult, IoError> {
     // The runtime checked this already; checking again costs nothing.
     let raw = spec.raw_tail.is_some();
-    if let Err(need) = grant.permissions.check_exec_args(&spec.program, (!raw).then_some(&spec.args[..])) {
+    let allows = |p: &Permissions| p.check_exec_args(&spec.program, (!raw).then_some(&spec.args[..]));
+    if let Err(need) = allows(&grant.permissions) {
         return Err(IoError::NotPermitted(need.to_string()));
     }
+    // Developer mode frees the command it approved, never the widget's other programs.
+    let sandboxed = grant.hardened && allows(&grant.permissions.approved_only(&grant.developer)).is_err();
+    let sandbox = sandboxed.then(|| Sandbox { need: need_of(&spec.program), memory: None });
+    if let Some(s) = &sandbox
+        && raw
+    {
+        return Err(s.refuse("installed looks can't run shell lines"));
+    }
     let exe = resolve_program(&spec.program)?;
+    if let Some(s) = &sandbox
+        && let Some(why) = hardened_refusal(&exe)
+    {
+        return Err(s.refuse(why));
+    }
     let line = command_line(&exe, spec);
     // Windows looks for DLLs, and many programs look for their config and
     // modules, in the working folder. A widget's own folder is the one place
     // its author (or a package) controls, so the default is the program's own
     // folder, which Windows searches first anyway. A widget that wants its own
-    // folder says so: `cwd = "."`.
+    // folder says so: `cwd = "."`. An installed look's program always starts
+    // in its own folder.
     let cwd = match &spec.cwd {
-        Some(c) => c.clone(),
-        None => exe.parent().map_or_else(|| grant.env.temp.clone(), Path::to_path_buf),
+        Some(c) if sandbox.is_none() => c.clone(),
+        _ => exe.parent().map_or_else(|| grant.env.temp.clone(), Path::to_path_buf),
     };
-    let started = create(&exe, &line, &cwd)?;
+    let started = create(&exe, &line, &cwd, sandbox.as_ref())?;
 
     let max = spec.max_output.clamp(1, limits::EXEC_MAX_OUTPUT);
     let limiter = Arc::new(Mutex::new(Limiter { window: Instant::now(), count: 0, dropped: 0 }));
@@ -588,29 +766,159 @@ fn run_process(
     })
 }
 
+// ------------------------------------------------------------ sandboxed run
+
+/// Why an installed look's program may not run, judged on the file its name
+/// resolved to: a block list, or an exe or folder the user can change (so a
+/// look's own download, or anything running as the user, could have put it
+/// there or swap it later). Refusing rather than trying the next PATH entry
+/// keeps the answer the same as what the user approved.
+fn hardened_refusal(exe: &Path) -> Option<&'static str> {
+    if let Some(why) = listed_block(&exe.to_string_lossy()) {
+        return Some(why);
+    }
+    // Writing (in a folder: adding a file), or giving oneself that right, as an owner always can.
+    let can_change = |path: &Path, flags| {
+        [FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER].into_iter().any(|access| writable(try_open(path, access, flags)))
+    };
+    if exe.parent().is_none_or(|folder| can_change(folder, FILE_FLAG_BACKUP_SEMANTICS)) {
+        return Some("in a folder any app can change");
+    }
+    if can_change(exe, FILE_ATTRIBUTE_NORMAL) {
+        return Some("any app can change it");
+    }
+    None
+}
+
+/// Opens `path` for `access` and closes it again. `Err` is the Windows error.
+fn try_open(path: &Path, access: FILE_ACCESS_RIGHTS, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<(), u32> {
+    let name = wide(&path.to_string_lossy());
+    // SAFETY: `name` is NUL-terminated and outlives the call; the handle is closed at once.
+    unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            access.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    }
+    .map(|h| drop(Owned(h)))
+    .map_err(|e| win32_code(&e))
+}
+
+/// Whether an open for writing means the user can write. Only "access
+/// denied" says no. Every other failure counts as writable: a sharing
+/// violation (a running copy of the exe) comes after the access check
+/// passed, and an error nobody expected must not let a program through.
+fn writable(open: Result<(), u32>) -> bool {
+    open != Err(ERROR_ACCESS_DENIED.0)
+}
+
+/// The `--check` child's memory cap.
+const HARDENED_MEMORY: usize = 1 << 30;
+
+/// Runs `exe` with `args` sandboxed (Low integrity, one process, no console,
+/// 1 GiB of memory) and returns its stdout, at most `max_out` bytes; stderr
+/// is dropped and the process is killed at `limit`. For `rsb install
+/// --check`, which runs `rsb.exe` itself, so no PATH lookup, block list or
+/// writable check applies. Over `limit` or over `max_out` is an error.
+pub fn run_hardened(exe: &Path, args: &[String], limit: Duration, max_out: usize) -> Result<Vec<u8>, String> {
+    let mut line = format!("\"{}\"", exe.to_string_lossy());
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote_arg(a));
+    }
+    let sandbox = Sandbox { need: need_of(&ProgramRef::Path(exe.to_path_buf())), memory: Some(HARDENED_MEMORY) };
+    let cwd = exe.parent().ok_or("the program has no folder")?;
+    let started = create(exe, &line, cwd, Some(&sandbox)).map_err(|e| e.to_string())?;
+    let read = |pipe: Owned, max: usize| {
+        std::thread::Builder::new()
+            .name("rsb-hardened-read".into())
+            .spawn(move || read_pipe(pipe, false, Sinkmode::Collect { max }))
+            .map_err(|e| format!("reader: {e}"))
+    };
+    let out = read(started.out, max_out)?;
+    // Drained and dropped, so a chatty program never blocks on it.
+    let err = read(started.err, 0)?;
+    let wait_ms = limit.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: the process handle is live.
+    let waited = unsafe { WaitForSingleObject(started.process.get(), wait_ms) };
+    // On a time out this ends the program; after an exit nothing is left in
+    // the job (one process). Either way the pipes close and the readers end.
+    // SAFETY: the job is live.
+    let _ = unsafe { TerminateJobObject(started.job.get(), 1) };
+    let out = out.join().map_err(|_| "the reader stopped".to_string())?;
+    let _ = err.join();
+    if waited != WAIT_OBJECT_0 {
+        return Err(format!("it ran over {} ms", limit.as_millis()));
+    }
+    if out.truncated {
+        return Err(format!("it printed over {max_out} bytes"));
+    }
+    Ok(out.bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use rsb_core::io::split_command_line;
-
     use super::*;
 
     #[test]
-    fn quoting_round_trips_through_the_windows_rules() {
-        let args = [
-            "plain",
-            "a b",
-            "say \"hi\"",
-            "back\\",
-            "tail\\\\\"x",
-            "",
-            "tab\there",
-            "C:\\Program Files\\x y\\",
-            "\\\\",
-        ];
-        let line =
-            std::iter::once("prog".to_string()).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
-        let words = split_command_line(&line);
-        assert_eq!(&words[1..], &args.map(String::from)[..]);
+    fn only_access_denied_means_not_writable() {
+        assert!(!writable(Err(ERROR_ACCESS_DENIED.0)));
+        assert!(writable(Ok(())));
+        // A sharing violation: a running copy, and the access check passed.
+        assert!(writable(Err(32)));
+        for other in [2, 3, 87, 1920] {
+            assert!(writable(Err(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_owner_who_may_not_write_can_still_change_it() {
+        let icacls = |path: &Path, args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(path).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let dir = std::env::temp_dir().join(format!("rsb-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("tool.exe");
+        std::fs::write(&exe, "x").unwrap();
+        // Everyone may read, nobody may add a file (denied: an administrator is also granted it by
+        // name); the folder is still this user's own.
+        icacls(&dir, &["/inheritance:r", "/grant:r", "*S-1-1-0:(OI)(CI)(RX)", "/deny", "*S-1-1-0:(WD)"]);
+        let write = try_open(&dir, FILE_WRITE_DATA, FILE_FLAG_BACKUP_SEMANTICS);
+        let why = hardened_refusal(&exe);
+        icacls(&dir, &["/reset", "/t"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!writable(write), "{write:?}");
+        assert_eq!(why, Some("in a folder any app can change"));
+    }
+
+    #[test]
+    fn a_hardened_job_carries_every_limit() {
+        use windows::Win32::System::JobObjects::QueryInformationJobObject;
+        let job = make_job(Some(&Sandbox { need: String::new(), memory: Some(1 << 30) })).unwrap();
+        limit_ui(&job).unwrap();
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut ui = JOBOBJECT_BASIC_UI_RESTRICTIONS::default();
+        for (class, out, size) in [
+            (JobObjectExtendedLimitInformation, (&raw mut info).cast(), size_of_val(&info)),
+            (JobObjectBasicUIRestrictions, (&raw mut ui).cast(), size_of_val(&ui)),
+        ] {
+            // SAFETY: `out` is a live buffer of the size passed and the job handle is live.
+            unsafe { QueryInformationJobObject(Some(job.get()), class, out, size as u32, None) }.unwrap();
+        }
+        let basic = info.BasicLimitInformation;
+        for flag in
+            [JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_PROCESS_MEMORY]
+        {
+            assert!(basic.LimitFlags.contains(flag), "{flag:?} is not in {:?}", basic.LimitFlags);
+        }
+        assert_eq!((basic.ActiveProcessLimit, info.ProcessMemoryLimit), (1, 1 << 30));
+        assert_eq!(ui.UIRestrictionsClass.0, 0xFF, "handles, clipboard, settings, atoms, desktop and sign-out");
     }
 
     #[test]

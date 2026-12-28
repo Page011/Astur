@@ -293,3 +293,58 @@ fn the_hub_drops_an_image_whose_key_is_not_its_services() {
     assert!(col.drain(Duration::from_millis(200)).iter().all(|e| !matches!(e, HubEvent::Image { .. })));
     hub.shutdown(WAIT);
 }
+
+/// The value a render's widget reads for the sample track at `now_ms`, its
+/// progress as media.luau works it out: the position moved on by the time
+/// since `position_at` while playing, over the length.
+fn sample_media_fraction(now_ms: i64) -> (Value, f64) {
+    let world = FakeWorld::with_sample_values_at(now_ms);
+    let (hub, col) = fake_hub(&world);
+    subscribe(&hub, ServiceId::Media, 1, None);
+    let v = col.value(ServiceId::Media, WAIT).and_then(|e| e.value).expect("the sample track arrives");
+    hub.shutdown(WAIT);
+    let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k} in {v:?}"));
+    let fraction = (num("position") + (now_ms as f64 - num("position_at")) / 1000.0) / num("length");
+    (v, fraction)
+}
+
+#[test]
+fn sample_media_position_follows_the_render_clock() {
+    // A clock from 2023 and one from 2027: the track is a quarter in at both.
+    for now_ms in [1_700_000_000_000, 1_800_000_000_000] {
+        let (v, fraction) = sample_media_fraction(now_ms);
+        assert_eq!(fraction, 0.25, "partly filled at {now_ms}: a minute into four");
+        assert_eq!(v, sample_media_fraction(now_ms).0, "the same moment gives the same value");
+    }
+}
+
+#[test]
+fn sample_system_values_vary_and_repeat() {
+    use rsb_services::fake::sample_system;
+    let pair = |n: u64| {
+        let v = sample_system(n);
+        (v.get("cpu").and_then(Value::as_f64), v.get("memory").and_then(Value::as_f64))
+    };
+    assert_eq!(pair(0), (Some(23.0), Some(41.0)), "the first second is the old fixed sample");
+    for n in 0..120 {
+        assert_eq!(check_value(ServiceId::System, &sample_system(n)), Ok(()), "second {n}");
+        assert_eq!(sample_system(n), sample_system(n + 60), "the sequence repeats every 60 s");
+        let (a, b, c) = (pair(n), pair(n + 1), pair(n + 2));
+        assert!(!(a.0 == b.0 && b.0 == c.0), "cpu is flat over seconds {n} to {}", n + 2);
+        assert!(!(a.1 == b.1 && b.1 == c.1), "memory is flat over seconds {n} to {}", n + 2);
+    }
+
+    // The world a render makes moves on by itself, once a second.
+    let world = FakeWorld::with_sample_values_at(1_800_000_000_000);
+    let (hub, col) = fake_hub(&world);
+    subscribe(&hub, ServiceId::System, 1, None);
+    let first = col.value(ServiceId::System, WAIT).and_then(|e| e.value).expect("a first sample");
+    let next = col.wait(Duration::from_millis(2500), |e| match e {
+        rsb_core::msg::HubEvent::Service(s) if s.service == ServiceId::System => {
+            s.value.clone().filter(|v| *v != first)
+        }
+        _ => None,
+    });
+    assert!(next.is_some(), "a new sample within a second or so of the first");
+    hub.shutdown(WAIT);
+}

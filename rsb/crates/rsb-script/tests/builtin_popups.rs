@@ -96,6 +96,7 @@ fn bench() -> Harness {
             dark: true,
             thread_time: Some(Arc::new(NoCpu)),
             heartbeat: heartbeat.clone(),
+            no_io: false,
         },
         Box::new(FakeHub(h.hub.clone(), heartbeat.clone(), h.hub_busy.clone())),
         Box::new(FakeSink(h.out.clone())),

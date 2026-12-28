@@ -140,6 +140,20 @@ pub struct PresetView {
     pub contrast: PresetContrast,
     /// A preset of the user's own that does not load: where and why. Its other fields are then empty.
     pub error: Option<String>,
+    /// The installed look the preset belongs to (`installed.json`).
+    pub installed: Option<PresetInstalled>,
+}
+
+/// An installed look, as the presets listing shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetInstalled {
+    pub author: String,
+    /// Installed from a file Astur has checked, and not changed since.
+    pub verified: bool,
+    /// A file of the look changed or went since it was installed.
+    pub edited: bool,
+    /// What the user approved for its widgets, in words.
+    pub allowed: Vec<String>,
 }
 
 /// One widget as `settings widgets` lists it, before `used` is added.

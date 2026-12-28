@@ -11,13 +11,14 @@ use rsb_core::config::{BUILTIN_PRESETS, is_user_preset_name};
 use rsb_core::contract::{ConfigFile, ErrorCode, FileHash, SettingsError, fixes};
 use rsb_core::diag::Severity;
 use rsb_core::fnv::Fnv1a64;
+use rsb_core::installed::MANIFEST_FILE;
 use rsb_core::paths::{MAX_SOURCE_BYTES, WIDGETS_DIR};
 use rsb_core::preset::Scheme;
 use rsb_core::time::LocalTime;
 
 use crate::args::RenderOpts;
 use crate::cfgload::{self, Built};
-use crate::{assets, paths, render_cmd};
+use crate::{assets, paths, reader, render_cmd};
 
 /// The clock every preview shows: 10:42 on a Wednesday.
 const PREVIEW_NOW: (i32, u8, u8, u8, u8) = (2026, 11, 25, 10, 42);
@@ -47,6 +48,10 @@ pub struct PreviewOpts {
     /// height, floating, ...) the user's. What switching to the preset and
     /// choosing its layout would show.
     pub zones_from_preset: bool,
+    /// A deny-all render (`IoGrant::no_io`): what an installed look gets in
+    /// a preview. The user's own widgets then get no free reads either, so
+    /// with `mine` one may show a PERMISSION plate the bar does not.
+    pub no_io: bool,
 }
 
 /// One drawn preview.
@@ -61,6 +66,8 @@ pub struct Preview {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    /// The plate texts of widgets stopped for using what they did not declare.
+    pub stopped: Vec<String>,
     /// Read from the cache instead of drawn.
     pub cached: bool,
 }
@@ -74,14 +81,18 @@ pub fn default_cache_dir() -> PathBuf {
 /// The key a cached picture is filed under: everything the picture depends
 /// on that its file name does not already say. `user_files` (the files the
 /// user's folder contributed, with their versions) is None for the preset as
-/// shipped.
-pub fn cache_key(dir: &Path, preset: &str, user_files: Option<&[(String, FileHash)]>) -> Option<u64> {
+/// shipped. A deny-all picture (`no_io`) has its own key, so it is never
+/// served for a normal one, or the other way round.
+pub fn cache_key(dir: &Path, preset: &str, user_files: Option<&[(String, FileHash)]>, no_io: bool) -> Option<u64> {
     let mut h = Fnv1a64::default();
     let mut piece = |bytes: &[u8]| {
         h.write(&(bytes.len() as u64).to_le_bytes());
         h.write(bytes);
     };
     piece(env!("CARGO_PKG_VERSION").as_bytes());
+    if no_io {
+        piece(b"no-io");
+    }
     piece(assets::base_css().as_bytes());
     piece(assets::preset_toml_in(dir, preset)?.as_bytes());
     piece(assets::preset_css_in(dir, preset)?.as_bytes());
@@ -98,47 +109,51 @@ pub fn cache_key(dir: &Path, preset: &str, user_files: Option<&[(String, FileHas
     Some(h.finish())
 }
 
-/// Most widget files looked at, and how deep, so a stray folder cannot make
-/// a preview slow.
+/// Most widget files of each kind looked at, and how deep, so a stray folder
+/// cannot make a preview slow.
 const MAX_WIDGET_FILES: usize = 256;
 const MAX_WIDGET_DEPTH: usize = 3;
 
-/// Every `.luau` file under the user's `widgets/` folder (helpers in
-/// `widgets/lib/` included) with its version, sorted by name, as the bar
+/// Every `.luau` and `.svg` file under the user's `widgets/` folder (helpers
+/// in `widgets/lib/` included) with its version, sorted by name, as the bar
 /// reads them. A `--mine` picture draws with these, so they belong in its
 /// key; a file too large to read counts as missing.
 fn widget_files(config_dir: &Path) -> Vec<(String, FileHash)> {
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, FileHash)>) {
+    // Apart, so a folder of icons never leaves a widget out.
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut [Vec<(String, FileHash)>; 2]) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
-            if out.len() >= MAX_WIDGET_FILES {
-                return;
-            }
             let name = entry.file_name().to_string_lossy().to_string();
             let rel_name = format!("{rel}/{name}");
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() && depth < MAX_WIDGET_DEPTH {
                 walk(&entry.path(), &rel_name, depth + 1, out);
-            } else if kind.is_file() && name.ends_with(".luau") {
+            } else if kind.is_file()
+                && let Some(i) = [".luau", ".svg"].iter().position(|ext| name.ends_with(ext))
+                && out[i].len() < MAX_WIDGET_FILES
+            {
                 let hash = cfgload::read_bytes_capped_hashed(&entry.path(), MAX_SOURCE_BYTES)
                     .ok()
                     .flatten()
                     .map_or(FileHash::Missing, |(_, h)| h);
-                out.push((rel_name, hash));
+                out[i].push((rel_name, hash));
             }
         }
     }
-    let mut out = Vec::new();
+    let mut out = [Vec::new(), Vec::new()];
     walk(&config_dir.join(WIDGETS_DIR), WIDGETS_DIR, 1, &mut out);
+    let mut out = out.concat();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
 /// The files a `--mine` picture depends on: the build's own list (`bar.toml`,
-/// `style.css` and its imports) and the user's widget scripts.
+/// `style.css` and its imports), the user's widget files, and the manifest,
+/// which says what installed widgets may do.
 fn mine_files(config_dir: &Path, built: &Built) -> Vec<(String, FileHash)> {
     let mut files = built.user_files.clone();
     files.extend(widget_files(config_dir));
+    files.push((MANIFEST_FILE.to_string(), reader::manifest_hash(config_dir)));
     files
 }
 
@@ -176,7 +191,14 @@ fn with_preset_zones(built: &mut Built, preset: &str, dir: &Path) {
 
 /// `glass-dark-1920x100-` or `glass-mine-dark-1920x125-`: the part of a file
 /// name before the key.
-fn file_prefix(name: &str, theme: Scheme, mine: bool, zones_from_preset: bool, width: u32, scale: f32) -> String {
+pub(crate) fn file_prefix(
+    name: &str,
+    theme: Scheme,
+    mine: bool,
+    zones_from_preset: bool,
+    width: u32,
+    scale: f32,
+) -> String {
     let kind = match (mine, zones_from_preset) {
         (false, _) => "",
         (true, false) => "-mine",
@@ -187,7 +209,7 @@ fn file_prefix(name: &str, theme: Scheme, mine: bool, zones_from_preset: bool, w
 
 /// Width and height of the PNG at `path` when it is whole (signature, header
 /// and closing chunk), else None.
-fn png_size(path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn png_size(path: &Path) -> Option<(u32, u32)> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len < 33 + PNG_END.len() as u64 {
@@ -210,7 +232,7 @@ fn png_size(path: &Path) -> Option<(u32, u32)> {
 
 /// Writes `bytes` to `target` through a temporary name, so a reader never
 /// sees half a file.
-fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let temp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
@@ -258,9 +280,13 @@ struct Job {
     built: std::sync::Arc<Built>,
     /// Where the widgets are read from: the user's folder, or none of theirs.
     widget_dir: PathBuf,
+    no_io: bool,
 }
 
-fn draw_job(job: &Job, opts: &PreviewOpts) -> Result<(u32, u32), SettingsError> {
+/// The picture's size and the widgets stopped for using what they do not declare.
+type DrawnJob = (u32, u32, Vec<String>);
+
+fn draw_job(job: &Job, opts: &PreviewOpts) -> Result<DrawnJob, SettingsError> {
     let render_opts = RenderOpts {
         out: PathBuf::new(),
         width: opts.width,
@@ -270,6 +296,7 @@ fn draw_job(job: &Job, opts: &PreviewOpts) -> Result<(u32, u32), SettingsError> 
         live: false,
         wait_ms: None,
         now: Some(preview_clock()),
+        no_io: job.no_io,
     };
     let failed = |why: String| {
         SettingsError::new(ErrorCode::RenderFailed, format!("could not draw the {} preview: {why}", job.name))
@@ -280,7 +307,7 @@ fn draw_job(job: &Job, opts: &PreviewOpts) -> Result<(u32, u32), SettingsError> 
     write_atomically(&job.path, &drawn.png).map_err(|e| failed(format!("the picture could not be saved: {e}")))?;
     let file = job.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     remove_older(dir, &job.prefix, &file);
-    Ok((drawn.width, drawn.height))
+    Ok((drawn.width, drawn.height, drawn.stopped))
 }
 
 /// Draws (or finds in the cache) `presets` in every scheme of `opts`. The
@@ -306,6 +333,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
     })?;
     // Shipped previews never read the user's folder, widgets included.
     let widget_dir = if opts.mine { opts.config_dir.clone() } else { cache.join("no-user-widgets") };
+    let manifest = crate::install::read_manifest(&opts.config_dir);
 
     let mut found: Vec<Option<Preview>> = Vec::new();
     let mut jobs: Vec<Job> = Vec::new();
@@ -342,7 +370,9 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
         if let (Some(files), true) = (mine.as_mut(), opts.zones_from_preset) {
             files.push(("zones=preset".to_string(), FileHash::Fnv(1)));
         }
-        let key = cache_key(&opts.config_dir, name, mine.as_deref())
+        // An installed look's preset draws with no I/O, and so does every one while the manifest is damaged.
+        let no_io = opts.no_io || manifest.as_ref().ok().is_none_or(|m| m.lists_preset(name));
+        let key = cache_key(&opts.config_dir, name, mine.as_deref(), no_io)
             .ok_or_else(|| SettingsError::new(ErrorCode::Internal, "a built-in preset has no files"))?;
         for theme in &opts.themes {
             let prefix = file_prefix(name, *theme, opts.mine, opts.zones_from_preset, opts.width, opts.scale);
@@ -356,6 +386,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
                 width: 0,
                 height: 0,
                 scale: opts.scale,
+                stopped: Vec::new(),
                 cached: true,
             };
             // A file by that name that is not a picture of the size asked for is drawn again.
@@ -371,6 +402,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
                         prefix,
                         built: built.clone(),
                         widget_dir: if users { opts.config_dir.clone() } else { widget_dir.clone() },
+                        no_io,
                     });
                 }
             }
@@ -378,7 +410,7 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
         }
     }
     for batch in jobs.chunks(MAX_PARALLEL) {
-        let sizes: Vec<Result<(u32, u32), SettingsError>> = std::thread::scope(|scope| {
+        let sizes: Vec<Result<DrawnJob, SettingsError>> = std::thread::scope(|scope| {
             let handles: Vec<_> = batch.iter().map(|job| scope.spawn(|| draw_job(job, opts))).collect();
             handles
                 .into_iter()
@@ -394,9 +426,9 @@ pub fn render(presets: &[String], opts: &PreviewOpts) -> Result<Vec<Preview>, Se
                 .collect()
         });
         for (job, size) in batch.iter().zip(sizes) {
-            let (w, h) = size?;
+            let (w, h, stopped) = size?;
             if let Some(p) = found[job.index].as_mut() {
-                (p.width, p.height) = (w, h);
+                (p.width, p.height, p.stopped) = (w, h, stopped);
             }
         }
     }
@@ -414,7 +446,7 @@ mod tests {
 
     fn key_of(dir: &TempDir, preset: &str) -> u64 {
         let built = cfgload::build_as(dir.path(), preset);
-        cache_key(dir.path(), preset, Some(&mine_files(dir.path(), &built))).unwrap()
+        cache_key(dir.path(), preset, Some(&mine_files(dir.path(), &built)), false).unwrap()
     }
 
     #[test]
@@ -470,28 +502,108 @@ mod tests {
         );
         let helper = key_of(&dir, "glass");
         assert_ne!(edited, helper, "a helper under lib counts");
+        write(&dir, "widgets/icon.svg", "<svg/>");
+        let icon = key_of(&dir, "glass");
+        assert_ne!(helper, icon, "an icon counts");
         write(
             &dir,
             "widgets/notes.txt",
             "not a script
 ",
         );
-        assert_eq!(helper, key_of(&dir, "glass"), "a file that is not a script does not");
+        assert_eq!(icon, key_of(&dir, "glass"), "a file no widget draws with does not");
+        // More icons than are looked at, in a folder listed before the widget.
+        std::fs::create_dir_all(dir.path().join("widgets/a")).unwrap();
+        for i in 0..=MAX_WIDGET_FILES {
+            write(&dir, &format!("widgets/a/{i}.svg"), "<svg/>");
+        }
+        let icons = key_of(&dir, "glass");
+        write(&dir, "widgets/clock.luau", "return {} -- y\n");
+        assert_ne!(icons, key_of(&dir, "glass"), "the widget still counts");
     }
 
     #[test]
     fn the_shipped_key_ignores_the_users_files() {
         let dir = TempDir::new("pv");
-        let shipped = cache_key(dir.path(), "glass", None).unwrap();
+        let shipped = cache_key(dir.path(), "glass", None, false).unwrap();
         write(&dir, "style.css", ":root { --accent: #e5a50a; }\n");
-        assert_eq!(shipped, cache_key(dir.path(), "glass", None).unwrap());
+        assert_eq!(shipped, cache_key(dir.path(), "glass", None, false).unwrap());
         let built = cfgload::build_as(dir.path(), "glass");
         assert_ne!(
             shipped,
-            cache_key(dir.path(), "glass", Some(&mine_files(dir.path(), &built))).unwrap(),
+            cache_key(dir.path(), "glass", Some(&mine_files(dir.path(), &built)), false).unwrap(),
             "mine and shipped never share a file"
         );
-        assert_eq!(cache_key(dir.path(), "no-such-preset", None), None);
+        assert_eq!(cache_key(dir.path(), "no-such-preset", None, false), None);
+        assert_ne!(shipped, cache_key(dir.path(), "glass", None, true).unwrap(), "a deny-all picture is another one");
+    }
+
+    /// A user preset `mine` whose bar holds `widgets` (ref, source).
+    fn preset_with(dir: &TempDir, widgets: &[(&str, &str)]) -> PreviewOpts {
+        let refs: Vec<String> = widgets.iter().map(|(r, _)| format!("\"{r}\"")).collect();
+        std::fs::create_dir_all(dir.path().join("presets")).unwrap();
+        write(dir, "presets/mine.toml", &format!("[[bar]]\nleft = [{}]\n", refs.join(", ")));
+        for (r, src) in widgets {
+            std::fs::create_dir_all(dir.path().join("widgets").join(r).parent().unwrap()).unwrap();
+            write(dir, &format!("widgets/{r}.luau"), src);
+        }
+        PreviewOpts {
+            config_dir: dir.path().to_path_buf(),
+            cache_dir: Some(dir.path().join("cache")),
+            themes: vec![Scheme::Dark],
+            width: 800,
+            scale: 1.0,
+            mine: false,
+            zones_from_preset: false,
+            no_io: true,
+        }
+    }
+
+    fn stop(widget: &str, need: &str) -> String {
+        format!("PERMISSION - {widget} needs {need}; add it to permissions")
+    }
+
+    #[test]
+    fn preview_no_io_reports_permission_stops() {
+        let dir = TempDir::new("pv");
+        let get = |declared: &str| {
+            format!(
+                "local rsb = require(\"@rsb\")\nreturn rsb.widget {{\n    permissions = {{ {declared} }},\n    setup = function()\n        local shown = rsb.state(\"waiting\")\n        rsb.task.spawn(function()\n            local r = rsb.http.get(\"https://example.com/\")\n            shown.value = if r.ok then \"online\" else \"offline\"\n        end)\n        return rsb.text {{ text = function() return shown.value end }}\n    end,\n}}\n"
+            )
+        };
+        let (sneaks, declares) = (get(""), get("net = { \"example.com\" }"));
+        let opts = preset_with(&dir, &[("my/sneak", &sneaks), ("my/calm", &declares)]);
+        let got = render(&["mine".to_string()], &opts).expect("the preview draws");
+        assert!(!got[0].cached);
+        // The widget that declares the host is only told `Denied` and draws offline.
+        assert_eq!(got[0].stopped, vec![stop("my/sneak", "net:example.com")]);
+    }
+
+    // Under no_io a hand-made widget gets no free reads, so reading the window
+    // it does not declare stops it.
+    #[test]
+    fn preview_no_io_reports_a_free_read_as_a_stop() {
+        let dir = TempDir::new("pv");
+        let peek = "local rsb = require(\"@rsb\")\nreturn rsb.widget {\n    setup = function()\n        return rsb.text { text = function() return rsb.services.window.title or \"\" end }\n    end,\n}\n";
+        let got = render(&["mine".to_string()], &preset_with(&dir, &[("my/peek", peek)])).expect("the preview draws");
+        assert_eq!(got[0].stopped, vec![stop("my/peek", "read:window")]);
+    }
+
+    #[test]
+    fn a_picture_drawn_under_another_manifest_is_not_served() {
+        let dir = TempDir::new("pv");
+        let opts = PreviewOpts { no_io: false, ..preset_with(&dir, &[]) };
+        let cached = |preset: &str| render(&[preset.to_string()], &opts).expect("the preview draws")[0].cached;
+        // Drawn with no I/O while the manifest is damaged, a built-in preset's picture too.
+        write(&dir, "installed.json", "{ not json");
+        assert!(!cached("glass") && !cached("mine"));
+        write(&dir, "installed.json", r#"{"version":1,"looks":{}}"#);
+        assert!(!cached("glass") && !cached("mine"), "repaired: drawn again");
+        assert!(cached("glass") && cached("mine"));
+        // What the user approved changed: the widgets may do something else now.
+        let looks = r#"{"version":1,"looks":{"a-b":{"title":"","author":"a","hash":"","files":{}}}}"#;
+        write(&dir, "installed.json", looks);
+        assert!(!cached("mine"), "another manifest");
     }
 
     #[test]
@@ -501,9 +613,9 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("presets")).unwrap();
         write(&dir, "presets/mine.toml", "[[bar]]\nheight = 40\n");
         assert!(is_preset(dir.path(), "mine"));
-        let before = cache_key(dir.path(), "mine", Some(&[])).unwrap();
+        let before = cache_key(dir.path(), "mine", Some(&[]), false).unwrap();
         write(&dir, "presets/mine.css", "bar { color: red; }\n");
-        assert_ne!(before, cache_key(dir.path(), "mine", Some(&[])).unwrap(), "an edit is a new picture");
+        assert_ne!(before, cache_key(dir.path(), "mine", Some(&[]), false).unwrap(), "an edit is a new picture");
     }
 
     #[test]
@@ -580,6 +692,7 @@ mod tests {
             scale: 1.0,
             mine: false,
             zones_from_preset: false,
+            no_io: false,
         };
         let err = render(&["nope".to_string()], &opts).unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownPreset);

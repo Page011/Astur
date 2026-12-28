@@ -166,7 +166,7 @@ pub static API_TYPES: &[ApiType] = &[
     t(
         "Permissions",
         "",
-        "{ exec: { string }?, file: { string }?, net: { string }?, control: { \"audio\" | \"media\" | \"workspaces\" | \"microphone\" | \"bluetooth\" | \"apps\" | \"power\" | \"wifi\" | \"session\" }?, read: { \"window\" | \"media\" | \"network\" | \"bluetooth\" | \"apps\" | \"wifi\" }?, overlay: boolean?, popups: { string }? }",
+        "{ exec: { string | { string } }?, file: { string }?, net: { string }?, control: { \"audio\" | \"media\" | \"workspaces\" | \"microphone\" | \"bluetooth\" | \"apps\" | \"power\" | \"wifi\" | \"session\" }?, read: { \"window\" | \"media\" | \"network\" | \"bluetooth\" | \"apps\" | \"wifi\" }?, overlay: boolean?, popups: { string }? }",
         "What the widget may do besides drawing and reading services (read: private service values; user widgets get window, media and network without asking; session: restart, shut down, sign out; overlay: a popup that covers the monitor; popups: open or close another widget's popup by name)",
     ),
     t(
@@ -267,7 +267,7 @@ pub static API_TYPES: &[ApiType] = &[
     t(
         "AnimateOptions",
         "",
-        "{ duration: Duration?, easing: string?, delay: Duration?, iterations: number?, direction: string?, fill: string?, restart: any? }",
+        "{ duration: Duration?, easing: string?, delay: Duration?, iterations: (number | \"infinite\")?, direction: string?, fill: string?, restart: any? }",
         "restart: the animation starts again from the start whenever this value changes",
     ),
     t("FileOptions", "", "{ max_bytes: number? }", "Default 1 MiB, max 8 MiB"),

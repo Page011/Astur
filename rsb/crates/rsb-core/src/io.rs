@@ -7,6 +7,7 @@
 //! Error and result text never holds an absolute path or anything else from
 //! the machine beyond what the widget itself asked for.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -167,6 +168,15 @@ pub struct IoGrant {
     /// folder would hold other widgets' files.
     pub widget_dir: PathBuf,
     pub env: PathEnv,
+    /// An installed look's widget: its programs run sandboxed (Low
+    /// integrity, one process, block lists), but for what `developer` holds.
+    pub hardened: bool,
+    /// Item ids approved in developer mode. An `exec:` one runs unsandboxed.
+    pub developer: BTreeSet<String>,
+    /// A deny-all render (`rsb render --no-io`, look previews): every
+    /// request is answered `Denied` at once, and only the widget's own
+    /// folder can be read.
+    pub no_io: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +341,35 @@ pub fn split_command_line(line: &str) -> Vec<String> {
     words
 }
 
+/// Quotes one argument for a Windows command line so `split_command_line`
+/// (and the C runtime) read it back unchanged.
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
 /// Request headers a widget may not set: they would change how the request
 /// is framed or routed, or which host it reaches.
 pub const FORBIDDEN_HEADERS: &[&str] =
@@ -384,6 +423,25 @@ mod tests {
         assert_eq!(split_command_line("x a|b & c %PATH%"), s(&["x", "a|b", "&", "c", "%PATH%"]));
         assert_eq!(split_command_line(r"C:\dir\x.exe"), s(&[r"C:\dir\x.exe"]));
         assert!(split_command_line("   ").is_empty());
+    }
+
+    #[test]
+    fn quoting_round_trips_through_the_windows_rules() {
+        let args = [
+            "plain",
+            "a b",
+            "say \"hi\"",
+            "back\\",
+            "tail\\\\\"x",
+            "",
+            "tab\there",
+            "C:\\Program Files\\x y\\",
+            "\\\\",
+        ];
+        let line =
+            std::iter::once("prog".to_string()).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
+        let words = split_command_line(&line);
+        assert_eq!(&words[1..], &args.map(String::from)[..]);
     }
 
     #[test]
