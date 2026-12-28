@@ -345,6 +345,71 @@ fn render_draws_the_default_bar_with_sample_values() {
     assert!(!dir.join("none").exists(), "render never creates the config folder");
 }
 
+/// `rsb render` (with `--no-io` when asked) of a config made of `files`;
+/// returns stdout, the log text and the picture's size in bytes.
+fn render_with(tag: &str, files: &[(&str, &str)], no_io: bool) -> (String, String, u64) {
+    let dir = scratch(tag);
+    let (cfg, logs, png) = (dir.join("cfg"), dir.join("logs"), dir.join("x.png"));
+    for (rel, text) in files {
+        write(&cfg, rel, text);
+    }
+    let mut c = rsb(tag);
+    c.args(["render", "--out"])
+        .arg(&png)
+        .args(["--wait-ms", "900", "--config-dir"])
+        .arg(&cfg)
+        .arg("--log-dir")
+        .arg(&logs);
+    if no_io {
+        c.arg("--no-io");
+    }
+    let (code, out, err) = run(&mut c);
+    assert_eq!(code, 0, "{out} {err}");
+    let size = std::fs::metadata(&png).map_or(0, |m| m.len());
+    (out, std::fs::read_to_string(logs.join("rsb.log")).unwrap_or_default(), size)
+}
+
+const WHOAMI: &str = "local rsb = require(\"@rsb\")\nreturn rsb.widget {\n    permissions = { exec = { \"whoami\" } },\n    setup = function()\n        local shown = rsb.state(\"waiting\")\n        rsb.task.spawn(function()\n            local r = rsb.exec.run({ \"whoami\" })\n            shown.value = if r.ok then \"ran\" else \"offline\"\n            rsb.log.info(\"whoami \" .. shown.value .. \": \" .. (r.error or \"\"))\n        end)\n        return rsb.text { text = function() return shown.value end }\n    end,\n}\n";
+
+#[test]
+fn render_no_io_draws_without_running_programs() {
+    let (out, log, size) = render_with(
+        "noio-exec",
+        &[("widgets/whoami.luau", WHOAMI), ("bar.toml", "config_version = 1\n[[bar]]\nleft = [\"whoami\"]\n")],
+        true,
+    );
+    assert!(size > 1000, "a picture was written: {out}");
+    assert!(out.contains("0 plates"), "{out}");
+    assert!(log.contains("whoami offline: access denied"), "the program was refused softly:\n{log}");
+    assert!(!log.contains("whoami ran") && !log.contains("PERMISSION"), "{log}");
+}
+
+#[test]
+fn render_no_io_draws_a_looks_svg() {
+    let dir = scratch("noio-svg-elsewhere");
+    let elsewhere = dir.join("dot.svg");
+    let dot =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"8\"/></svg>";
+    std::fs::write(&elsewhere, dot).unwrap();
+    let elsewhere = elsewhere.to_string_lossy().replace('\\', "/");
+    // Its own SVG, and one it declares elsewhere: only the own one may draw.
+    let badge = format!(
+        "local rsb = require(\"@rsb\")\nreturn rsb.widget {{\n    permissions = {{ file = {{ \"{elsewhere}\" }} }},\n    setup = function()\n        return rsb.row {{ rsb.image {{ src = \"badge.svg\" }}, rsb.icon {{ svg = \"{elsewhere}\" }} }}\n    end,\n}}\n"
+    );
+    let files = [
+        ("widgets/page011/badge.luau", badge.as_str()),
+        ("widgets/page011/badge.svg", dot),
+        ("bar.toml", "config_version = 1\n[[bar]]\nleft = [\"page011/badge\"]\n"),
+    ];
+    let failed = |log: &str| log.lines().filter(|l| l.contains("an image could not be loaded")).count();
+    let (out, log, _) = render_with("noio-svg-normal", &files, false);
+    assert_eq!(failed(&log), 0, "both draw with I/O: {out}\n{log}");
+    let (out, log, size) = render_with("noio-svg", &files, true);
+    assert!(size > 1000 && out.contains("0 plates"), "{out}\n{log}");
+    assert_eq!(failed(&log), 1, "only the declared one is refused:\n{log}");
+    assert!(log.contains("an image could not be loaded: not permitted"), "{log}");
+}
+
 /// Renders `cfg` and returns stdout and the log text.
 fn render_config(tag: &str, files: &[(&str, &str)]) -> (String, String) {
     let dir = scratch(tag);
@@ -395,6 +460,32 @@ fn several_problems_say_how_many_more_the_log_holds_and_the_log_holds_them() {
     assert!(format.contains("WARN") && format.contains("bar.toml:5:"), "{format}");
     let typo = log.lines().find(|l| l.contains("unknown option 'fromat'")).unwrap_or_else(|| panic!("{log}"));
     assert!(typo.contains("WARN") && typo.contains("bar.toml:6:"), "{typo}");
+}
+
+/// The studio look drawn as the showcase and the gallery draw it: deny-all
+/// I/O, a fixed clock and a 2.5 s wait (mid-second, so the per-second system
+/// samples land the same way each run). Every widget reads only what it
+/// declares, so nothing stops on a permission.
+#[test]
+fn render_of_studio_has_no_permission_stops() {
+    const ID: &str = "page011-studio";
+    let look = rsb_core::look::parse(STUDIO).expect("the studio fixture");
+    let dir = scratch("studio");
+    let (cfg, logs, png) = (dir.join("cfg"), dir.join("logs"), dir.join("studio.png"));
+    for (rel, text) in look.installed_files() {
+        write(&cfg, &rel, text);
+    }
+    let (code, out, err) = run(rsb("studio")
+        .arg("--config-dir")
+        .arg(&cfg)
+        .arg("--log-dir")
+        .arg(&logs)
+        .args(["render", "--preset", ID, "--no-io", "--now", "2026-11-25T11:10:00", "--wait-ms", "2500", "--out"])
+        .arg(&png));
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(std::fs::metadata(&png).is_ok_and(|m| m.len() > 1000), "a picture was written");
+    let log = std::fs::read_to_string(logs.join("rsb.log")).unwrap_or_default();
+    assert!(!out.contains("PERMISSION") && !log.contains("PERMISSION"), "{out}\n{log}");
 }
 
 /// Starts a bar that stops itself after `seconds`, offscreen and without
@@ -504,4 +595,278 @@ fn a_running_bar_answers_every_command_and_stops_cleanly() {
     // A real run has no fake services, so no service_command line; the work area is read at start and at register.
     assert!(stats.contains("\"event\":\"workarea\"") && stats.contains("\"when\":\"start\""), "{stats}");
     assert!(!stats.contains("\"event\":\"service_command\""), "{stats}");
+}
+
+// ---------------------------------------------------------------- install --check
+//
+// Every check runs with its own RSB_LOOKS_DIR, config and log folders, and
+// starts the Low-integrity sandbox child. Under cargo the child stays inside
+// cargo's job, so it runs without the UI limits.
+
+const STUDIO: &str = include_str!("looks/page011-studio.rsblook");
+
+/// `rsb install --check <file> [extra]` with its own folders under `dir`:
+/// (exit code, the JSON line, stderr).
+fn check_look(dir: &Path, file: &Path, extra: &[&str]) -> (i32, serde_json::Value, String) {
+    let (code, out, err) = run(rsb("look")
+        .env("RSB_LOOKS_DIR", dir.join("looks"))
+        .args(["install", "--check"])
+        .arg(file)
+        .args(extra)
+        .arg("--config-dir")
+        .arg(dir.join("cfg"))
+        .arg("--log-dir")
+        .arg(dir.join("logs")));
+    (code, json_line(&out), err)
+}
+
+/// A look by Ann with one widget, `ann/meter`, whose source is `meter`.
+fn tiny_look(meter: &str) -> String {
+    format!(
+        "rsblook = 1\nid = \"ann-tiny\"\ntitle = \"Tiny\"\nauthor = \"Ann\"\ndescription = \"A tiny bar.\"\ntags = [\"widgets\"]\n\n[widgets]\n\"ann/meter\" = \"A meter.\"\n\n[files]\n\"preset.toml\" = '''\n[[bar]]\nleft = [\"ann/meter\"]\ncenter = []\nright = [\"clock\"]\n\n[about]\ntitle = \"Tiny\"\ndescription = \"A tiny bar.\"\nschemes = [\"dark\", \"light\"]\ntune = [{{ var = \"accent\", label = \"Accent\" }}]\n'''\n\"preset.css\" = '''bar {{ background: #000; }}\n'''\n\"widgets/ann/meter.luau\" = '''{meter}'''\n"
+    )
+}
+
+/// The folder under `dir` a check keeps the copy with `hash` in.
+fn saved_in(dir: &Path, hash: &serde_json::Value) -> PathBuf {
+    let hex = hash.as_str().unwrap().strip_prefix("sha256:").unwrap();
+    assert_eq!(hex.len(), 64);
+    dir.join("looks").join(&hex[..32])
+}
+
+/// The whole reply, which Settings' own tests read too. `RSB_BLESS=1`
+/// rewrites it; docs\settings.md describes it.
+#[test]
+fn install_check_reports_the_studio_sample() {
+    let dir = scratch("look-studio");
+    let file = dir.join("page011-studio.rsblook");
+    std::fs::write(&file, STUDIO).unwrap();
+    let (code, mut v, err) = check_look(&dir, &file, &[]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    // The pictures were copied out to where a Low process cannot change them.
+    let folder = saved_in(&dir, &v["hash"]).join("previews");
+    for p in v["previews"].as_array_mut().unwrap() {
+        let name = format!("{}-1440.png", p["theme"].as_str().unwrap());
+        assert_eq!(PathBuf::from(p["path"].as_str().unwrap()), folder.join(&name));
+        assert!(folder.join(&name).is_file(), "{name}");
+        p["path"] = format!("C:\\looks\\{name}").into();
+    }
+    v["hash"] = format!("sha256:{}", "0".repeat(64)).into();
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden").join("look_check.json");
+    if std::env::var_os("RSB_BLESS").is_some() {
+        std::fs::write(&golden, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+    let want: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&golden).unwrap()).unwrap();
+    assert_eq!(v, want);
+}
+
+#[test]
+fn install_check_saves_the_bytes_it_checked() {
+    let dir = scratch("look-saves");
+    let file = dir.join("studio.rsblook");
+    std::fs::write(&file, STUDIO).unwrap();
+    std::fs::write(format!("{}:Zone.Identifier", file.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let (code, v, err) = check_look(&dir, &file, &["--theme", "dark", "--width", "800"]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(v["downloaded"], true);
+    let saved = saved_in(&dir, &v["hash"]);
+    assert_eq!(std::fs::read(saved.join("source.rsblook")).unwrap(), STUDIO.as_bytes());
+    let check: serde_json::Value = serde_json::from_slice(&std::fs::read(saved.join("check.json")).unwrap()).unwrap();
+    let declared = serde_json::json!({"read": ["media"], "control": ["media"]});
+    assert_eq!(check, serde_json::json!({"widgets": {"page011/nowplaying": declared, "page011/sysgraph": {}}}));
+    assert_eq!(v["previews"].as_array().unwrap().len(), 1);
+    // Changing the file after the check leaves the checked copy as it was.
+    std::fs::write(&file, STUDIO.replace("Studio", "Stolen")).unwrap();
+    assert_eq!(std::fs::read(saved.join("source.rsblook")).unwrap(), STUDIO.as_bytes());
+}
+
+#[test]
+fn install_check_finds_the_conflicts_install_would() {
+    let dir = scratch("look-conflict");
+    let file = sample_look(&dir, "page011-studio.rsblook");
+    write(&dir.join("cfg"), "widgets/page011/mine.luau", "return 1\n");
+    let (code, v, _) = check_look(&dir, &file, &[]);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("look_conflict")), "{v}");
+}
+
+#[test]
+fn install_gives_a_widget_only_what_was_approved() {
+    let dir = scratch("look-approve");
+    let meter = "local rsb = require(\"@rsb\")\nreturn rsb.widget {\n\tpermissions = { exec = { {\"tasklist\", \"/fo\", \"csv\"}, \"cmd\" }, read = { \"media\" } },\n\tsetup = function() return rsb.text(\"m\") end,\n}\n";
+    let file = dir.join("tiny.rsblook");
+    std::fs::write(&file, tiny_look(meter)).unwrap();
+    let (hash, _) = checked_hash("look-approve", &dir, &file);
+    let (tasklist, manifest) = (r#"exec:["tasklist","/fo","csv"]"#, dir.join("cfg").join("installed.json"));
+    let install = |items: &[&str], developer: bool| {
+        let approve: Vec<String> = items.iter().map(|i| format!("ann/meter={i}")).collect();
+        let mut args = vec!["install", hash.as_str()];
+        args.extend(approve.iter().flat_map(|a| ["--approve", a.as_str()]));
+        args.extend(developer.then_some("--developer"));
+        look_cmd("look-approve", &dir, &args)
+    };
+    let given = || {
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        m["looks"]["ann-tiny"]["widgets"]["ann/meter"].clone()
+    };
+    let (code, v) = install(&["exec:cmd"], false);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("bad_value")), "{v}");
+    assert!(!dir.join("cfg").exists(), "nothing is written");
+    assert_eq!(install(&["read:media", tasklist], false).0, 0);
+    assert_eq!(given(), serde_json::json!({"approved": [tasklist, "read:media"], "developer": []}));
+    assert_eq!(install(&["exec:cmd"], true).0, 0);
+    assert_eq!(given(), serde_json::json!({"approved": ["exec:cmd"], "developer": ["exec:cmd"]}));
+}
+
+#[test]
+fn two_checks_of_one_look_at_once_both_succeed() {
+    let dir = scratch("look-twice");
+    let file = dir.join("studio.rsblook");
+    std::fs::write(&file, STUDIO).unwrap();
+    let start = || {
+        rsb("look-twice")
+            .env("RSB_LOOKS_DIR", dir.join("looks"))
+            .args(["install", "--check"])
+            .arg(&file)
+            .arg("--config-dir")
+            .arg(dir.join("cfg"))
+            .arg("--log-dir")
+            .arg(dir.join("logs"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (start(), start());
+    for child in [a, b] {
+        let out = child.wait_with_output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{line}\n{}", String::from_utf8_lossy(&out.stderr));
+        let v = json_line(&line);
+        assert_eq!(v["previews"].as_array().unwrap().len(), 2, "{v}");
+    }
+}
+
+#[test]
+fn install_check_refuses_a_bad_look() {
+    let dir = scratch("look-bad");
+    let meter = "local rsb = require(\"@rsb\")\nreturn rsb.widget { setup = function() return rsb.text(\"m\") end }\n";
+    let file = dir.join("bad.rsblook");
+    std::fs::write(&file, tiny_look(meter).replace("id = \"ann-tiny\"", "id = \"bob-tiny\"")).unwrap();
+    let (code, v, err) = check_look(&dir, &file, &[]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!((v["ok"].clone(), v["error"]["code"].clone()), (false.into(), "bad_look".into()));
+    assert_eq!(v["error"]["message"], "id must start with 'ann-'");
+    assert!(err.starts_with("rsb: id must start with 'ann-'"), "{err}");
+    std::fs::write(&file, "hello").unwrap();
+    let (code, v, _) = check_look(&dir, &file, &[]);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("bad_look")));
+    assert!(!dir.join("looks").exists(), "nothing is saved for a bad look");
+}
+
+#[test]
+fn install_check_refuses_a_stream_path() {
+    let dir = scratch("look-stream");
+    let file = dir.join("studio.rsblook");
+    std::fs::write(&file, STUDIO).unwrap();
+    for path in [PathBuf::from(format!("{}:Zone.Identifier", file.display())), PathBuf::from("NUL")] {
+        let (code, v, _) = check_look(&dir, &path, &[]);
+        assert_eq!((code, v["error"]["code"].as_str()), (2, Some("bad_usage")), "{}: {v}", path.display());
+    }
+    assert!(!dir.join("looks").exists(), "nothing is saved");
+}
+
+#[test]
+fn install_check_refuses_a_widget_that_reads_what_it_does_not_declare() {
+    let dir = scratch("look-undeclared");
+    let meter = "local rsb = require(\"@rsb\")\nreturn rsb.widget {\n\tsetup = function()\n\t\treturn rsb.text(rsb.services.window.title or \"\")\n\tend,\n}\n";
+    let file = dir.join("reads.rsblook");
+    std::fs::write(&file, tiny_look(meter)).unwrap();
+    let (code, v, _) = check_look(&dir, &file, &[]);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("bad_look")), "{v}");
+    assert_eq!(v["error"]["message"], "PERMISSION - ann/meter needs read:window; add it to permissions");
+}
+
+/// `rsb install` and `rsb uninstall` on a scratch config folder, with
+/// `RSB_LOOKS_DIR` in the scratch folder too, so no test reaches the user's.
+fn look_cmd(tag: &str, dir: &Path, args: &[&str]) -> (i32, serde_json::Value) {
+    let (code, out, _) = run(rsb(tag)
+        .env("RSB_LOOKS_DIR", dir.join("looks"))
+        .args(args)
+        .arg("--config-dir")
+        .arg(dir.join("cfg"))
+        .arg("--log-dir")
+        .arg(dir.join("logs")));
+    (code, json_line(&out))
+}
+
+#[test]
+fn install_and_uninstall_refuse_what_they_cannot_find() {
+    let dir = scratch("look-refusals");
+    let (code, v) = look_cmd("look-refusals", &dir, &["uninstall", "page011-studio"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("not_installed")), "{v}");
+    let (code, v) = look_cmd("look-refusals", &dir, &["install", "sha256:not-a-hash"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("bad_usage")), "{v}");
+    assert!(!dir.join("cfg").join("installed.json").exists());
+}
+
+/// A sample look, copied into the scratch folder.
+fn sample_look(dir: &Path, name: &str) -> PathBuf {
+    let to = dir.join(name);
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("looks").join(name), &to).unwrap();
+    to
+}
+
+fn checked_hash(tag: &str, dir: &Path, file: &Path) -> (String, serde_json::Value) {
+    let (code, v) = look_cmd(tag, dir, &["install", "--check", file.to_str().unwrap(), "--theme", "dark"]);
+    assert_eq!(code, 0, "{v}");
+    (v["hash"].as_str().unwrap().to_string(), v)
+}
+
+#[test]
+fn install_never_reads_the_original_path() {
+    let dir = scratch("look-original");
+    let file = sample_look(&dir, "page011-studio.rsblook");
+    let (hash, _) = checked_hash("look-original", &dir, &file);
+    std::fs::remove_file(&file).unwrap();
+    let (code, v) = look_cmd("look-original", &dir, &["install", &hash]);
+    assert_eq!((code, v["kind"].as_str()), (0, Some("look_installed")), "{v}");
+    assert!(dir.join("cfg").join("presets").join("page011-studio.toml").exists());
+    assert!(dir.join("cfg").join("installed.json").exists());
+}
+
+#[test]
+fn install_refuses_a_changed_saved_copy() {
+    let dir = scratch("look-changed");
+    let file = sample_look(&dir, "page011-studio.rsblook");
+    let (hash, _) = checked_hash("look-changed", &dir, &file);
+    let saved = saved_in(&dir, &hash.clone().into()).join("source.rsblook");
+    let mut bytes = std::fs::read(&saved).unwrap();
+    bytes.extend_from_slice(b"\n# changed\n");
+    std::fs::write(&saved, bytes).unwrap();
+    let (code, v) = look_cmd("look-changed", &dir, &["install", &hash]);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("file_changed")), "{v}");
+    assert!(!dir.join("cfg").join("installed.json").exists());
+}
+
+#[test]
+fn check_reports_an_installed_look_as_same_or_not() {
+    let dir = scratch("look-same");
+    let file = sample_look(&dir, "page011-studio.rsblook");
+    let (hash, v) = checked_hash("look-same", &dir, &file);
+    assert_eq!(v["installed"], serde_json::Value::Null, "{v}");
+    assert_eq!(look_cmd("look-same", &dir, &["install", &hash]).0, 0);
+    let (_, v) = checked_hash("look-same", &dir, &file);
+    assert_eq!(v["installed"], serde_json::json!({"same": true, "title": "Studio", "edited": false}), "{v}");
+    let widget = dir.join("cfg").join("widgets").join("page011").join("sysgraph.luau");
+    let changed = std::fs::read_to_string(&widget).unwrap() + "-- mine\n";
+    std::fs::write(&widget, changed).unwrap();
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n# a new version\n");
+    std::fs::write(&file, text).unwrap();
+    let (_, v) = checked_hash("look-same", &dir, &file);
+    assert_eq!(v["installed"], serde_json::json!({"same": false, "title": "Studio", "edited": true}), "{v}");
+    let (code, v) = look_cmd("look-same", &dir, &["uninstall", "page011-studio"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (1, Some("file_changed")), "{v}");
+    let (code, v) = look_cmd("look-same", &dir, &["uninstall", "page011-studio", "--force"]);
+    assert_eq!((code, v["kind"].as_str()), (0, Some("look_removed")), "{v}");
 }

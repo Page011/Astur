@@ -11,7 +11,9 @@
 //!   split by the Windows argument rules (`io::split_command_line`); no shell
 //!   is involved. The built-in `text` widget uses this. Programs that can run
 //!   any other program (`BROAD_PROGRAMS`: cmd, powershell, explorer, ...)
-//!   are marked as such in the grant log line.
+//!   are marked as such in the grant log line. A nested list is one fixed
+//!   command line, program first (`exec = { {"tasklist", "/fo", "csv"} }`):
+//!   only exactly those arguments run.
 //! - `file = { "~/notes.txt", "%APPDATA%/app/*.json" }`: read and watch.
 //!   Patterns start with `~`, `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%` or a
 //!   drive (`D:/data/*.csv`); `*` matches within one folder level, `**`
@@ -35,23 +37,27 @@
 //! - `read = { "window", "media", "network" }`: services whose values are
 //!   private (window titles, track names, Wi-Fi names). User widgets in the
 //!   config folder get all three without declaring them (logged); built-ins
-//!   declare what they use. Packages will need them declared and approved.
+//!   declare what they use. An installed look's widgets (`.rsblook`) get
+//!   only what they declare and the user approved at install
+//!   (`Permissions::approved_only`), with no free reads.
 //!
 //! An undeclared call fails, is logged, and shows a plate such as
 //! `PERMISSION - my/weather needs net:api.open-meteo.com; add it to permissions`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::io::{ProgramRef, split_command_line};
+use crate::io::{ProgramRef, quote_arg, split_command_line};
 use crate::services::ServiceId;
 use crate::value::Value;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
     pub exec: Vec<String>,
-    /// Full command lines (program first) that a user wrote in `bar.toml` for
-    /// an `$option:` entry with arguments: only exactly these run.
+    /// Full command lines (program first): a nested list in `exec`, or what
+    /// a user wrote in `bar.toml` for an `$option:` entry with arguments.
+    /// Only exactly these run.
     pub exec_exact: Vec<Vec<String>>,
     pub file: Vec<String>,
     /// Lower case, as written after validation.
@@ -169,6 +175,118 @@ fn read_note(id: ServiceId) -> Option<&'static str> {
     }
 }
 
+/// One thing an installed look's widget asks for, as the install screen
+/// lists it. `id` is a `Need`'s text, canonical and stable: Settings echoes
+/// it back to `rsb install --approve` and never parses it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Item {
+    pub id: String,
+    pub text: String,
+    /// Needs a tick: not approved unless the user ticks it.
+    pub risky: bool,
+    /// Why an installed look may not have it without developer mode.
+    pub blocked: Option<&'static str>,
+}
+
+/// The `read:` and `control:` items: id, plain words, risky. The website's
+/// `RISKY` list (`rsb-showcase/tools/build.js`) is kept the same by hand.
+const SERVICE_ITEMS: &[(&str, &str, bool)] = &[
+    ("read:window", "See the active window's title and app", false),
+    ("read:media", "See what's playing", false),
+    ("read:network", "See your connection and Wi-Fi name", true),
+    ("read:wifi", "See Wi-Fi network names (they show where this PC is)", true),
+    ("read:bluetooth", "See your Bluetooth device names", true),
+    ("read:apps", "See every installed app", true),
+    ("control:audio", "Change volume and the output device", false),
+    ("control:media", "Play, pause and skip tracks", false),
+    ("control:workspaces", "Switch workspaces", false),
+    ("control:microphone", "Mute or unmute the microphone", true),
+    ("control:bluetooth", "Turn Bluetooth off and remove devices", true),
+    ("control:wifi", "Connect to or leave Wi-Fi networks", true),
+    ("control:apps", "Start any app in the Start menu", true),
+    ("control:power", "Lock or sleep this PC and change its power mode", true),
+    ("control:session", "Restart, shut down or sign out", true),
+];
+
+/// The item an id names, in plain words. Program paths are shown folded to
+/// the known folders; the id keeps them as written.
+pub fn item(id: String, env: &PathEnv) -> Item {
+    if let Some((_, text, risky)) = SERVICE_ITEMS.iter().find(|(i, ..)| *i == id) {
+        return Item { id, text: text.to_string(), risky: *risky, blocked: None };
+    }
+    let show = |p: &str| if is_absolute_text(p) { fold_known_folder(p, env) } else { p.to_string() };
+    let (kind, rest) = id.split_once(':').unwrap_or((&id, ""));
+    let (text, blocked) = match kind {
+        "net" => (
+            format!("Connect to {rest}. It can send your audio device names and microphone use there."),
+            net_block(rest),
+        ),
+        "file" => (format!("Read {rest}"), file_block(rest, env)),
+        "exec" => match serde_json::from_str::<Vec<String>>(rest).unwrap_or_default().split_first() {
+            Some((program, args)) => {
+                let words: Vec<String> = std::iter::once(&show(program)).chain(args).map(|w| quote_arg(w)).collect();
+                (format!("Run {}", words.join(" ")), program_block(program, env))
+            }
+            None => (format!("Run {} with any arguments", show(rest)), Some("any arguments")),
+        },
+        "overlay" => ("Cover the whole screen".into(), None),
+        "popups" => (format!("Open the {rest} popup"), None),
+        // A service the table does not know yet: its id, and a tick.
+        _ => (id.clone(), None),
+    };
+    Item { id, text, risky: true, blocked }
+}
+
+/// `["tasklist","/fo","csv"]`: how a fixed command line reads in an item id.
+fn line_json(line: &[String]) -> String {
+    serde_json::to_string(line).unwrap_or_default()
+}
+
+/// Why an installed look may never run `program` (a name or a path), by the
+/// lists below.
+pub fn listed_block(program: &str) -> Option<&'static str> {
+    let key = program_key(program.rsplit(['/', '\\']).next().unwrap_or(program));
+    if BROAD_PROGRAMS.contains(&key.as_str()) {
+        return Some("can run any program");
+    }
+    if LOOK_BLOCKED_PROGRAMS.contains(&key.as_str()) {
+        return Some("can run scripts or send files");
+    }
+    ASTUR_PROGRAMS.contains(&key.as_str()).then_some("can change Astur")
+}
+
+/// Why an installed look may not run `program` (a bare name or an absolute
+/// `.exe`) even on a fixed command line, if it may not.
+fn program_block(program: &str, env: &PathEnv) -> Option<&'static str> {
+    listed_block(program).or_else(|| {
+        let folded = fold_known_folder(program, env);
+        let user_folder = ["~/", "%APPDATA%/", "%LOCALAPPDATA%/", "%TEMP%/"].iter().any(|p| folded.starts_with(p));
+        (is_absolute_text(program) && user_folder).then_some("in a folder any app can change")
+    })
+}
+
+/// Why an installed look may not read `pattern`, if it may not.
+fn file_block(pattern: &str, env: &PathEnv) -> Option<&'static str> {
+    let broad = reads_every_file_below(pattern)
+        || is_absolute_text(pattern) && reads_every_file_below(&fold_known_folder(pattern, env));
+    broad.then_some("reads every file there")
+}
+
+/// Why an installed look may not connect to `entry` (as `from_value` keeps
+/// it), if it may not.
+fn net_block(entry: &str) -> Option<&'static str> {
+    let (host, _) = parse_net_entry(entry).ok()?;
+    if host.starts_with("*.") {
+        return Some("covers many sites");
+    }
+    // `*.localhost` names resolve to this PC too (RFC 6761).
+    if is_loopback_host(&host) || host.ends_with(".localhost") {
+        return Some("connects to this PC");
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    (host.starts_with('[') || is_dotted_quad(&labels)).then_some("an address, not a named site")
+}
+
 /// Programs that can start any other program. Granting one is granting
 /// everything; the grant log and the docs say so.
 pub const BROAD_PROGRAMS: &[&str] = &[
@@ -200,12 +318,82 @@ pub const BROAD_PROGRAMS: &[&str] = &[
     "msbuild",
 ];
 
+/// Astur's own programs. An installed look may not run them: they change
+/// Astur's settings, looks and approvals.
+pub const ASTUR_PROGRAMS: &[&str] = &["rsb", "astur", "astur-settings"];
+
+/// Programs an installed look may not run, on top of `BROAD_PROGRAMS`
+/// (compared with `program_key`): interpreters that run scripts from their
+/// arguments or a file, tools that move files to or from the network, the
+/// LOLBAS that run code or change the system, and launchers that start
+/// programs outside the look's job. The list cannot be complete; the tick
+/// is the real boundary.
+pub const LOOK_BLOCKED_PROGRAMS: &[&str] = &[
+    // Interpreters.
+    "sh",
+    "perl",
+    "pythonw",
+    "pyw",
+    "ruby",
+    "php",
+    "java",
+    "javaw",
+    "jrunscript",
+    "dotnet",
+    "deno",
+    "bun",
+    "lua",
+    "tclsh",
+    "wish",
+    "awk",
+    "gawk",
+    "vim",
+    "nvim",
+    "busybox",
+    // Data movers and LOLBAS.
+    "ssh",
+    "scp",
+    "sftp",
+    "curl",
+    "wget",
+    "certreq",
+    "bitsadmin",
+    "finger",
+    "ftp",
+    "tftp",
+    "hh",
+    "cmstp",
+    "msdt",
+    "regedit",
+    "reg",
+    "sc",
+    "winget",
+    "odbcconf",
+    "installutil",
+    "regasm",
+    "regsvcs",
+    "msxsl",
+    "csc",
+    "presentationhost",
+    "syncappvpublishingserver",
+    "pcwrun",
+    "scriptrunner",
+    "infdefaultinstall",
+    "mavinject",
+    // Launchers that start programs outside the job.
+    "wslg",
+    "wslconfig",
+    "runas",
+];
+
 const DEVICE_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
     "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "conin$", "conout$",
 ];
 
-fn is_device_name(segment: &str) -> bool {
+/// `con`, `NUL.txt`, `com1 `: a name Windows opens as a device, whatever
+/// the case or extension.
+pub fn is_device_name(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     let stem = lower.split('.').next().unwrap_or("").trim_end();
     DEVICE_NAMES.contains(&stem)
@@ -231,7 +419,7 @@ pub fn check_program_name(name: &str) -> Result<(), String> {
     if name.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!("program name '{name}' has spaces or control characters"));
     }
-    if name.contains(['/', '\\', ':']) || name.contains("..") {
+    if name.contains(['/', '\\', ':', '"']) || name.contains("..") {
         return Err(format!("'{name}' is not a bare program name; use a name found on PATH or a full path to an .exe"));
     }
     if is_device_name(name) {
@@ -245,6 +433,35 @@ pub fn check_program_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// One `exec` entry that is not `$option:`: a bare program name or an
+/// absolute path to an `.exe`.
+fn check_exec_entry(item: &str) -> Result<(), String> {
+    if !is_absolute_text(item) {
+        return check_program_name(item);
+    }
+    check_path_text(item, false)?;
+    if !item.to_ascii_lowercase().ends_with(".exe") {
+        return Err(format!("'{item}' must be an .exe"));
+    }
+    Ok(())
+}
+
+/// A nested list in `exec`: one fixed command line. The program is checked
+/// like a plain entry; the arguments are passed as they are, so only control
+/// characters (NUL among them) are refused.
+fn fixed_line(line: &[Value]) -> Result<Vec<String>, String> {
+    let words: Vec<String> = line
+        .iter()
+        .map(|w| w.as_str().map(str::to_string).ok_or("a command line holds only strings"))
+        .collect::<Result<_, _>>()?;
+    let Some((program, args)) = words.split_first() else { return Err("an empty command line".into()) };
+    check_exec_entry(program)?;
+    if args.iter().any(|a| a.chars().any(char::is_control)) {
+        return Err(format!("an argument of '{program}' has control characters"));
+    }
+    Ok(words)
 }
 
 /// Lexical checks shared by file patterns and requested paths. `pattern`
@@ -598,6 +815,13 @@ fn parts_match(pats: &[String], parts: &[String]) -> bool {
     }
 }
 
+/// Appends `entry` unless the list holds it: item ids must not repeat.
+fn add<T: PartialEq>(list: &mut Vec<T>, entry: T) {
+    if !list.contains(&entry) {
+        list.push(entry);
+    }
+}
+
 impl Permissions {
     /// From the Luau table (as a `Value`). Each key takes a list of strings
     /// (a single string is a list of one). Unknown keys and bad entries are
@@ -623,17 +847,29 @@ impl Permissions {
                 }
                 continue;
             }
-            let items: Vec<&str> = match val {
-                Value::Str(s) => vec![s.as_str()],
-                Value::List(l) => l
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| x.as_str().ok_or_else(|| format!("permissions.{key}[{}] must be a string", i + 1)))
-                    .collect::<Result<_, _>>()?,
-                Value::Map(m) if m.is_empty() => Vec::new(),
+            // (position in the list, entry), so errors name the entry even
+            // when fixed command lines sit between plain ones.
+            let mut items: Vec<(usize, &str)> = Vec::new();
+            match val {
+                Value::Str(s) => items.push((0, s.as_str())),
+                Value::List(l) => {
+                    for (i, x) in l.iter().enumerate() {
+                        match x {
+                            Value::List(line) if key == "exec" => add(
+                                &mut p.exec_exact,
+                                fixed_line(line).map_err(|e| format!("permissions.exec[{}]: {e}", i + 1))?,
+                            ),
+                            _ => items.push((
+                                i,
+                                x.as_str().ok_or_else(|| format!("permissions.{key}[{}] must be a string", i + 1))?,
+                            )),
+                        }
+                    }
+                }
+                Value::Map(m) if m.is_empty() => {}
                 other => return Err(format!("permissions.{key} must be a list of strings, got {}", other.type_name())),
-            };
-            for (i, item) in items.into_iter().enumerate() {
+            }
+            for (i, item) in items {
                 let at = |e: String| format!("permissions.{key}[{}]: {e}", i + 1);
                 match key.as_str() {
                     "exec" => {
@@ -643,15 +879,10 @@ impl Permissions {
                             {
                                 return Err(at(format!("'{item}': option names use a-z, 0-9 and _")));
                             }
-                        } else if is_absolute_text(item) {
-                            check_path_text(item, false).map_err(at)?;
-                            if !item.to_ascii_lowercase().ends_with(".exe") {
-                                return Err(at(format!("'{item}' must be an .exe")));
-                            }
                         } else {
-                            check_program_name(item).map_err(at)?;
+                            check_exec_entry(item).map_err(at)?;
                         }
-                        p.exec.push(item.to_string());
+                        add(&mut p.exec, item.to_string());
                     }
                     "file" => {
                         check_path_text(item, true).map_err(at)?;
@@ -669,14 +900,15 @@ impl Permissions {
                         if first.ends_with(':') && second.is_none_or(|s| s.contains('*')) {
                             return Err(at(format!("'{item}' would allow a whole drive; name a folder")));
                         }
-                        p.file.push(item.to_string());
+                        add(&mut p.file, item.to_string());
                     }
                     "net" => {
                         let (host, port) = parse_net_entry(item).map_err(at)?;
-                        p.net.push(match port {
+                        let entry = match port {
                             Some(n) => format!("{host}:{n}"),
                             None => host,
-                        });
+                        };
+                        add(&mut p.net, entry);
                     }
                     "control" if item == "session" => p.session = true,
                     "popups" => {
@@ -688,9 +920,7 @@ impl Permissions {
                         if !ok {
                             return Err(at(format!("'{item}': popup names use a-z, 0-9, _ and -, at most 32")));
                         }
-                        if !p.popups.iter().any(|n| n == item) {
-                            p.popups.push(item.to_string());
-                        }
+                        add(&mut p.popups, item.to_string());
                     }
                     "control" | "read" => {
                         let allowed = if key == "control" { CONTROL_SERVICES } else { READ_SERVICES };
@@ -701,10 +931,7 @@ impl Permissions {
                             }
                             at(format!("'{item}' is not one of {}", names.join(", ")))
                         })?;
-                        let list = if key == "control" { &mut p.control } else { &mut p.read };
-                        if !list.contains(&id) {
-                            list.push(id);
-                        }
+                        add(if key == "control" { &mut p.control } else { &mut p.read }, id);
                     }
                     other => {
                         return Err(format!("unknown permission '{other}' ({PERMISSION_KEYS})"));
@@ -785,7 +1012,7 @@ impl Permissions {
         }
     }
 
-    /// `check_exec` plus the command lines a user fixed in `bar.toml`.
+    /// `check_exec` plus the fixed command lines (`exec_exact`).
     /// `args` is None when the call is a raw command line (`rsb.exec.shell`),
     /// which only a grant without argument limits can allow.
     pub fn check_exec_args(&self, program: &ProgramRef, args: Option<&[String]>) -> Result<(), Need> {
@@ -811,7 +1038,9 @@ impl Permissions {
             }
         }
         match (named, denied) {
-            (true, Need::Exec(p)) => Err(Need::Exec(format!("{p} (only the arguments set in bar.toml)"))),
+            (true, Need::Exec(p)) => {
+                Err(Need::Exec(format!("{p} (only the arguments listed in its permissions or in bar.toml)")))
+            }
             (_, other) => Err(other),
         }
     }
@@ -893,6 +1122,42 @@ impl Permissions {
         }
     }
 
+    /// The entries whose item id is in `ids`: an installed widget's
+    /// declaration against what the user approved. Ids name entries exactly
+    /// as `from_value` keeps them, so a file edited after install can only
+    /// lose grants.
+    pub fn approved_only(&self, ids: &BTreeSet<String>) -> Permissions {
+        fn kept<T: Clone>(list: &[T], ids: &BTreeSet<String>, need: impl Fn(T) -> Need) -> Vec<T> {
+            list.iter().filter(|x| ids.contains(&need((*x).clone()).to_string())).cloned().collect()
+        }
+        let has = |need: Need| ids.contains(&need.to_string());
+        Permissions {
+            exec: kept(&self.exec, ids, Need::Exec),
+            exec_exact: kept(&self.exec_exact, ids, |l| Need::Exec(line_json(&l))),
+            file: kept(&self.file, ids, Need::File),
+            net: kept(&self.net, ids, Need::Net),
+            control: kept(&self.control, ids, Need::Control),
+            read: kept(&self.read, ids, Need::Read),
+            session: self.session && has(Need::Session),
+            overlay: self.overlay && has(Need::Overlay),
+            popups: kept(&self.popups, ids, Need::Popup),
+        }
+    }
+
+    /// Every item, as the install screen lists them.
+    pub fn items(&self, env: &PathEnv) -> Vec<Item> {
+        let mut needs: Vec<Need> = self.read.iter().copied().map(Need::Read).collect();
+        needs.extend(self.control.iter().copied().map(Need::Control));
+        needs.extend(self.session.then_some(Need::Session));
+        needs.extend(self.net.iter().cloned().map(Need::Net));
+        needs.extend(self.file.iter().cloned().map(Need::File));
+        needs.extend(self.exec_exact.iter().map(|l| Need::Exec(line_json(l))));
+        needs.extend(self.exec.iter().cloned().map(Need::Exec));
+        needs.extend(self.overlay.then_some(Need::Overlay));
+        needs.extend(self.popups.iter().cloned().map(Need::Popup));
+        needs.into_iter().map(|n| item(n.to_string(), env)).collect()
+    }
+
     /// The granted list for the log line `granted my/weather: <this>`, e.g.
     /// `net:api.open-meteo.com, exec:cmd (can run any program)`; `nothing`
     /// when empty.
@@ -951,11 +1216,10 @@ impl Permissions {
 }
 
 /// A pattern that is a known folder (or `C:/Users`, or `~/AppData`, which
-/// holds `%APPDATA%` and `%LOCALAPPDATA%`) followed only by wildcard levels
-/// and then `**` reaches every file below that folder, one level in
-/// (`~/*/**`) or not. A wildcard level is any segment made only of `*` and
-/// `.` (`*`, `*.*`, `.*`): `~/*.*/**` is every dot folder, `.ssh` and `.aws`
-/// among them. Under `C:/Users` the level after it is a user's home folder
+/// holds `%APPDATA%` and `%LOCALAPPDATA%`) followed by `**` reaches every file
+/// below that folder. So does one whose first level has a `*` anywhere and
+/// that has a `**` further down: `~/*.*/**` is every dot folder, `.ssh` and
+/// `.aws` among them, and `~/*e*/**` is Desktop, Documents and more. Under `C:/Users` the level after it is a user's home folder
 /// (named or wildcarded), so `C:/Users/Pat/**` and `C:/Users/*/AppData/**`
 /// read a whole profile just as `~/**` and `~/AppData/**` do.
 fn reads_every_file_below(pattern: &str) -> bool {
@@ -976,7 +1240,7 @@ fn reads_every_file_below(pattern: &str) -> bool {
     } else if first == "~" {
         strip_appdata(&mut rest);
     }
-    rest.iter().find(|s| !is_wildcard_level(s)).is_some_and(|s| *s == "**")
+    rest.first().is_some_and(|s| s.contains('*')) && rest.contains(&"**")
 }
 
 /// `AppData`, `AppData/Local`, `AppData/Roaming`, `AppData/LocalLow` and
@@ -996,10 +1260,6 @@ fn strip_appdata(rest: &mut Vec<&str>) {
     } else if is(rest, "roaming") || is(rest, "locallow") {
         rest.remove(0);
     }
-}
-
-fn is_wildcard_level(seg: &str) -> bool {
-    seg != "**" && seg.contains('*') && seg.chars().all(|c| c == '*' || c == '.')
 }
 
 fn is_absolute_text(t: &str) -> bool {
@@ -1120,7 +1380,7 @@ mod tests {
         assert!(r.check_exec_args(&git, Some(&args(&[]))).is_err());
         assert!(r.check_exec_args(&git, None).is_err(), "a raw command line never matches");
         let Err(Need::Exec(why)) = r.check_exec_args(&git, Some(&args(&["log"]))) else { panic!() };
-        assert!(why.contains("only the arguments set in bar.toml"), "{why}");
+        assert!(why.contains("or in bar.toml"), "{why}");
         assert!(notes[0].contains("only that command line"), "{notes:?}");
         assert!(r.describe().contains("exec:git status --short (only these arguments)"), "{}", r.describe());
         // A program on its own is still the whole program, any arguments.
@@ -1213,13 +1473,21 @@ mod tests {
             "~/*.*/**",
             "~/.*/**",
             "~/.*/*/**",
+            "~/*e*/**",
+            "~/*/Documents/**",
+            "%LOCALAPPDATA%/*/*/User Data/**",
         ];
         for pat in every {
             let p = perms(&[("file", &[pat])]).unwrap();
             assert_eq!(p.describe(), format!("file:{pat} (can read every file there)"), "{pat}");
         }
-        let narrow =
-            ["~/AppData/Roaming/Pat/**", "~/AppData/Local/Temp/rsb/**", "~/.config/**", "~/.*/config.toml", "~/*.txt"];
+        let narrow = [
+            "~/AppData/Roaming/Pat/**",
+            "~/AppData/Local/Temp/rsb/**",
+            "~/.config/**",
+            "~/Music/*/**",
+            "~/.*/config.toml",
+        ];
         for pat in narrow {
             let p = perms(&[("file", &[pat])]).unwrap();
             assert_eq!(p.describe(), format!("file:{pat}"), "{pat}");
@@ -1243,6 +1511,7 @@ mod tests {
             "C:/Users/*/AppData/LocalLow/**",
             "C:/Users/*/.*/**",
             "C:/Users/P*/**",
+            "C:/Users/*/D*/**",
         ];
         for pat in every {
             let p = perms(&[("file", &[pat])]).unwrap();
@@ -1473,5 +1742,343 @@ mod tests {
         let mut u = Permissions::default();
         u.grant_user_defaults();
         assert_eq!(u.read, USER_DEFAULT_READS);
+    }
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn exec(entries: Vec<Value>) -> Result<Permissions, String> {
+        Permissions::from_value(&Value::Map([("exec".to_string(), Value::List(entries))].into()))
+    }
+
+    fn word(s: &str) -> Value {
+        Value::Str(s.into())
+    }
+
+    /// Every kind of entry, a few of each.
+    fn every() -> Permissions {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("read".into(), list(&["window", "media", "network", "wifi", "bluetooth", "apps"]));
+        m.insert(
+            "control".into(),
+            list(&["audio", "media", "workspaces", "microphone", "bluetooth", "wifi", "apps", "power", "session"]),
+        );
+        m.insert("net".into(), list(&["api.example.com"]));
+        m.insert("file".into(), list(&["~/notes.txt"]));
+        m.insert(
+            "exec".into(),
+            Value::List(vec![list(&["tasklist", "/fo", "csv"]), word("C:/Users/Pat/tools/x.exe"), word("cmd")]),
+        );
+        m.insert("overlay".into(), Value::Bool(true));
+        m.insert("popups".into(), list(&["my-panel"]));
+        Permissions::from_value(&Value::Map(m)).unwrap()
+    }
+
+    #[test]
+    fn exec_nested_list_is_a_fixed_command_line() {
+        let p = exec(vec![word("whoami"), list(&["tasklist", "/fo", "csv"])]).unwrap();
+        assert_eq!(p.exec, strings(&["whoami"]));
+        assert_eq!(p.exec_exact, vec![strings(&["tasklist", "/fo", "csv"])]);
+        let tl = ProgramRef::Name("tasklist".into());
+        assert!(p.check_exec_args(&tl, Some(&strings(&["/fo", "csv"]))).is_ok());
+        let Err(Need::Exec(why)) = p.check_exec_args(&tl, Some(&strings(&["/v"]))) else { panic!() };
+        assert_eq!(why, "tasklist (only the arguments listed in its permissions or in bar.toml)");
+        assert!(p.check_exec_args(&tl, None).is_err(), "a raw command line never matches a fixed one");
+        assert!(p.describe().contains("exec:tasklist /fo csv (only these arguments)"), "{}", p.describe());
+        // Arguments may hold spaces; they are passed as they are.
+        assert!(exec(vec![list(&["tasklist", "/fi", "STATUS eq running"])]).is_ok());
+        let err = exec(vec![word("whoami"), list(&[])]).unwrap_err();
+        assert!(err.starts_with("permissions.exec[2]: ") && err.contains("empty"), "{err}");
+        for bad in ["a\0b", "a\nb", "\u{1b}[31m"] {
+            assert!(exec(vec![list(&["tasklist", bad])]).is_err(), "{bad:?}");
+        }
+        assert!(exec(vec![Value::List(vec![word("tasklist"), Value::Int(1)])]).is_err());
+        // Only exec takes command lines.
+        let m = Value::Map([("file".to_string(), Value::List(vec![list(&["~/a.txt"])]))].into());
+        assert!(Permissions::from_value(&m).is_err());
+    }
+
+    #[test]
+    fn exec_nested_list_checks_its_program() {
+        assert!(exec(vec![list(&["C:/Tools/x.exe", "--once"])]).is_ok());
+        assert!(exec(vec![list(&["GIT.exe", "status"])]).is_ok());
+        for bad in ["git.bat", "a/b", "nul", "x:y", "$option:exec", "C:/x.bat", "\\\\srv\\x.exe", "two words", ""] {
+            let err = exec(vec![list(&[bad, "x"])]).unwrap_err();
+            assert!(err.starts_with("permissions.exec[1]: "), "{bad}: {err}");
+        }
+    }
+
+    fn ids(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|i| i.to_string()).collect()
+    }
+
+    #[test]
+    fn approved_only_keeps_the_entries_whose_id_is_approved() {
+        let declared = every();
+        let got = declared.approved_only(&ids(&[
+            "read:window",
+            "control:media",
+            "net:api.example.com",
+            "net:other.example.com",
+            "exec:[\"tasklist\",\"/fo\",\"csv\"]",
+            "popups:my-panel",
+        ]));
+        let want = Permissions {
+            read: vec![ServiceId::Window],
+            control: vec![ServiceId::Media],
+            net: strings(&["api.example.com"]),
+            exec_exact: vec![strings(&["tasklist", "/fo", "csv"])],
+            popups: strings(&["my-panel"]),
+            ..Permissions::default()
+        };
+        assert_eq!(got, want);
+        let all = declared.items(&env()).into_iter().map(|i| i.id).collect();
+        assert_eq!(declared.approved_only(&all), declared);
+        // As written, not as the program compares: an edit cannot widen a match.
+        assert!(exec(vec![word("GIT")]).unwrap().approved_only(&ids(&["exec:git"])).exec.is_empty());
+        // A plain name cannot be spelled like a fixed line's id.
+        assert!(exec(vec![word("[\"tasklist\"]")]).is_err());
+    }
+
+    #[test]
+    fn repeated_entries_are_one_item() {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("net".into(), list(&["api.example.com", "API.example.com"]));
+        m.insert("file".into(), list(&["~/a.txt", "~/a.txt"]));
+        let line = || list(&["tasklist", "/v"]);
+        m.insert("exec".into(), Value::List(vec![word("whoami"), line(), word("whoami"), line()]));
+        let got: Vec<String> =
+            Permissions::from_value(&Value::Map(m)).unwrap().items(&env()).into_iter().map(|i| i.id).collect();
+        assert_eq!(got, ["net:api.example.com", "file:~/a.txt", "exec:[\"tasklist\",\"/v\"]", "exec:whoami"]);
+    }
+
+    fn blocks_in(p: &Permissions, env: &PathEnv) -> Vec<(String, &'static str)> {
+        p.items(env).into_iter().filter_map(|i| i.blocked.map(|why| (i.id, why))).collect()
+    }
+
+    fn blocks(p: &Permissions) -> Vec<(String, &'static str)> {
+        blocks_in(p, &env())
+    }
+
+    fn fixed(words: &[&str]) -> Permissions {
+        exec(vec![list(words)]).unwrap()
+    }
+
+    #[test]
+    fn items_block_plain_exec() {
+        let p = exec(vec![word("whoami"), word("cmd"), word("C:/Tools/x.exe"), list(&["whoami", "/all"])]).unwrap();
+        assert_eq!(
+            blocks(&p),
+            vec![
+                ("exec:whoami".to_string(), "any arguments"),
+                ("exec:cmd".to_string(), "any arguments"),
+                ("exec:C:/Tools/x.exe".to_string(), "any arguments"),
+            ]
+        );
+    }
+
+    #[test]
+    fn items_block_broad_programs_and_their_fixed_lines() {
+        for line in [
+            &["cmd", "/c", "dir"][..],
+            &["PowerShell.EXE", "-c", "x"],
+            &["git", "status"],
+            &["C:/Windows/System32/cmd.exe", "/c", "dir"],
+            &["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"],
+        ] {
+            let p = fixed(line);
+            assert_eq!(blocks(&p), vec![(format!("exec:{}", line_json(&strings(line))), "can run any program")]);
+        }
+        assert!(blocks(&fixed(&["whoami", "/all"])).is_empty());
+        assert!(blocks(&fixed(&["C:/Windows/System32/tasklist.exe", "/fo", "csv"])).is_empty());
+    }
+
+    #[test]
+    fn items_block_look_blocked_programs() {
+        // Written out, not read from the list: a name that drops out of it fails here.
+        for name in [
+            "reg",
+            "sc",
+            "winget",
+            "ssh",
+            "scp",
+            "bitsadmin",
+            "regedit",
+            "dotnet",
+            "java",
+            "ruby",
+            "perl",
+            "runas",
+            "wslg",
+            "curl",
+        ] {
+            let p = fixed(&[name, "x"]);
+            assert_eq!(blocks(&p), vec![(format!("exec:[\"{name}\",\"x\"]"), "can run scripts or send files")]);
+        }
+        for name in LOOK_BLOCKED_PROGRAMS {
+            assert!(!is_broad_program(name), "{name} is in both lists");
+        }
+        let p = fixed(&["C:/Windows/System32/CURL.EXE", "https://example.com"]);
+        assert_eq!(blocks(&p)[0].1, "can run scripts or send files");
+    }
+
+    #[test]
+    fn items_block_astur_programs() {
+        for line in [&["rsb", "settings"][..], &["Astur.exe"], &["astur-settings", "--install", "x"]] {
+            assert_eq!(blocks(&fixed(line))[0].1, "can change Astur", "{line:?}");
+        }
+        let p = fixed(&["C:/Program Files/Astur/rsb.exe", "trigger", "x"]);
+        assert_eq!(blocks(&p)[0].1, "can change Astur");
+    }
+
+    #[test]
+    fn items_block_programs_in_user_folders() {
+        for path in [
+            "C:/Users/Pat/tools/x.exe",
+            "c:\\users\\pat\\AppData\\Roaming\\x.exe",
+            "C:/Users/Pat/AppData/Local/Programs/x.exe",
+            "C:/Users/Pat/AppData/Local/Temp/x.exe",
+        ] {
+            let p = fixed(&[path]);
+            assert_eq!(
+                blocks(&p),
+                vec![(format!("exec:{}", line_json(&strings(&[path]))), "in a folder any app can change")]
+            );
+        }
+        for path in ["C:/Program Files/Tools/x.exe", "D:/Tools/x.exe", "C:/Users/Other/x.exe"] {
+            assert!(blocks(&fixed(&[path])).is_empty(), "{path}");
+        }
+        // A home folder outside C:/Users is found through the known folders.
+        let e = PathEnv {
+            home: PathBuf::from("D:\\home\\Pat"),
+            appdata: PathBuf::from("D:\\home\\Pat\\AppData\\Roaming"),
+            local_appdata: PathBuf::from("D:\\home\\Pat\\AppData\\Local"),
+            temp: PathBuf::from("D:\\home\\Pat\\AppData\\Local\\Temp"),
+        };
+        assert_eq!(blocks_in(&fixed(&["D:/home/Pat/bin/x.exe"]), &e)[0].1, "in a folder any app can change");
+    }
+
+    #[test]
+    fn items_block_loopback_ip_and_wildcards() {
+        let p = perms(&[(
+            "net",
+            &[
+                "*.example.com",
+                "localhost:8080",
+                "127.0.0.1:3000",
+                "[::1]:3000",
+                "dev.localhost:8443",
+                "192.168.1.10",
+                "[fe80::1]:443",
+                "api.example.com",
+                "api.example.com:8443",
+            ],
+        )])
+        .unwrap();
+        assert_eq!(
+            blocks(&p),
+            vec![
+                ("net:*.example.com".to_string(), "covers many sites"),
+                ("net:localhost:8080".to_string(), "connects to this PC"),
+                ("net:127.0.0.1:3000".to_string(), "connects to this PC"),
+                ("net:[::1]:3000".to_string(), "connects to this PC"),
+                ("net:dev.localhost:8443".to_string(), "connects to this PC"),
+                ("net:192.168.1.10".to_string(), "an address, not a named site"),
+                ("net:[fe80::1]:443".to_string(), "an address, not a named site"),
+            ]
+        );
+    }
+
+    #[test]
+    fn items_block_broad_file_patterns() {
+        let p = perms(&[(
+            "file",
+            &["~/**", "%APPDATA%/**", "C:/Users/Pat/**", "~/.*/**", "~/Documents/**", "~/notes.txt", "D:/data/**"],
+        )])
+        .unwrap();
+        let ids: Vec<String> = blocks(&p).into_iter().map(|(id, why)| format!("{id} {why}")).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "file:~/** reads every file there",
+                "file:%APPDATA%/** reads every file there",
+                "file:C:/Users/Pat/** reads every file there",
+                "file:~/.*/** reads every file there",
+            ]
+        );
+        // Folded: a home folder outside C:/Users.
+        let e = PathEnv {
+            home: PathBuf::from("D:\\home\\Pat"),
+            appdata: PathBuf::from("D:\\home\\Pat\\AppData\\Roaming"),
+            local_appdata: PathBuf::from("D:\\home\\Pat\\AppData\\Local"),
+            temp: PathBuf::from("D:\\home\\Pat\\AppData\\Local\\Temp"),
+        };
+        let p = perms(&[("file", &["D:/home/Pat/**"])]).unwrap();
+        assert_eq!(blocks_in(&p, &e), vec![("file:D:/home/Pat/**".to_string(), "reads every file there")]);
+    }
+
+    #[test]
+    fn items_word_every_permission() {
+        let got: Vec<(String, String, bool)> =
+            every().items(&env()).into_iter().map(|i| (i.id, i.text, i.risky)).collect();
+        let want: Vec<(String, String, bool)> = [
+            ("read:window", "See the active window's title and app", false),
+            ("read:media", "See what's playing", false),
+            ("read:network", "See your connection and Wi-Fi name", true),
+            ("read:wifi", "See Wi-Fi network names (they show where this PC is)", true),
+            ("read:bluetooth", "See your Bluetooth device names", true),
+            ("read:apps", "See every installed app", true),
+            ("control:audio", "Change volume and the output device", false),
+            ("control:media", "Play, pause and skip tracks", false),
+            ("control:workspaces", "Switch workspaces", false),
+            ("control:microphone", "Mute or unmute the microphone", true),
+            ("control:bluetooth", "Turn Bluetooth off and remove devices", true),
+            ("control:wifi", "Connect to or leave Wi-Fi networks", true),
+            ("control:apps", "Start any app in the Start menu", true),
+            ("control:power", "Lock or sleep this PC and change its power mode", true),
+            ("control:session", "Restart, shut down or sign out", true),
+            (
+                "net:api.example.com",
+                "Connect to api.example.com. It can send your audio device names and microphone use there.",
+                true,
+            ),
+            ("file:~/notes.txt", "Read ~/notes.txt", true),
+            ("exec:[\"tasklist\",\"/fo\",\"csv\"]", "Run tasklist /fo csv", true),
+            ("exec:C:/Users/Pat/tools/x.exe", "Run ~/tools/x.exe with any arguments", true),
+            ("exec:cmd", "Run cmd with any arguments", true),
+            ("overlay", "Cover the whole screen", true),
+            ("popups:my-panel", "Open the my-panel popup", true),
+        ]
+        .iter()
+        .map(|(i, t, r)| (i.to_string(), t.to_string(), *r))
+        .collect();
+        assert_eq!(got, want);
+        // Every service read and control accept has its own words.
+        for need in
+            READ_SERVICES.iter().map(|s| Need::Read(*s)).chain(CONTROL_SERVICES.iter().map(|s| Need::Control(*s)))
+        {
+            let i = item(need.to_string(), &env());
+            assert_ne!(i.text, i.id);
+        }
+        // A program's words are quoted where leaving the quotes out would change them.
+        let p = fixed(&["C:/Users/Pat/my tools/x.exe", "a b", "", "say \"hi\"", "/c"]);
+        assert_eq!(p.items(&env())[0].text, r#"Run "~/my tools/x.exe" "a b" "" "say \"hi\"" /c"#);
+    }
+
+    #[test]
+    fn risky_items_are_these() {
+        // Kept by hand: `RISKY` in rsb-showcase/tools/build.js must match.
+        let risky = |id: &str| {
+            let (kind, rest) = id.split_once(':').unwrap_or((id, ""));
+            matches!(kind, "exec" | "file" | "net" | "overlay" | "popups")
+                || kind == "control" && ["apps", "power", "session", "bluetooth", "microphone", "wifi"].contains(&rest)
+                || kind == "read" && ["apps", "bluetooth", "wifi", "network"].contains(&rest)
+        };
+        let items = every().items(&env());
+        assert_eq!(items.len(), 22);
+        for i in items {
+            assert_eq!(i.risky, risky(&i.id), "{}", i.id);
+        }
     }
 }

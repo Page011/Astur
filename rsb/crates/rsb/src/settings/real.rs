@@ -189,6 +189,7 @@ fn preset_view(dir: &Path, name: &str) -> Result<PresetView, SettingsError> {
         tune,
         contrast: contrast_of,
         error: None,
+        installed: None,
     })
 }
 
@@ -213,6 +214,7 @@ fn broken_preset(dir: &Path, name: &str) -> PresetView {
         tune: Vec::new(),
         contrast: PresetContrast::default(),
         error: Some(error),
+        installed: None,
     }
 }
 
@@ -347,13 +349,17 @@ impl Backend for Real {
 
     fn presets(&self, dir: &Path) -> Result<Vec<PresetView>, SettingsError> {
         let mut out = Vec::new();
+        // A damaged manifest lists no look; installing and removing say what is wrong with it.
+        let manifest = crate::install::read_manifest(dir).unwrap_or_default();
         for name in BUILTIN_PRESETS.iter().map(|n| n.to_string()).chain(assets::user_presets(dir)) {
-            match preset_view(dir, &name) {
-                Ok(view) => out.push(view),
+            let mut view = match preset_view(dir, &name) {
+                Ok(view) => view,
                 // A broken preset of the user's own keeps its entry, with what is wrong.
-                Err(_) if is_user_preset_name(&name) => out.push(broken_preset(dir, &name)),
+                Err(_) if is_user_preset_name(&name) => broken_preset(dir, &name),
                 Err(e) => return Err(e),
-            }
+            };
+            view.installed = crate::install::installed_view(dir, &manifest, &name);
+            out.push(view);
         }
         Ok(out)
     }

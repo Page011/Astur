@@ -280,6 +280,7 @@ pub fn run(parsed: &Parsed, opts: &RunOpts) -> ExitCode {
             images: Some(engine::ImageRoute { tx: ui_tx.clone(), wake: Arc::clone(&wake) }),
             observe: None,
             offline: false,
+            no_io: false,
         },
         Box::new(UiSink { tx: ui_tx.clone(), waker: waker.clone() }),
     );

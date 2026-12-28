@@ -36,6 +36,7 @@ fn start(store: Arc<MemStore>) -> (ScriptHost, Sender<ScriptIn>, Receiver<Script
             dark: true,
             thread_time: None,
             heartbeat: heartbeat.clone(),
+            no_io: false,
         },
         Box::new(FakeHub(hub, heartbeat.clone(), busy)),
         Box::new(ChannelSink(Mutex::new(out_tx))),

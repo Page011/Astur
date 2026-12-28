@@ -471,6 +471,25 @@ the built-in set, never from the user's `widgets\lib\`; the metatables the
 runtime shares between widgets of a VM are frozen. A widget directly in
 `widgets\` and the built-ins have no folder of their own for relative paths.
 
+### Looks from other people
+
+A shared look (`.rsblook`) goes through three commands; Astur's Settings only
+calls them and shows what they answer.
+
+- `rsb install --check` reads the file once, holds every rule in
+  `rsb-core/src/look.rs`, has Windows Security scan it, and keeps the bytes it
+  read. The look's Luau runs only in a child process (`look-sandbox`) at Low
+  integrity, with no I/O, which describes the widgets and draws the picture.
+  Nothing the child says can add to what a widget is given.
+- `rsb install` installs the kept bytes. Every file it writes ends with a marker
+  line, and `installed.json` lists it with its hash and what the person approved.
+- At run time a widget file with the marker gets what it declares **and** what
+  `installed.json` says was approved, and none of the reads other user widgets
+  get by default. No entry, a damaged `installed.json` or a failed install: it
+  gets nothing. A file whose marker was deleted is the user's own.
+- Programs of such a widget run at Low integrity in a job that allows one
+  process, unless the person approved a blocked one in Developer mode.
+
 ## Window behaviour
 
 - Broadcasts (`TaskbarCreated`, theme, display, power and time changes) go

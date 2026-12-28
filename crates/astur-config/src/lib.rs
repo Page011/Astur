@@ -144,6 +144,10 @@ pub struct Config {
     /// makes Astur a convenient parent process for something else already
     /// running as the user.
     pub ipc_allow_launch: bool,
+    /// Lets Settings' install screen approve what shared looks (`.rsblook`)
+    /// are normally blocked from (`rsb install --developer`). Only Settings
+    /// reads it; a preset or a look can't reach this file.
+    pub developer_mode: bool,
     /// Disable Windows' foreground-lock timeout so focus changes are reliable.
     /// This is a GLOBAL, system-wide setting; Astur restores the previous value
     /// on a graceful exit.
@@ -1311,6 +1315,7 @@ impl Config {
             yasb_port: 6123,
             status_bar: None,
             ipc_allow_launch: false,
+            developer_mode: false,
             foreground_lock_disable: true,
             async_window_pos: true,
             persist_state: true,
@@ -1978,6 +1983,10 @@ ipc_pipe = astur
 # Astur as the parent process for a command of its choosing. Astur run as
 # administrator takes only elevated clients and launches unelevated.
 ipc_allow_launch = false
+# Developer mode for shared looks (.rsblook files): Astur Settings' install
+# screen then lets you allow, item by item, what looks are normally blocked
+# from doing. Only for looks you trust. Read by Astur Settings only.
+developer_mode = false
 
 # The status bar: legacy (Astur's own, set up in navbar.conf), rsb, yasb
 # (which you run yourself) or none. rsb and yasb turn on the server below. A
@@ -3422,6 +3431,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "ipc_allow_launch" => c.ipc_allow_launch = parse_bool(v),
+            "developer_mode" => c.developer_mode = parse_bool(v),
             "foreground_lock_disable" => c.foreground_lock_disable = parse_bool(v),
             "async_window_pos" => c.async_window_pos = parse_bool(v),
             "log_level" => {
@@ -3935,6 +3945,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_port,
         status_bar,
         ipc_allow_launch,
+        developer_mode,
         foreground_lock_disable,
         async_window_pos,
         persist_state,
@@ -4108,6 +4119,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
+    // Settings' install screen reads it; the WM never does.
+    diff!(live: developer_mode);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
     diff!(live: key_shrink_master, key_grow_master, key_promote_master);
     diff!(live: key_toggle_tiling, key_toggle_float, key_close_window);
@@ -4960,6 +4973,18 @@ outer_gap = 4
             default_config_text(),
             "a round trip restores the template"
         );
+    }
+
+    #[test]
+    fn developer_mode_parses_and_defaults_off() {
+        assert!(!Config::defaults().developer_mode);
+        // The shipped template states the default, it does not override it.
+        assert!(!parse_pair(default_config_text(), "").developer_mode);
+        assert!(parse_pair("developer_mode = true\n", "").developer_mode);
+        assert!(!parse_pair("developer_mode = false\n", "").developer_mode);
+        let on = set_conf_key(default_config_text(), "developer_mode", "true");
+        let c = parse_pair(&on, "");
+        assert!(c.developer_mode && c.unknown_keys.is_empty());
     }
 
     #[test]

@@ -10,9 +10,10 @@ use super::{map, set_field, text};
 use crate::real::audio::{BAD_VOLUME, MAX_ID, NO_DEVICE};
 use crate::real::{policy_config, power_mode};
 
-/// Moment the sample media position was "read" (ms since 1970). Fixed, so
-/// renders of the sample are the same every time.
-const SAMPLE_POSITION_AT: i64 = 1_700_000_000_000;
+/// Moment the sample media position was "read" (ms since 1970) in a world
+/// with no clock to follow (`with_sample_values`). Fixed, so those runs are
+/// the same every time.
+pub(crate) const SAMPLE_POSITION_AT: i64 = 1_700_000_000_000;
 
 fn device(id: &str, name: &str, kind: &str, default: bool, volume: f64, bluetooth: bool) -> Value {
     map([
@@ -60,8 +61,10 @@ pub(crate) fn sample_power() -> Value {
     ])
 }
 
-/// The media sample: a four-minute track a minute in, no cover, no app icon.
-pub(crate) fn sample_media() -> Value {
+/// The media sample: a four-minute track a minute in, read at `now_ms` (ms
+/// since 1970), no cover, no app icon. A render passes its own clock's now,
+/// so the track is still a minute in when a widget draws it, not long over.
+pub(crate) fn sample_media_at(now_ms: i64) -> Value {
     map([
         ("available", Value::Bool(true)),
         ("playing", Value::Bool(true)),
@@ -73,7 +76,7 @@ pub(crate) fn sample_media() -> Value {
         ("can_next", Value::Bool(true)),
         ("can_previous", Value::Bool(true)),
         ("position", Value::Num(60.0)),
-        ("position_at", Value::Int(SAMPLE_POSITION_AT)),
+        ("position_at", Value::Int(now_ms)),
         ("length", Value::Num(240.0)),
         ("can_seek", Value::Bool(true)),
         ("art", Value::Nil),

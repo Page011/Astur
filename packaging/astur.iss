@@ -14,7 +14,7 @@
 ; (The hawk .ico is embedded in every exe via build.rs + embed-resource.)
 
 #define AppName "Astur"
-#define AppVersion "3.0.3"
+#define AppVersion "3.1.0"
 #define AppPublisher "Astur"
 #define AppURL "https://astur.app"
 #define AppExe "Astur.exe"
@@ -53,6 +53,8 @@ WizardStyle=modern
 ; replacing the exe (reinstall loop).
 CloseApplications=yes
 RestartApplications=no
+; Tells Explorer about the .rsblook file type below.
+ChangesAssociations=yes
 
 [Tasks]
 Name: "startup"; Description: "Start Astur automatically when I sign in"; GroupDescription: "Startup:"
@@ -74,6 +76,15 @@ Name: "{group}\Astur"; Filename: "{app}\{#AppExe}"
 Name: "{group}\Uninstall Astur"; Filename: "{uninstallexe}"
 ; Optional autostart: a shortcut in the user's Startup folder (no registry, easy to see/remove).
 Name: "{userstartup}\Astur"; Filename: "{app}\{#AppExe}"; Tasks: startup
+
+[Registry]
+; Double-clicking a shared status bar (.rsblook) opens Settings' install screen.
+; HKA is HKCU here (per-user install). The uninstaller removes all of it.
+Root: HKA; Subkey: "Software\Classes\.rsblook"; ValueType: string; ValueName: ""; ValueData: "Astur.rsblook"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\.rsblook\OpenWithProgids"; ValueType: none; ValueName: "Astur.rsblook"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\Astur.rsblook"; ValueType: string; ValueName: ""; ValueData: "Astur status bar"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Astur.rsblook\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\astur-settings.exe,0"
+Root: HKA; Subkey: "Software\Classes\Astur.rsblook\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\astur-settings.exe"" --install ""%1"""
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch Astur now"; Flags: nowait postinstall skipifsilent

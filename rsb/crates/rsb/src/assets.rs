@@ -3,9 +3,10 @@
 //! widgets from the config folder.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use rsb_core::config::{BUILTIN_PRESETS, is_user_preset_name};
 use rsb_core::contract::{FileHash, PresetContrast};
@@ -217,6 +218,32 @@ impl SourceStore for Store {
     fn user(&self, rel_path: &str) -> std::io::Result<Option<String>> {
         Ok(self.user_hashed(rel_path)?.map(|(text, _)| text))
     }
+
+    fn installed(&self, rel_path: &str) -> Result<Option<rsb_core::installed::InstalledWidget>, String> {
+        // ponytail: re-read per load, cache by FileHash if startup with many widgets shows it.
+        let manifest = crate::install::read_manifest(&self.config_dir).map_err(|e| e.message)?;
+        Ok(manifest.widget(rel_path))
+    }
+
+    fn scan(&self, rel_path: &str, text: &str) -> Result<(), String> {
+        scan_cached(rel_path, text, crate::winsec::detected)
+    }
+}
+
+/// An AMSI scan of `text`, cached by its bytes: only a first load or an edit
+/// pays for it (a cloud lookup can stall the script thread once). No answer
+/// is not cached, so the next load asks again.
+fn scan_cached(rel: &str, text: &str, detect: impl Fn(&str, &str) -> Option<bool>) -> Result<(), String> {
+    // ponytail: never shrinks; one entry per marked file version loaded, cap it if long sessions of edits show.
+    static VERDICTS: LazyLock<Mutex<HashMap<FileHash, bool>>> = LazyLock::new(Default::default);
+    let key = FileHash::of(text.as_bytes());
+    let cached = VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
+    let found = cached.or_else(|| {
+        let found = detect(rel, text)?;
+        VERDICTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
+        Some(found)
+    });
+    if found == Some(true) { Err(format!("Windows Security blocked {rel}")) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -302,6 +329,28 @@ mod tests {
         assert!(matches!(store.user("widgets/definitely-missing.luau"), Ok(None)));
         assert!(store.builtin("widgets/clock.luau").is_some());
         assert!(matches!(store.user_hashed("../x.luau"), Ok(None)));
+    }
+
+    #[test]
+    fn scan_verdict_is_cached_per_file_hash() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = AtomicU32::new(0);
+        let count = || calls.load(Ordering::Relaxed);
+        let detect = |_: &str, text: &str| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Some(text.contains("bad"))
+        };
+        let rel = "widgets/scan-cache-test/w.luau";
+        assert!(scan_cached(rel, "return 1", detect).is_ok());
+        assert!(scan_cached(rel, "return 1", detect).is_ok());
+        assert_eq!(count(), 1, "the same bytes are scanned once");
+        let e = scan_cached(rel, "return 'bad'", detect).unwrap_err();
+        assert!(e.contains(rel), "{e}");
+        assert!(scan_cached(rel, "return 'bad'", detect).is_err(), "a detection stays a detection");
+        assert_eq!(count(), 2, "an edit is scanned again");
+        // A scanner that is not ready says nothing, so the next load asks it again.
+        assert!(scan_cached(rel, "return 'bad', 2", |_, _| None).is_ok());
+        assert!(scan_cached(rel, "return 'bad', 2", detect).is_err());
     }
 
     #[test]

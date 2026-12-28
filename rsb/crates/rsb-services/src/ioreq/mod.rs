@@ -53,6 +53,19 @@ impl IoManager {
 
     /// Never blocks: checks, queues or spawns, and returns.
     pub(crate) fn request(&self, id: IoId, owner: InstanceId, request: IoRequest, grant: Arc<IoGrant>) {
+        if grant.no_io {
+            // A deny-all render: answered at once, before anything runs or
+            // connects. `Denied` is soft (the widget draws its offline
+            // state); `NotPermitted` would stop it with a plate.
+            let kind = match request {
+                IoRequest::ExecRun(_) | IoRequest::ExecSpawn(_) => IoEventKind::ExecDone(Err(IoError::Denied)),
+                IoRequest::Http(_) => IoEventKind::Http(Err(IoError::Denied)),
+                IoRequest::ReadFile(_) | IoRequest::WatchFile(_) => IoEventKind::File(Err(IoError::Denied)),
+                IoRequest::OpenUrl(_) => IoEventKind::Opened(Err(IoError::Denied)),
+            };
+            send(&self.sink, id, owner, kind);
+            return;
+        }
         match request {
             IoRequest::ExecRun(spec) => self.exec.start(id, owner, spec, grant, false),
             IoRequest::ExecSpawn(spec) => self.exec.start(id, owner, spec, grant, true),

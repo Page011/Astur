@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 
 use rsb_core::cfgedit::Plan;
 use rsb_core::contract::{ConfigFile, ErrorCode, Expect, FileHash, Notice, NoticeCode, Op, SettingsError};
+use rsb_core::installed::MANIFEST_FILE;
 use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, STYLE_CSS};
 use serde_json::Value;
 
 mod store;
 #[cfg(test)]
 mod tests;
-mod win;
+pub(crate) mod win;
 
 /// The folder inside the config folder that holds undo entries, the lock and
 /// the last good copies. The reader does not watch it.
@@ -141,12 +142,7 @@ fn elevated() -> SettingsError {
 }
 
 fn file_changed(file: ConfigFile) -> SettingsError {
-    fail(
-        ErrorCode::FileChanged,
-        Some(file),
-        format!("{file} changed since it was read"),
-        "read the settings again, then make the change again",
-    )
+    fail(ErrorCode::FileChanged, Some(file), format!("{file} changed since it was read"), "make the change again")
 }
 
 fn why(e: &io::Error) -> String {
@@ -211,14 +207,28 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// The default config folder, a folder that already holds one of the two
-/// files, or (for a first change) a folder that does not exist yet.
+/// The default config folder, or a folder RSB's files are in already.
 pub fn is_config_folder(dir: &Path) -> bool {
     let named = |name: &str| dir.join(name).symlink_metadata().is_ok();
     named(BAR_TOML)
         || named(STYLE_CSS)
+        || named(MANIFEST_FILE)
         || dir.join(UNDO).join(WRITTEN).is_file()
         || same_path(dir, &crate::paths::config_dir(None))
+}
+
+/// Writes go to a config folder or to one that does not exist yet: a
+/// misspelt `--config-dir` must not turn another folder into a config
+/// folder.
+pub(crate) fn check_folder(dir: &Path) -> Result<(), SettingsError> {
+    let Ok(meta) = std::fs::metadata(dir) else { return Ok(()) };
+    let why = match meta.is_dir() {
+        true if is_config_folder(dir) => return Ok(()),
+        true => "is not an RSB config folder",
+        false => "is not a folder",
+    };
+    Err(SettingsError::new(ErrorCode::BadUsage, format!("{} {why}", shown_path(dir)))
+        .with_next("pass the folder that holds bar.toml, or leave out --config-dir"))
 }
 
 struct Session {

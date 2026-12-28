@@ -794,6 +794,9 @@ mod tests {
                 local_appdata: "C:\\l".into(),
                 temp: "C:\\t".into(),
             },
+            hardened: false,
+            developer: Default::default(),
+            no_io: false,
         }
     }
 

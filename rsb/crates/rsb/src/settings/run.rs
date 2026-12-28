@@ -65,7 +65,7 @@ fn read_request(from: Option<&Path>) -> Result<String, SettingsError> {
 
 /// Whether a path names a DOS device (`CON`, `NUL`, `COM1`, ... with any extension) or the
 /// device namespace (`\\.\...`, `\\?\GLOBALROOT`). Opening one can block for good.
-fn is_device_path(path: &Path) -> bool {
+pub(crate) fn is_device_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     if lower.starts_with(r"\\.\") || lower.starts_with(r"\\?\globalroot") {
         return true;
@@ -76,7 +76,7 @@ fn is_device_path(path: &Path) -> bool {
     matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$") || numbered("com") || numbered("lpt")
 }
 
-fn device_refusal(what: &str) -> SettingsError {
+pub(crate) fn device_refusal(what: &str) -> SettingsError {
     SettingsError::new(ErrorCode::BadUsage, format!("the {what} folder is a device name, not a folder"))
         .with_next("pass a normal folder path, or leave the option out")
 }
@@ -109,9 +109,14 @@ pub fn reply_for(cmd: &SettingsCmd, config_dir: Option<&Path>, log_dir: Option<&
 /// Runs the command: one line of JSON on stdout, and for a refusal also
 /// `rsb: <message>` on stderr. Exit 0, 1 or 2.
 pub fn run(config_dir: Option<&Path>, log_dir: Option<&Path>, cmd: &SettingsCmd) -> ExitCode {
-    let reply = reply_for(cmd, config_dir, log_dir);
+    print(&reply_for(cmd, config_dir, log_dir))
+}
+
+/// Prints `reply` as one line of JSON on stdout, and for a refusal also
+/// `rsb: <message>` on stderr. Returns its exit code.
+pub fn print(reply: &Reply) -> ExitCode {
     let _ = writeln!(std::io::stdout(), "{}", reply.to_line());
-    if let Reply::Err(e) = &reply {
+    if let Reply::Err(e) = reply {
         eprintln!("rsb: {}", e.message);
     }
     ExitCode::from(reply.exit_code())

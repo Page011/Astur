@@ -219,7 +219,8 @@ stay.
    "contrast":{"dark":{"pass":true,"text":{"lowest":4.67,"what":"placeholder on input","need":4.5},
                        "graphic":{"lowest":3.02,"what":"dim on row","need":3.0}},
                "light":{"pass":true,"text":{"lowest":4.59,"what":"mem on seg1-hover","need":4.5},
-                        "graphic":{"lowest":3.46,"what":"dim on seg0","need":3.0}}}}]}
+                        "graphic":{"lowest":3.46,"what":"dim on seg0","need":3.0}}},
+   "installed":null}]}
 ```
 
 | Field | Meaning |
@@ -229,7 +230,8 @@ stay.
 | `high_contrast` | As in `get`. |
 | `presets` | One entry per preset: the built-in ones, then your own (`presets\<name>.toml` in the config folder, by name). |
 | `presets[].name`, `title`, `description` | The name used in `bar.toml`, and what a gallery shows. One of your own without a valid `[about]` is titled by its name. |
-| `source` | `builtin`, or `user` for one of your own. |
+| `source` | `builtin`, or `user` for one of your own. An installed look's preset is `user` too. |
+| `installed` | Null, or for the preset of a look installed with `rsb install`: `author` (as the look gives it), `verified` (installed from a file Astur has checked, and not `edited`), `edited` (true when any file the look installed changed or is gone since) and `allowed` (what you approved for its widgets, as a list of sentences). Null for every preset while `installed.json` is damaged. |
 | `error` | Null, or for one of your own that does not load where and why (`presets/custom.toml:2:5: ...`); its other fields are then empty. `set preset` refuses it with `unknown_preset`, and the bar keeps its last good version and shows the same error. |
 | `schemes` | The colour schemes the preset defines (`dark`, `light`). |
 | `bars` | How many bars the preset has. |
@@ -247,7 +249,9 @@ preset is drawn as shipped; with `--mine` it is drawn with your `bar.toml` and
 With `--mine --zones preset` the bar's zone lists are the preset's own and
 everything else (accent, height, floating, ...) is yours: what "use the preset's
 layout" would show. `--mine` refuses with `file_broken` when one of your files
-does not parse, rather than drawing an error plate. Defaults: `--theme both`,
+does not parse, rather than drawing an error plate. The preset of an installed
+look is drawn with no programs, files or internet, so one of your own widgets may
+show a PERMISSION plate there that the bar does not. Defaults: `--theme both`,
 `--width 1920`, `--scale 1`. `--width` is 200 to 7680 and `--scale` 0.5 to 4; a
 preset with a wide centre zone needs 1280 or more to show all three zones, so use
 that or wider for a thumbnail strip. `--all` is every preset `presets` lists. One
@@ -272,8 +276,9 @@ list of several, and refused with `file_broken` when asked for alone.
 | `cached` | It was found in the cache and not drawn. |
 
 The cache name holds a key over everything the picture depends on, so a changed
-preset (an edit to one of your own too), `style.css` (with `--mine`) or RSB version draws a new file. A file by that
-name that is not a picture of the width asked for is drawn again.
+preset (an edit to one of your own too), `style.css`, widget file or
+`installed.json` (with `--mine`), or RSB version draws a new file. A file by
+that name that is not a picture of the width asked for is drawn again.
 
 ### `widgets`
 
@@ -442,6 +447,78 @@ how the file was edited and belong in a log, not on a page.
 | `bar_uses_other_folder` | The running bar reads another config folder. | `bar_dir` |
 | `bar_unreachable` | The bar's pipe exists but refused or did not answer. | |
 
+## Shared looks
+
+A `.rsblook` file is a preset and widgets someone shared. The three commands
+for it answer like the settings commands: one line of JSON, the same
+[errors](#errors), exit 0, 1 or 2.
+
+### `rsb install --check <file>`
+
+Checks the file, keeps a copy of it, and says what its widgets ask for.
+Nothing is installed.
+
+```json
+{"contract":1,"ok":true,"kind":"look_check",
+ "hash":"sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+ "id":"page011-studio","title":"Studio","author":"Page011",
+ "description":"A floating graphite bar of rounded chips.","tags":["widgets"],
+ "downloaded":true,"installed":{"same":false,"title":"Studio","edited":true},
+ "files":["presets/page011-studio.toml","widgets/page011/nowplaying.luau"],
+ "widgets":[{"ref":"page011/nowplaying","file":"widgets/page011/nowplaying.luau",
+   "summary":"The track playing now, with a progress line.",
+   "items":[{"id":"read:media","text":"See what's playing","risky":false,"blocked":null},
+            {"id":"exec:[\"tasklist\",\"/fo\",\"csv\"]","text":"Run tasklist /fo csv","risky":true,"blocked":null}]}],
+ "previews":[{"theme":"dark","path":"C:\\...\\dark-1440.png","width":1440,"height":54}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `hash` | The SHA-256 of the file. `rsb install` takes it, and installs the copy that was checked. |
+| `id`, `title`, `author`, `description`, `tags` | As the look gives them: anyone can write any author. |
+| `verified` | True when the file is, byte for byte, a Showcase look Astur has checked. The list ships inside `rsb.exe`. |
+| `downloaded` | Windows marked the file as coming from the internet. |
+| `installed` | Null, or for a look with this `id` that is installed: `same` (from this very file), its `title`, and `edited` (you changed some of its files; installing replaces them). |
+| `files` | The files it installs, relative to the config folder. |
+| `widgets` | Each widget: `ref` (its name in `bar.toml`), `file`, `summary`, and `items`, what it asks for. |
+| `items`: `id` | Passed back in `--approve`. No widget has the same id twice. |
+| `items`: `text` | The item in words. For a program, its command line: a word with a space or a quote, or an empty one, is quoted. |
+| `items`: `risky` | Ask the person before approving it. |
+| `items`: `blocked` | Null, or why only `--developer` can approve it. |
+| `previews` | A picture per scheme (`theme`, `path`, `width`, `height`), drawn with sample values; none when it could not be drawn. |
+
+### `rsb install <hash> [--approve <widget>=<item>]... [--developer]`
+
+Installs the checked copy. A widget gets only the items approved here; its
+programs run in a sandbox, except one approved while blocked, which needs
+`--developer`.
+
+```json
+{"contract":1,"ok":true,"kind":"look_installed","id":"page011-studio","preset":"page011-studio",
+ "files":["presets/page011-studio.toml","widgets/page011/nowplaying.luau"],"removed":[]}
+```
+
+`preset` is the name to pass to `rsb settings set preset`, or null when the look
+has none. `removed` lists files of the version it replaces that this one no
+longer has; their widgets come out of `bar.toml` first.
+
+### `rsb uninstall <id> [--force]`
+
+Takes the look's preset and widgets out of `bar.toml`, then deletes its files.
+When you changed some of them it refuses with `file_changed` unless `--force`
+is given. When a widget will not delete it answers `write_failed`: what is left
+stays installed with nothing approved, and removing the look again finishes the
+job.
+
+```json
+{"contract":1,"ok":true,"kind":"look_removed","id":"page011-studio",
+ "files":["widgets/page011/nowplaying.luau","presets/page011-studio.toml"],"preset_reset":true}
+```
+
+`files` lists what was deleted. `preset_reset` is true when the bar used the look's
+preset and went back to the default one. `message`, when there is one, names files
+that were kept and files of yours that still name its widgets.
+
 ## Errors
 
 ```json
@@ -474,24 +551,28 @@ rollback could not run, or that `undo_conflict` names.
 | `unknown_widget` | 2 | No such widget. |
 | `widget_not_placed` | 2 | The widget is in no zone of that bar. |
 | `ambiguous_widget` | 2 | The widget is on several bars; say which with `--from`. |
-| `file_broken` | 1 | The file does not parse (`at` says where), or a file that `style.css` imports does not and the change would write `style.css`. Fix that line, or run `rsb settings restore` when a copy that loaded clean is kept (`fix` says which). |
+| `not_installed` | 2 | `rsb uninstall`: no look with that id is installed. |
+| `file_broken` | 1 | The file does not parse (`at` says where), or a file that `style.css` imports does not and the change would write `style.css`. Fix that line, or run `rsb settings restore` when a copy that loaded clean is kept (`fix` says which). `rsb install`, `rsb uninstall`: `installed.json` is damaged or from a newer RSB; `message` says what to do. |
 | `elevated` | 1 | RSB runs as administrator; settings are not changed from an administrator process. |
 | `config_too_new` | 1 | The file's `config_version` is newer than this build reads. |
-| `file_changed` | 1 | A file changed since it was read (an `--expect` did not match, or someone saved between the read and the write). Nothing was written. |
-| `busy` | 1 | Another settings change is being written. |
+| `file_changed` | 1 | A file changed since it was read (an `--expect` did not match, or someone saved between the read and the write). Nothing was written. `rsb install`: the checked copy is gone or changed; check the look again. `rsb uninstall`: you changed some of the look's files; nothing was removed, and `--force` removes it anyway. |
+| `busy` | 1 | Another settings change, install or uninstall is being written. |
 | `read_only` | 1 | The file is read-only. |
 | `linked_file` | 1 | The file is a link to another file, or a folder. |
 | `not_utf8` | 1 | The file is not UTF-8. |
 | `unsupported_layout` | 1 | Bars are written in a way the commands cannot edit (such as `[bar]` instead of `[[bar]]`). |
 | `colors_block_broken` | 1 | The colours block has no end line, or two start lines. |
 | `colors_block_edited` | 1 | The colours block holds a rule RSB did not write. |
-| `write_failed` | 1 | The file could not be written (disk full, or a drive that does not allow safe saves), `.undo\lock` is not a file, or `.undo` holds too many entries. |
+| `write_failed` | 1 | The file could not be written (disk full, or a drive that does not allow safe saves), `.undo\lock` is not a file, or `.undo` holds too many entries. `rsb install`, `rsb uninstall`: a file could not be read, written or deleted; `message` names it. |
 | `nothing_to_undo` | 1 | There is no settings change to undo. |
 | `undo_not_latest` | 1 | The change asked for is not the newest. |
 | `undo_conflict` | 1 | A file was edited after the change; undoing would lose that edit. `next` names where the file before the change is kept. |
 | `undo_broken` | 1 | The saved copy for the change is damaged. |
 | `nothing_to_restore` | 1 | No copy of the file that loaded clean is kept yet. |
-| `render_failed` | 1 | A preview could not be drawn. |
+| `render_failed` | 1 | A preview could not be drawn, or the `rsb install --check` sandbox failed or took too long. |
+| `bad_look` | 1 | The `.rsblook` file breaks a rule; `message` lists the first 10 problems, joined by `; `, in at most 4 KiB, with control characters escaped. |
+| `look_blocked` | 1 | Windows Security detected something in the look; `message` names the file. Nothing in it ran. |
+| `look_conflict` | 1 | Installing would take a file that belongs to another look or to you; `message` says which and what to do. |
 | `internal` | 1 | The change did not check out, or something failed inside; nothing was written. Report it with `rsb.log`. |
 
 ### Exit codes

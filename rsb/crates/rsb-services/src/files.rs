@@ -9,7 +9,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use rsb_core::io::{IoError, IoGrant, limits};
-use rsb_core::permissions::PathEnv;
+use rsb_core::permissions::{PathEnv, Permissions};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
@@ -26,9 +26,12 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 /// caller reads from the returned handle, never by path a second time.
 /// A sharing violation (an editor still writing) is retried
 /// `limits::FILE_SHARING_RETRIES` times, `FILE_SHARING_RETRY_DELAY` apart.
-/// Errors never hold the path.
+/// Errors never hold the path. Under `grant.no_io` only the widget's own
+/// folder is readable, whatever it declares, so a look's SVGs still draw.
 pub fn open_permitted(path: &Path, grant: &IoGrant) -> Result<File, IoError> {
-    if let Err(need) = grant.permissions.check_file(path, &grant.widget_dir, &grant.env) {
+    let none = Permissions::default();
+    let perms = if grant.no_io { &none } else { &grant.permissions };
+    if let Err(need) = perms.check_file(path, &grant.widget_dir, &grant.env) {
         let _ = need;
         return Err(IoError::NotPermitted(format!("file:{}", short_path(path, &grant.env))));
     }
@@ -38,7 +41,7 @@ pub fn open_permitted(path: &Path, grant: &IoGrant) -> Result<File, IoError> {
         return Err(IoError::Io("not a regular file".into()));
     }
     let final_path = final_path(&file).ok_or_else(|| IoError::Io("could not resolve the file".into()))?;
-    if !final_path_permitted(&final_path, grant) {
+    if !final_path_permitted(&final_path, perms, grant) {
         return Err(IoError::NotPermitted(format!(
             "file:{} (it resolves outside the permitted places)",
             short_path(path, &grant.env)
@@ -133,7 +136,7 @@ fn canonical(p: &Path) -> PathBuf {
     }
 }
 
-fn final_path_permitted(final_path: &Path, grant: &IoGrant) -> bool {
+fn final_path_permitted(final_path: &Path, perms: &Permissions, grant: &IoGrant) -> bool {
     // The grant's own folders may themselves be reached through a link, so
     // compare against their resolved form as well as the written one.
     let resolved_env = PathEnv {
@@ -143,8 +146,8 @@ fn final_path_permitted(final_path: &Path, grant: &IoGrant) -> bool {
         temp: canonical(&grant.env.temp),
     };
     let resolved_dir = canonical(&grant.widget_dir);
-    grant.permissions.check_file(final_path, &resolved_dir, &resolved_env).is_ok()
-        || grant.permissions.check_file(final_path, &grant.widget_dir, &grant.env).is_ok()
+    perms.check_file(final_path, &resolved_dir, &resolved_env).is_ok()
+        || perms.check_file(final_path, &grant.widget_dir, &grant.env).is_ok()
 }
 
 /// A path as the plate and log may show it: under a known folder as

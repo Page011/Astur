@@ -42,6 +42,14 @@
       },
       "description": "string",
       "error": "null",
+      "installed": {
+        "allowed": [
+          "string"
+        ],
+        "author": "string",
+        "edited": "bool",
+        "verified": "bool"
+      },
       "name": "string",
       "schemes": [
         "string"

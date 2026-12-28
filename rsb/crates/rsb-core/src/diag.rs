@@ -108,11 +108,16 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-/// Characters that are not control characters but split or reorder a line for a
-/// reader: line and paragraph separators and the bidirectional marks and
-/// overrides. Logs write them as spaces or escapes.
+/// Characters that are not control characters but make text read differently
+/// from what it is: line and paragraph separators, bidirectional marks and
+/// overrides, and ones that are blank or draw nothing. Logs write them as
+/// spaces or escapes, and a shared look may not hold them. Not U+FE0F: many
+/// emoji end with it.
 pub fn is_invisible_control(c: char) -> bool {
-    matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}')
+        || matches!(c, '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
+        || matches!(c, '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0e}')
+        || matches!(c, '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Upper-case key word that starts a plate.

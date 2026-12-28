@@ -189,7 +189,7 @@ pub fn resolve_vars(chain: &Stylesheet, scheme: Scheme) -> Vars {
     vars.map
         .iter()
         .filter_map(|(name, def)| {
-            let color = Color::parse(&def.value).ok()?;
+            let color = Color::try_parse(&def.value)?;
             let pos = def.pos.clone().unwrap_or_else(|| SourcePos::new("", 0, 0));
             let layer = layer_of(&pos.file);
             let name = name.strip_prefix("--").unwrap_or(name).to_string();

@@ -1,0 +1,65 @@
+{
+  "author": "Page011",
+  "contract": 1,
+  "description": "A floating graphite bar of rounded chips.",
+  "downloaded": false,
+  "files": [
+    "presets/page011-studio.css",
+    "presets/page011-studio.toml",
+    "widgets/page011/nowplaying.luau",
+    "widgets/page011/sysgraph.luau"
+  ],
+  "hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "id": "page011-studio",
+  "installed": null,
+  "kind": "look_check",
+  "ok": true,
+  "previews": [
+    {
+      "height": 54,
+      "path": "C:\\looks\\dark-1440.png",
+      "theme": "dark",
+      "width": 1440
+    },
+    {
+      "height": 54,
+      "path": "C:\\looks\\light-1440.png",
+      "theme": "light",
+      "width": 1440
+    }
+  ],
+  "tags": [
+    "widgets",
+    "floating",
+    "colourful"
+  ],
+  "title": "Studio",
+  "verified": true,
+  "widgets": [
+    {
+      "file": "widgets/page011/nowplaying.luau",
+      "items": [
+        {
+          "blocked": null,
+          "id": "read:media",
+          "risky": false,
+          "text": "See what's playing"
+        },
+        {
+          "blocked": null,
+          "id": "control:media",
+          "risky": false,
+          "text": "Play, pause and skip tracks"
+        }
+      ],
+      "ref": "page011/nowplaying",
+      "summary": "The track playing now, with a progress line."
+    },
+    {
+      "file": "widgets/page011/sysgraph.luau",
+      "items": [],
+      "ref": "page011/sysgraph",
+      "summary": "A live CPU or memory graph."
+    }
+  ]
+}

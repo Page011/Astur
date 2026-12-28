@@ -1,11 +1,14 @@
 //! The commands that are not the bar itself: sending to a running bar,
-//! `eject`, `types`. Each returns the process exit code (0 done, 1 failed,
+//! `eject`, `types`, and the look commands (`install`, `uninstall`). Each
+//! returns the process exit code (0 done, 1 failed, 2 bad usage,
 //! 3 no bar running, 4 the bar could not be reached).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use rsb_core::contract::Reply as JsonReply;
 use rsb_core::ipc::{Command, Reply};
 
 use crate::firstrun;
@@ -65,6 +68,48 @@ pub fn settings(
     crate::settings::run::run(config_dir, log_dir, cmd)
 }
 
+/// `rsb install --check`, `rsb install`, `rsb uninstall` and the hidden
+/// `rsb look-sandbox`: answered in this process by `serve` (given the config
+/// and log folders), one line of JSON on stdout, exit 0, 1 or 2. None of
+/// them runs as administrator.
+pub fn look(
+    config_dir: Option<&Path>,
+    log_dir: Option<&Path>,
+    serve: impl FnOnce(&Path, &Path) -> JsonReply,
+) -> ExitCode {
+    crate::settings::run::print(&look_reply(config_dir, log_dir, serve))
+}
+
+fn look_reply(
+    config_dir: Option<&Path>,
+    log_dir: Option<&Path>,
+    serve: impl FnOnce(&Path, &Path) -> JsonReply,
+) -> JsonReply {
+    use crate::settings::run::{device_refusal, is_device_path};
+    use rsb_core::contract::{ErrorCode, SettingsError};
+    if crate::cfgwrite::win::is_elevated() {
+        return JsonReply::Err(
+            SettingsError::new(
+                ErrorCode::Elevated,
+                "RSB is running as administrator; looks are not installed from an administrator process",
+            )
+            .with_next("start it without administrator rights"),
+        );
+    }
+    let (config, log) = (crate::paths::config_dir(config_dir), crate::paths::log_dir(log_dir));
+    for (path, what) in [(&config, "config"), (&log, "log")] {
+        if is_device_path(path) {
+            return JsonReply::Err(device_refusal(what));
+        }
+    }
+    // A panic still answers with one line of JSON, so the caller can read it.
+    catch_unwind(AssertUnwindSafe(|| serve(&config, &log))).unwrap_or_else(|_| {
+        JsonReply::Err(
+            SettingsError::new(ErrorCode::Internal, "something failed inside").with_next("report it with rsb.log"),
+        )
+    })
+}
+
 /// `rsb inspect`: asked of the running bar.
 pub fn inspect(opts: &crate::inspect::InspectOpts) -> ExitCode {
     crate::inspect::run(opts)
@@ -80,6 +125,9 @@ pub fn eject(config_dir: &Path, widget: &str) -> ExitCode {
                 println!("kept your {}", f.replace('/', "\\"));
             }
             println!("save it and the bar picks the change up; delete the file to go back to the built-in");
+            if let Some(look) = crate::install::options_lost(config_dir, widget) {
+                println!("{look}'s options for {widget} do not apply to your copy; set them in bar.toml");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -150,5 +198,25 @@ mod tests {
         assert_eq!(code(send_with(&cmd, |_| Ok(Reply::Err("no".into())))), code(ExitCode::from(1)));
         assert_eq!(code(send_with(&cmd, |_| Err(SendError::NoBar))), code(ExitCode::from(3)));
         assert_eq!(code(send_with(&cmd, |_| Err(SendError::Refused("another user".into())))), code(ExitCode::from(4)));
+    }
+
+    #[test]
+    fn look_commands_refuse_elevated_and_device_folders_and_answer_a_panic() {
+        use crate::cfgwrite::win::FAKE_HIGH;
+        use rsb_core::contract::ErrorCode;
+        let code_of = |r: JsonReply| match r {
+            JsonReply::Err(e) => e.code,
+            JsonReply::Ok(v) => panic!("served: {v}"),
+        };
+        let dir = std::env::temp_dir();
+        let ok = |_: &Path, _: &Path| JsonReply::Ok(serde_json::json!({"kind": "x"}));
+        FAKE_HIGH.with(|c| c.set(Some(false)));
+        assert!(matches!(look_reply(Some(&dir), Some(&dir), ok), JsonReply::Ok(_)));
+        assert_eq!(code_of(look_reply(Some(Path::new("NUL")), Some(&dir), ok)), ErrorCode::BadUsage);
+        assert_eq!(code_of(look_reply(Some(&dir), Some(Path::new("COM1")), ok)), ErrorCode::BadUsage);
+        assert_eq!(code_of(look_reply(Some(&dir), Some(&dir), |_, _| panic!("a bug"))), ErrorCode::Internal);
+        FAKE_HIGH.with(|c| c.set(Some(true)));
+        assert_eq!(code_of(look_reply(Some(&dir), Some(&dir), ok)), ErrorCode::Elevated);
+        FAKE_HIGH.with(|c| c.set(None));
     }
 }

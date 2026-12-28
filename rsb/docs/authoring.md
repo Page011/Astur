@@ -214,6 +214,64 @@ yours.
   `record_command` of `dashboard`) counts only in `bar.toml`. In a preset, yours
   too, it is ignored with a warning at its line: presets are files people share.
 
+### Share your look
+
+A look is one `.rsblook` file: your preset, its CSS and any widgets it brings.
+Send the file to anyone; they open it, or drop it on Astur's Settings, and see
+your bar and what its widgets ask for before anything is installed. It is a TOML
+file:
+
+```toml
+rsblook = 1
+id = "ann-harbour"          # your name, "-", the look's name: lower case
+title = "Harbour"
+author = "Ann"              # your GitHub name
+description = "A slim blue bar."
+tags = ["minimal"]          # up to 3
+
+[widgets]                   # one line for each widget: what it does
+"ann/tide" = "The next high tide."
+
+[files]
+"preset.toml" = '''
+[[bar]]
+right = ["ann/tide", "clock"]
+
+[about]
+title = "Harbour"
+description = "A slim blue bar."
+schemes = ["dark", "light"]
+tune = [{ var = "accent", label = "Accent" }]
+'''
+"preset.css" = '''
+...
+'''
+"widgets/ann/tide.luau" = '''
+...
+'''
+```
+
+`rsb install --check ann-harbour.rsblook` lists what is wrong with it, or what
+an install would show (see [settings.md](settings.md#shared-looks)). The rules:
+
+- One `[[bar]]`, built-in widgets and your own, no program options, and an
+  `[about]` with the look's title.
+- The CSS gives no warnings, uses no `url()`, `@import` or `@font-face`, and is
+  at most 64 KB. Other files: 256 KB each, 50 files, 1 MB in all.
+- Your widgets go in `widgets/<you>/`, as `.luau` or `.svg` files.
+- A widget gets only what its `permissions` table asks for **and** the person
+  allows, `window`, `media` and `network` reads included, so ask for all it uses
+  and let it work without. Write the table out plainly: names and strings of
+  plain ASCII, nothing computed, at most 64 entries a list and 200 characters
+  each.
+- Programs run in a sandbox: they can read files and use the internet, but not
+  change the person's files or start other programs. Shells and other programs
+  that run code are blocked unless the person turns on Developer mode.
+- No invisible characters anywhere.
+
+To have it listed on [astur.app/showcase](https://astur.app/showcase), open a
+pull request at [rsb-showcase](https://github.com/Page011/rsb-showcase).
+
 ### Preset metadata: `[about]`
 
 Each preset's TOML ends with an `[about]` table: its name for a gallery, the
@@ -330,7 +388,8 @@ apply, so no theme can hide an error.
 Units `px`, `%`, `em`, `ms`, `s` (a bare `0` is a length). Colours: `#rgb`,
 `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `hsl()`, `hsla()` (commas or
 spaces, optional `/ alpha`), the 148 CSS colour names, `transparent`,
-`currentcolor`. `linear-gradient([<angle> | to <side>,] <color> [<%>], ...)`.
+`currentcolor`. `linear-gradient([<angle> | to <side>,] <color> [<%>], ...)`,
+at most 64 colours; a `box-shadow` list has at most 64 too.
 Easing: `linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`,
 `cubic-bezier(x1, y1, x2, y2)`.
 
@@ -354,7 +413,8 @@ fallback)` works anywhere in a value, in shorthands too (`padding: var(--p)`),
 and is resolved when the style is computed. A value that is invalid after
 substitution, or an undefined variable without a fallback, makes that property
 unset and gives one warning with both positions (`style.css:12:5 'padding' is
-invalid after var(--p) (defined at style.css:3:3)`).
+invalid after var(--p) (defined at style.css:3:3)`). `var()` may fill in 64 KB
+for one value, and for all the custom properties set on one element.
 
 ### Dark and light
 
@@ -1721,7 +1781,8 @@ Time zones are `"local"`, `"utc"` or an offset like `"+10:00"`.
 
 Nobody approves a declaration: a widget file in `widgets\` gets what it
 declares, so a widget someone shares is trusted like your own `bar.toml`. Read
-its `permissions` before you save it there.
+its `permissions` before you save it there. The exception is a shared look
+installed with `rsb install`: its widgets get only what you approved.
 
 A widget can draw and read the services that need no permission. Everything else
 is declared in `permissions` and checked on every call:
@@ -1739,7 +1800,9 @@ permissions = {
 - **exec**: a bare program name (`git`; `.exe` only; compared without case and with
   or without `.exe`; looked up on PATH only, never the current folder) or an
   absolute `.exe` path. A `.bat` or `.cmd` file gets the message `use {"cmd",
-  "/d", "/c", "x.bat"}`. An entry allows the program with any arguments.
+  "/d", "/c", "x.bat"}`. An entry allows the program with any arguments; a nested
+  list allows one command line only, and is the only form a shared look may use:
+  `exec = { {"tasklist", "/fo", "csv"} }`.
   `"$option:<key>"` grants what the option names
   **only when the user set it in bar.toml** (never from a preset: presets are
   files people share): an option that is just a program
@@ -1774,7 +1837,7 @@ permissions = {
   put the widget in a folder. Patterns start with `~`, `%APPDATA%`,
   `%LOCALAPPDATA%`, `%TEMP%` or a drive; `*` matches within one folder level, `**`
   across levels. A pattern that covers a whole drive (`C:/**`, `C:/*/**`) is
-  refused; `~/**` and the like (`~/*/**`, `~/AppData/**`, `~/.*/**`,
+  refused; `~/**` and the like (`~/*/**`, `~/*e*/**`, `~/AppData/**`, `~/.*/**`,
   `C:/Users/<name>/**`, `C:/Users/*/AppData/**`) are allowed and the grant line says
   `(can read every file there)`. UNC and device paths,
   alternate data streams, 8.3 short names, trailing dots, device names and
@@ -1791,8 +1854,8 @@ permissions = {
   `open_settings` and `rescan`, audio `set_default`, apps `launch` and `open_uri` and Wi-Fi
   `connect` and `disconnect` only work inside a click or key handler.
 - **read**: `window`, `media`, `network` (values that name what you are doing).
-  Widget files in your config folder get these three without asking; packages
-  would have to. `bluetooth` (device names), `apps` (every installed app) and
+  Widget files in your config folder get these three without asking, except those
+  of an installed look. `bluetooth` (device names), `apps` (every installed app) and
   `wifi` (network names) must be declared; the grant line in the log shows them.
 - **overlay**: `overlay = true` lets a popup with `placement = "screen"` cover
   the whole monitor.
@@ -1895,7 +1958,7 @@ rsb trigger <event> [json]  send an event to rsb.events.on(<event>)
 rsb eject <widget>        copy a built-in widget into widgets\ to change it
 rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .css
 rsb types                 write types\rsb.d.luau (and .luaurc, .vscode\settings.json when missing)
-rsb render --out <png> [--width N] [--scale S] [--theme dark|light] [--preset P] [--live] [--wait-ms N]
+rsb render --out <png> [--width N] [--scale S] [--theme dark|light] [--preset P] [--live | --no-io] [--wait-ms N]
 rsb --help | --version
 options: --config-dir <dir>  --log-dir <dir>
 ```

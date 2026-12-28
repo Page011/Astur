@@ -130,9 +130,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
-    DestroyIcon, DestroyMenu, DrawIconEx, LoadIconW, PostQuitMessage, TrackPopupMenu, DI_NORMAL,
-    HICON, ICONINFO, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING, SC_KEYMENU, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
+    DestroyIcon, DestroyMenu, DrawIconEx, LoadCursorW, LoadIconW, PostQuitMessage, TrackPopupMenu,
+    DI_NORMAL, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING,
+    SC_KEYMENU, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONDBLCLK, WM_SYSCOMMAND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
@@ -735,6 +735,13 @@ const CLICK_THROUGH_MAX_MS: i32 = 250;
 /// At most CLICK_THROUGH_MAX_MS, so a floored glide stays click-through.
 const STRIP_GLIDE_MIN_MS: i32 = 200;
 const _: () = assert!(STRIP_GLIDE_MIN_MS <= CLICK_THROUGH_MAX_MS);
+
+/// The class cursor of every Astur window the mouse can be over. A class
+/// without one keeps whatever pointer its thread has, which starts as the
+/// hourglass (#71).
+fn arrow_cursor() -> HCURSOR {
+    unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default()
+}
 
 /// Extended style for the slide and glide overlays. Up to
 /// CLICK_THROUGH_MAX_MS they are layered + transparent, so clicks, the wheel
@@ -24540,6 +24547,7 @@ fn launcher_thread() {
             lpfnWndProc: Some(launcher_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_launcher"),
             ..Default::default()
         };
@@ -25441,6 +25449,7 @@ fn sysmenu_thread() {
             lpfnWndProc: Some(sysmenu_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(LAUNCHER_BG)),
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_sysmenu"),
             ..Default::default()
         };
@@ -26446,6 +26455,7 @@ fn main() {
             lpfnWndProc: Some(slide_wndproc),
             hInstance: hinst,
             hbrBackground: CreateSolidBrush(COLORREF(0)),
+            hCursor: arrow_cursor(),
             lpszClassName: SLIDE_CLASS,
             ..Default::default()
         };
@@ -26458,6 +26468,7 @@ fn main() {
         let tabs_wc = WNDCLASSW {
             lpfnWndProc: Some(tab_wndproc),
             hInstance: hinst,
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_tabs"),
             ..Default::default()
         };
@@ -26507,6 +26518,7 @@ fn main() {
             lpfnWndProc: Some(bar_wndproc),
             hInstance: hinst,
             hbrBackground: bar_brush,
+            hCursor: arrow_cursor(),
             lpszClassName: w!("astur_bar"),
             ..Default::default()
         };

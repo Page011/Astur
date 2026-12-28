@@ -42,19 +42,26 @@ impl Color {
                 _ => Err(format!("unknown colour function '{name}()'; use rgb(), rgba(), hsl() or hsla()")),
             };
         }
-        if lower == "transparent" {
-            return Ok(Color::TRANSPARENT);
-        }
         if lower == "currentcolor" {
             return Err("currentcolor is only allowed as a property value".into());
         }
-        match NAMED.binary_search_by(|(n, _)| (*n).cmp(lower.as_str())) {
-            Ok(i) => {
-                let v = NAMED[i].1;
-                Ok(Color::rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255))
-            }
-            Err(_) => Err(format!("unknown colour '{t}'{}", crate::suggest::hint(&lower, named_colours()))),
+        Color::named(&lower)
+            .ok_or_else(|| format!("unknown colour '{t}'{}", crate::suggest::hint(&lower, named_colours())))
+    }
+
+    /// `parse` for a value that may well not be a colour: no error text is made.
+    pub fn try_parse(text: &str) -> Option<Color> {
+        let t = text.trim();
+        if t.starts_with('#') || t.contains('(') { Color::parse(t).ok() } else { Color::named(&t.to_ascii_lowercase()) }
+    }
+
+    /// A lower-case CSS colour name, or `transparent`.
+    fn named(lower: &str) -> Option<Color> {
+        if lower == "transparent" {
+            return Some(Color::TRANSPARENT);
         }
+        let v = NAMED[NAMED.binary_search_by(|(n, _)| (*n).cmp(lower)).ok()?].1;
+        Some(Color::rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255))
     }
 
     /// Straight-alpha interpolation in sRGB, `t` clamped to 0..=1. This is
@@ -394,6 +401,9 @@ mod tests {
         assert!(NAMED.windows(2).all(|w| w[0].0 < w[1].0), "sorted");
         assert_eq!(Color::parse("RebeccaPurple"), Ok(Color::rgba8(0x66, 0x33, 0x99, 255)));
         assert_eq!(Color::parse("transparent"), Ok(Color::TRANSPARENT));
+        for t in [" RebeccaPurple ", "transparent", "#1A1B26", "rgb(1 2 3)", "currentcolor", "13px", "#12", "rgb("] {
+            assert_eq!(Color::try_parse(t), Color::parse(t).ok(), "{t}");
+        }
         assert!(Color::parse("currentcolor").is_err());
         assert_eq!(Color::parse("redd"), Err("unknown colour 'redd'; did you mean 'red'?".into()));
         assert_eq!(Color::parse("blu"), Err("unknown colour 'blu'; did you mean 'blue'?".into()));

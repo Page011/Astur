@@ -1,16 +1,15 @@
-//! Where the config folder and the log folder are.
+//! Where the config folder, the log folder and the folders of checked looks are.
 
 use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
+use windows::core::GUID;
 
-/// The Roaming or Local application data folder, from the shell, falling
-/// back to the environment variable when the shell call fails.
-fn known_folder(roaming: bool) -> Option<PathBuf> {
-    let id = if roaming { &FOLDERID_RoamingAppData } else { &FOLDERID_LocalAppData };
+/// A known folder, from the shell.
+fn shell_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: `id` is a valid folder id; on success the result is a COM
     // allocation that is freed below after copying it out.
     let path = unsafe {
@@ -20,7 +19,29 @@ fn known_folder(roaming: bool) -> Option<PathBuf> {
         s
     };
     path.map(PathBuf::from)
-        .or_else(|| std::env::var_os(if roaming { "APPDATA" } else { "LOCALAPPDATA" }).map(PathBuf::from))
+}
+
+/// The Roaming or Local application data folder, from the shell, falling
+/// back to the environment variable when the shell call fails.
+fn known_folder(roaming: bool) -> Option<PathBuf> {
+    let id = if roaming { &FOLDERID_RoamingAppData } else { &FOLDERID_LocalAppData };
+    shell_folder(id).or_else(|| std::env::var_os(if roaming { "APPDATA" } else { "LOCALAPPDATA" }).map(PathBuf::from))
+}
+
+/// `%USERPROFILE%\AppData\LocalLow`: the one folder a Low-integrity process
+/// can write, so the `rsb install --check` child unpacks a look there.
+pub fn local_low() -> Option<PathBuf> {
+    shell_folder(&FOLDERID_LocalAppDataLow)
+}
+
+/// Where `rsb install --check` keeps the copies it checked: `RSB_LOOKS_DIR`
+/// (for tests; the sandbox child inherits it), else `%LOCALAPPDATA%\rsb\looks`.
+/// A Low-integrity process cannot change either.
+pub fn looks_dir() -> Option<PathBuf> {
+    match std::env::var_os("RSB_LOOKS_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => Some(absolute(PathBuf::from(d))),
+        None => known_folder(false).map(|local| absolute(local.join("rsb").join("looks"))),
+    }
 }
 
 fn absolute(p: PathBuf) -> PathBuf {
@@ -95,5 +116,7 @@ mod tests {
     fn the_shell_knows_both_folders() {
         assert!(known_folder(true).is_some_and(|p| p.is_absolute()));
         assert!(known_folder(false).is_some_and(|p| p.is_absolute()));
+        let low = local_low().unwrap();
+        assert!(low.is_absolute() && low.ends_with("LocalLow"), "{}", low.display());
     }
 }

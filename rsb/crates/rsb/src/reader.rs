@@ -2,10 +2,11 @@
 //! thread that reads and parses what changed, so the UI thread never touches
 //! a file. A changed `bar.toml` or `.css` is rebuilt as one `ConfigUpdate`;
 //! a changed `widgets\**\*.luau` goes straight to the script thread as
-//! `ScriptIn::FileChanged`. `rsb reload` and the menu send `ReadAll`.
+//! `ScriptIn::FileChanged`. A changed `installed.json` restarts the installed
+//! widgets, since it changes what they may do. `rsb reload` and the menu send
+//! `ReadAll`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use rsb_core::config::is_user_preset_name;
 use rsb_core::contract::{ConfigFile, FileHash};
+use rsb_core::installed::{self, MANIFEST_FILE};
 use rsb_core::msg::ScriptIn;
 use rsb_core::paths::{BAR_TOML, MAX_SOURCE_BYTES, PRESETS_DIR, STYLE_CSS, WIDGETS_DIR};
 use rsb_core::wake::Wake;
@@ -44,6 +46,8 @@ pub struct Touched {
     /// reports that on the folder itself, so it says only "look again": the
     /// files that really changed come with their own paths.
     pub widgets_folder: bool,
+    /// `installed.json` (the installed looks' manifest) at the root changed.
+    pub installed: bool,
     /// The watcher lost track (buffer overflow = the folder itself): read everything.
     pub everything: bool,
 }
@@ -91,6 +95,8 @@ pub fn classify(dir: &Path, paths: &[PathBuf]) -> Touched {
             t.toml = true;
         } else if lower.ends_with(".css") {
             t.css = true;
+        } else if parts.len() == 1 && lower == MANIFEST_FILE {
+            t.installed = true;
         } else if in_widgets && parts.len() == 1 {
             t.widgets_folder = true;
         } else if in_widgets && lower.ends_with(".luau") {
@@ -229,10 +235,11 @@ pub fn keep_last_good_soon(dir: &Path, built: &Built) {
     });
 }
 
-fn text_hash(text: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
+/// The version of `installed.json`; `Missing` when there is none or it
+/// cannot be read.
+pub(crate) fn manifest_hash(dir: &Path) -> FileHash {
+    let read = read_bytes_capped_hashed(&dir.join(MANIFEST_FILE), MAX_SOURCE_BYTES).ok().flatten();
+    read.map_or(FileHash::Missing, |(_, h)| h)
 }
 
 struct Worker {
@@ -242,13 +249,15 @@ struct Worker {
     waker: Arc<dyn Wake>,
     preset: String,
     known: BTreeSet<String>,
-    /// Hash of the source last sent for each widget file, so a folder-level
-    /// notice does not restart widgets whose file did not change.
-    sent: HashMap<String, u64>,
+    /// The source last sent for each widget file, so a folder-level notice
+    /// does not restart widgets whose file did not change.
+    sent: HashMap<String, String>,
     /// Which font files the UI already has.
     fonts: FontCache,
     /// What the last rebuild read; the same bytes again are not rebuilt.
     print: Option<Print>,
+    /// The version of `installed.json` the widgets run with.
+    manifest: FileHash,
 }
 
 impl Worker {
@@ -277,64 +286,83 @@ impl Worker {
         self.send_ui(UiMsg::Config(ConfigUpdate { kind, hashes: built.hashes, built, notified_wall_ms: notified }));
     }
 
-    /// `only_if_changed`: a scan rather than a named file, so a file whose
-    /// source is the one already sent is left alone.
-    fn send_widget(&mut self, rel: &str, notified: u64, only_if_changed: bool) {
-        match read_capped(&self.dir.join(rel), MAX_SOURCE_BYTES) {
-            Ok(source) => {
-                let hash = source.as_deref().map(text_hash);
-                if only_if_changed && hash.is_some() && self.sent.get(rel).copied() == hash {
-                    return;
-                }
-                match hash {
-                    Some(h) => {
-                        self.known.insert(rel.to_string());
-                        self.sent.insert(rel.to_string(), h);
-                    }
-                    None => {
-                        self.known.remove(rel);
-                        self.sent.remove(rel);
-                    }
-                }
-                let _ = self.script_tx.send(ScriptIn::FileChanged { rel_path: rel.to_string(), source });
-                self.send_ui(UiMsg::WidgetFile { notified_wall_ms: notified });
-            }
+    /// Sends one widget file, which restarts the widgets that use it. A file
+    /// whose source is the one already sent goes again only when
+    /// `again(source)` says so.
+    fn send_widget(&mut self, rel: &str, notified: u64, again: fn(&str) -> bool) {
+        let source = match read_capped(&self.dir.join(rel), MAX_SOURCE_BYTES) {
+            Ok(source) => source,
             // Unreadable (too large, locked for good): the old copy keeps
             // running and the log says why.
-            Err(e) => log::warn!("{rel}: {e}; the widget keeps running its last good copy"),
+            Err(e) => {
+                log::warn!("{rel}: {e}; the widget keeps running its last good copy");
+                // An installed one starts again from that copy, or it would
+                // keep what an older manifest allowed it.
+                match self.sent.get(rel).filter(|s| installed::is_marked(s) && again(s)) {
+                    Some(last) => Some(last.clone()),
+                    None => return,
+                }
+            }
+        };
+        match &source {
+            Some(text) if self.sent.get(rel) == Some(text) && !again(text) => return,
+            Some(text) => {
+                self.known.insert(rel.to_string());
+                self.sent.insert(rel.to_string(), text.clone());
+            }
+            None => {
+                self.known.remove(rel);
+                self.sent.remove(rel);
+            }
+        }
+        // The UI first: it must know before the restarted widget's tree arrives.
+        self.send_ui(UiMsg::WidgetFile { notified_wall_ms: notified });
+        let _ = self.script_tx.send(ScriptIn::FileChanged { rel_path: rel.to_string(), source });
+    }
+
+    /// Looks at every widget file (`again` as in `send_widget`).
+    fn scan_widgets(&mut self, notified: u64, again: fn(&str) -> bool) {
+        let now = widget_files(&self.dir);
+        for gone in self.known.difference(&now).cloned().collect::<Vec<_>>() {
+            self.send_widget(&gone, notified, |_| true);
+        }
+        for rel in now {
+            self.send_widget(&rel, notified, again);
         }
     }
 
-    /// Looks at every widget file; `only_if_changed` leaves the ones whose
-    /// source was already sent.
-    fn scan_widgets(&mut self, notified: u64, only_if_changed: bool) {
-        let now = widget_files(&self.dir);
-        for gone in self.known.difference(&now).cloned().collect::<Vec<_>>() {
-            self.send_widget(&gone, notified, false);
-        }
-        for rel in now {
-            self.send_widget(&rel, notified, only_if_changed);
-        }
+    /// Reads `installed.json`'s version again; true when it changed (or the
+    /// file came or went).
+    fn manifest_changed(&mut self) -> bool {
+        let now = manifest_hash(&self.dir);
+        std::mem::replace(&mut self.manifest, now) != now
     }
 
     /// `rsb reload` and the menu: everything restarts.
     fn read_all(&mut self, notified: u64) {
+        self.manifest_changed();
         self.rebuild(ReloadKind::All, notified, false);
-        self.scan_widgets(notified, false);
+        self.scan_widgets(notified, |_| true);
     }
 
     fn changed(&mut self, paths: &[PathBuf], notified: u64) {
         let t = classify(&self.dir, paths);
+        // A new manifest changes what installed widgets may do: they restart
+        // with their new grant. The user's own do not depend on it.
+        let regrant = (t.installed || t.everything) && self.manifest_changed();
+        let again: fn(&str) -> bool = if regrant { installed::is_marked } else { |_| false };
         if t.everything {
             // The watcher lost track: read it all, but restart only what differs.
             self.rebuild(ReloadKind::All, notified, false);
-            return self.scan_widgets(notified, true);
+            return self.scan_widgets(notified, again);
         }
-        for rel in &t.widgets {
-            self.send_widget(rel, notified, false);
+        if !regrant {
+            for rel in &t.widgets {
+                self.send_widget(rel, notified, |_| true);
+            }
         }
-        if t.widgets_folder {
-            self.scan_widgets(notified, true);
+        if regrant || t.widgets_folder {
+            self.scan_widgets(notified, again);
         }
         if t.toml || t.css || t.fonts {
             let kind = if t.toml { ReloadKind::Toml } else { ReloadKind::Css };
@@ -385,11 +413,12 @@ impl Reader {
         let sent = known
             .iter()
             .filter_map(|rel| match read_capped(&dir.join(rel), MAX_SOURCE_BYTES) {
-                Ok(Some(source)) => Some((rel.clone(), text_hash(&source))),
+                Ok(Some(source)) => Some((rel.clone(), source)),
                 _ => None,
             })
             .collect();
-        let mut worker = Worker { known, sent, dir, ui_tx, script_tx, waker, preset, fonts, print: None };
+        let manifest = manifest_hash(&dir);
+        let mut worker = Worker { known, sent, dir, ui_tx, script_tx, waker, preset, fonts, print: None, manifest };
         let thread = std::thread::Builder::new()
             .name("rsb-config".into())
             .spawn(move || {
@@ -508,10 +537,8 @@ mod tests {
         let (ui_tx, ui_rx) = channel();
         let (script_tx, script) = channel();
         let known = widget_files(dir.path());
-        let sent = known
-            .iter()
-            .map(|rel| (rel.clone(), text_hash(&std::fs::read_to_string(dir.path().join(rel)).unwrap())))
-            .collect();
+        let sent =
+            known.iter().map(|rel| (rel.clone(), std::fs::read_to_string(dir.path().join(rel)).unwrap())).collect();
         let worker = Worker {
             dir: dir.path().to_path_buf(),
             ui_tx,
@@ -522,6 +549,7 @@ mod tests {
             sent,
             fonts: FontCache::default(),
             print: None,
+            manifest: manifest_hash(dir.path()),
         };
         Rig { dir, worker, script, ui: ui_rx }
     }
@@ -570,6 +598,94 @@ mod tests {
         assert_eq!(sent_files(&r), ["widgets/alpha.luau"]);
         r.worker.read_all(0);
         assert_eq!(sent_files(&r), ["widgets/alpha.luau", "widgets/beta.luau"]);
+    }
+
+    #[test]
+    fn classify_marks_installed_json() {
+        let dir = PathBuf::from(r"C:\cfg");
+        for name in ["installed.json", "Installed.JSON"] {
+            assert_eq!(classify(&dir, &[p(&dir, name)]), Touched { installed: true, ..Touched::default() }, "{name}");
+        }
+        // The lock, its temporary file and a manifest anywhere else are not it.
+        let others = [
+            p(&dir, "installed.lock"),
+            p(&dir, ".installed.json.1234.tmp"),
+            p(&dir, "sub/installed.json"),
+            p(&dir, "presets/installed.json"),
+        ];
+        assert_eq!(classify(&dir, &others), Touched::default());
+        assert!(!classify(&dir, &[p(&dir, "widgets/installed.json")]).installed);
+    }
+
+    fn sorted(rig: &Rig) -> Vec<String> {
+        let mut got = sent_files(rig);
+        got.sort();
+        got
+    }
+
+    /// Two files of a look and one of the user's own.
+    const MIXED: [(&str, &str); 3] = [
+        ("widgets/alpha.luau", "a1\n-- rsblook: installed\n"),
+        ("widgets/beta.luau", "b1\n-- rsblook: installed\n"),
+        ("widgets/mine.luau", "m1"),
+    ];
+
+    #[test]
+    fn a_changed_manifest_restarts_the_installed_widgets_and_no_others() {
+        let mut r = rig(&MIXED);
+        let manifest = r.dir.path().join("installed.json");
+        let marked = ["widgets/alpha.luau", "widgets/beta.luau"];
+        std::fs::write(&manifest, r#"{"version":1,"looks":{}}"#).unwrap();
+        r.worker.changed(std::slice::from_ref(&manifest), 0);
+        assert_eq!(sorted(&r), marked, "it came");
+        // Reported twice, the same bytes restart nothing.
+        r.worker.changed(std::slice::from_ref(&manifest), 0);
+        assert_eq!(sent_files(&r), Vec::<String>::new());
+        std::fs::write(&manifest, r#"{"version":1,"looks":{"a-b":{}}}"#).unwrap();
+        let mine = r.dir.path().join("widgets\\mine.luau");
+        std::fs::write(&mine, "m2").unwrap();
+        r.worker.changed(&[manifest.clone(), r.dir.path().join("widgets\\alpha.luau"), mine], 0);
+        assert_eq!(sorted(&r), [marked[0], marked[1], "widgets/mine.luau"], "it changed, and so did mine: each once");
+        std::fs::remove_file(&manifest).unwrap();
+        r.worker.changed(std::slice::from_ref(&manifest), 0);
+        assert_eq!(sorted(&r), marked, "it went");
+    }
+
+    #[test]
+    fn an_installed_widget_whose_file_cannot_be_read_still_gets_its_new_grant() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut r = rig(&MIXED);
+        let manifest = r.dir.path().join("installed.json");
+        std::fs::write(&manifest, r#"{"version":1,"looks":{}}"#).unwrap();
+        let hold =
+            |rel: &str| std::fs::OpenOptions::new().read(true).share_mode(0).open(r.dir.path().join(rel)).unwrap();
+        let _held = [hold("widgets/alpha.luau"), hold("widgets/mine.luau")];
+        r.worker.changed(std::slice::from_ref(&manifest), 0);
+        let mut got: Vec<_> = r
+            .script
+            .try_iter()
+            .filter_map(|m| match m {
+                ScriptIn::FileChanged { rel_path, source } => Some((rel_path, source)),
+                _ => None,
+            })
+            .collect();
+        got.sort();
+        let sent = |i: usize| (MIXED[i].0.to_string(), Some(MIXED[i].1.to_string()));
+        assert_eq!(got, [sent(0), sent(1)], "alpha starts again from the copy it ran");
+    }
+
+    #[test]
+    fn an_overflow_after_a_manifest_change_restarts_the_installed_widgets() {
+        let mut r = rig(&MIXED);
+        let folder = vec![r.dir.path().to_path_buf()];
+        r.worker.changed(&folder, 0);
+        assert_eq!(sent_files(&r), Vec::<String>::new(), "nothing changed");
+        // The notice for the manifest was lost: the overflow still finds it.
+        std::fs::write(r.dir.path().join("installed.json"), r#"{"version":1,"looks":{}}"#).unwrap();
+        r.worker.changed(&folder, 0);
+        assert_eq!(sorted(&r), ["widgets/alpha.luau", "widgets/beta.luau"]);
+        r.worker.changed(&folder, 0);
+        assert_eq!(sent_files(&r), Vec::<String>::new());
     }
 
     fn config_updates(r: &Rig) -> usize {

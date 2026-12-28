@@ -13,6 +13,7 @@ use rsb_core::config::WidgetRef;
 use rsb_core::diag::{DiagKind, Diagnostic, Plate, SourcePos};
 use rsb_core::element::{InstanceId, WidgetTree};
 use rsb_core::hit::{Button, ElementCall, ElementEvent, HandlerCall, InputKind};
+use rsb_core::installed::{self, InstalledWidget};
 use rsb_core::io::{IoEvent, IoEventKind, IoGrant};
 use rsb_core::msg::{
     HubEvent, HubPort, HubRequest, InstanceSpec, ScriptIn, ScriptOut, ScriptSink, WidgetSource, WidgetState,
@@ -51,6 +52,9 @@ struct Resolved {
     builtin: bool,
     /// A user file with the name of a built-in widget.
     replaces_builtin: bool,
+    /// A marked file (an installed look's): the manifest's view of it,
+    /// `InstalledWidget::default()` when no look lists it.
+    installed: Option<InstalledWidget>,
 }
 
 pub(crate) struct Core {
@@ -103,6 +107,7 @@ impl Core {
             limits: options.limits,
             thread_time: options.thread_time,
             heartbeat: options.heartbeat,
+            no_io: options.no_io,
         };
         let sh = Rc::new(Shared::new(env, hub, out));
         sh.st.borrow_mut().dark = options.dark;
@@ -275,13 +280,15 @@ impl Core {
                 if replaces_builtin && self.sh.st.borrow_mut().replaced_reported.insert(rel.clone()) {
                     log::warn!("{rel} replaces the built-in {} widget, with its popups and hotkey", widget.name);
                 }
-                return Ok(Resolved { rel, src, builtin: false, replaces_builtin });
+                let installed = self.installed_of(&rel, &src)?;
+                return Ok(Resolved { rel, src, builtin: false, replaces_builtin, installed });
             }
         }
         if !widget.is_path() {
             let rel = format!("widgets/{}.luau", widget.name);
             if let Some(src) = self.sh.env.sources.builtin(&rel) {
-                return Ok(Resolved { rel, src: src.into_owned(), builtin: true, replaces_builtin: false });
+                let src = src.into_owned();
+                return Ok(Resolved { rel, src, builtin: true, replaces_builtin: false, installed: None });
             }
         }
         let mut names = self.sh.env.sources.builtin_widgets();
@@ -291,6 +298,17 @@ impl Core {
             Some(n) => format!("unknown widget '{}'; did you mean '{n}'?", widget.name),
             None => format!("unknown widget '{}'", widget.name),
         })
+    }
+
+    /// The manifest's view of a user file: `None` for an unmarked one, even one
+    /// the manifest lists (deleting the marker line makes a file the user's
+    /// own), else what the manifest lists, or nothing approved when no look
+    /// lists it. A damaged manifest stops the marked file only.
+    fn installed_of(&self, rel: &str, src: &str) -> Result<Option<InstalledWidget>, String> {
+        if !installed::is_marked(src) {
+            return Ok(None);
+        }
+        self.sh.env.sources.installed(rel).map(|w| Some(w.unwrap_or_default()))
     }
 
     fn new_inst(&self, spec: InstanceSpec, r: &Resolved, carry: Option<(u32, Duration)>) -> Inst {
@@ -336,6 +354,7 @@ impl Core {
             timer_warned: false,
             widget_name: String::new(),
             gesture_cmd_at: None,
+            installed: r.installed.as_ref().map(|w| w.look.clone()),
             spec,
             vm: 0,
         }
@@ -346,7 +365,13 @@ impl Core {
         let resolved = match self.resolve_entry(&spec.widget) {
             Ok(r) => r,
             Err(msg) => {
-                let r = Resolved { rel: String::new(), src: String::new(), builtin: false, replaces_builtin: false };
+                let r = Resolved {
+                    rel: String::new(),
+                    src: String::new(),
+                    builtin: false,
+                    replaces_builtin: false,
+                    installed: None,
+                };
                 let inst = self.new_inst(spec.clone(), &r, carry);
                 self.sh.st.borrow_mut().instances.insert(id, inst);
                 let diag = Diagnostic::error(DiagKind::Config, spec.pos.clone(), msg);
@@ -372,11 +397,46 @@ impl Core {
 
     fn load_instance(&mut self, id: InstanceId, r: &Resolved) {
         let sh = self.sh.clone();
-        let (vm_id, spec) = {
+        let (vm_id, mut spec) = {
             let st = sh.st.borrow();
             let Some(i) = st.instances.get(&id) else { return };
             (i.vm, i.spec.clone())
         };
+        let installed = r.installed.clone();
+        // An installed look's file is scanned before any of it runs; the verdict holds until the file changes.
+        if installed.is_some()
+            && let Err(e) = sh.env.sources.scan(&r.rel, &r.src)
+        {
+            log::warn!("{}: {e}", r.rel);
+            let msg = format!("Windows Security blocked {}", spec.widget);
+            self.fail(id, Why::Diag(Diagnostic::error(DiagKind::Stopped, None, msg)));
+            return;
+        }
+        let mut ignored = Vec::new();
+        if r.replaces_builtin && installed.is_none() {
+            // A look's preset names built-ins and its own widgets only, so the user's file under a
+            // built-in's name is the one it could reach by accident: that keeps its own options. The
+            // preset's marker line says whose it is; one that cannot be read counts as a look's.
+            let mut looks: HashMap<Arc<str>, bool> = HashMap::new();
+            spec.options.values.retain(|k, s| {
+                let file = &s.pos.file;
+                let from_look = &**file != BAR_TOML
+                    && *looks.entry(file.clone()).or_insert_with(|| match sh.env.sources.user(file) {
+                        Ok(text) => text.is_some_and(|t| installed::has_marker(&t)),
+                        Err(_) => true,
+                    });
+                if from_look {
+                    // Only logged: a plate would blame the user for the look's file.
+                    log::warn!(
+                        "{}: '{k}' of widget '{}' is ignored: an installed look's preset can't set options on your own widgets",
+                        s.pos,
+                        spec.widget
+                    );
+                    ignored.push(k.clone());
+                }
+                !from_look
+            });
+        }
         let Some(vm) = self.vms.get(&vm_id) else { return };
         let lim = sh.env.limits;
         let chunk = if r.builtin {
@@ -435,17 +495,20 @@ impl Core {
                 check_permission_keys(&declared)?;
                 self.activity.declared(id, defaults.clone(), optional.clone());
                 let mut perms = Permissions::from_value(&declared).map_err(mlua::Error::runtime)?;
-                if !builtin {
-                    perms.grant_user_defaults();
+                match &installed {
+                    // Approvals are read again on every load, so editing the file can only lower this.
+                    Some(w) => perms = perms.approved_only(&w.approved),
+                    // Under no_io a preview shows what the file declares, which is what an installed look gets.
+                    None if !builtin && !sh.env.no_io => perms.grant_user_defaults(),
+                    None => {}
                 }
+                let mut diags = Vec::new();
                 // An `$option` key names a program to run, so it counts only from
                 // bar.toml. A preset's values merge into the same table, and a
                 // preset is a file people share: its value is dropped before the
                 // grant and the props (the widget acts as if it were unset, and
                 // cannot pick the arguments of a program bar.toml granted), and
                 // the warning names the line to move.
-                let mut diags = Vec::new();
-                let mut spec = spec.clone();
                 let shared: Vec<(String, SourcePos)> = perms
                     .exec
                     .iter()
@@ -454,7 +517,6 @@ impl Core {
                     .filter(|(_, s)| &*s.pos.file != BAR_TOML)
                     .map(|(k, s)| (k.to_string(), s.pos.clone()))
                     .collect();
-                let mut ignored = Vec::new();
                 for (k, pos) in shared {
                     spec.options.values.remove(&k);
                     diags.push(Diagnostic::warning(
@@ -479,6 +541,9 @@ impl Core {
                     permissions: perms.clone(),
                     widget_dir,
                     env: sh.env.path_env.clone(),
+                    hardened: installed.is_some(),
+                    developer: installed.as_ref().map(|w| w.developer.clone()).unwrap_or_default(),
+                    no_io: sh.env.no_io,
                 });
                 let widget_name = name.to_string_lossy();
                 let props = build_props(lua, &spec, &defaults, &optional, &mut diags)?;
@@ -494,7 +559,12 @@ impl Core {
                         i.widget_name = widget_name.clone();
                     }
                 }
-                log::info!("granted {}: {}", spec.widget, perms.describe_in(Some(&sh.env.path_env)));
+                let from = match &installed {
+                    Some(w) if w.look.is_empty() => " (installed, no look lists it)".to_string(),
+                    Some(w) => format!(" (installed {})", w.look),
+                    None => String::new(),
+                };
+                log::info!("granted {}{from}: {}", spec.widget, perms.describe_in(Some(&sh.env.path_env)));
                 for n in notes {
                     log::info!("{}: {n}", spec.widget);
                 }
@@ -526,16 +596,24 @@ impl Core {
     /// Stops an instance: plate, log line, teardown, and a restart schedule for
     /// built-ins.
     fn fail(&mut self, id: InstanceId, why: Why) {
-        let (name, builtin, vm) = {
+        let (name, builtin, vm, installed) = {
             let st = self.sh.st.borrow();
             let Some(i) = st.instances.get(&id) else { return };
-            (i.ref_text.clone(), i.builtin, i.vm)
+            (i.ref_text.clone(), i.builtin, i.vm, i.installed.is_some())
         };
         let lim = self.sh.env.limits;
         let now = self.sh.mono();
         let (diag, restartable) = match why {
             Why::Stop(s) => {
-                let d = s.diagnostic(&name, builtin);
+                let d = match &s {
+                    // Its permissions list is not the user's to edit: only what was approved at install runs.
+                    Stop::Permission(need) if installed => Diagnostic::error(
+                        DiagKind::Permission,
+                        None,
+                        format!("{name} needs {need}; reinstall the look and allow it"),
+                    ),
+                    _ => s.diagnostic(&name, builtin),
+                };
                 log::warn!("{}", s.log_line(&name));
                 let restart = !matches!(s, Stop::Permission(_) | Stop::UpdateLoop);
                 let restart = restart || builtin;
@@ -813,8 +891,14 @@ impl Core {
             _ => None,
         };
         if let Some(need) = denied {
+            // `need (why)` was approved and refused as it ran: installing the look again would not help.
+            let looks = st.instances.get(&owner).filter(|i| i.installed.is_some() && need.ends_with(')'));
+            let why = match looks.map(|i| format!("{} needs {need}", i.ref_text)) {
+                Some(text) => Why::Diag(Diagnostic::error(DiagKind::Permission, None, text)),
+                None => Why::Stop(Stop::Permission(need)),
+            };
             drop(st);
-            self.fail(owner, Why::Stop(Stop::Permission(need)));
+            self.fail(owner, why);
             return;
         }
         match wait {
@@ -1085,13 +1169,7 @@ impl Core {
             primary.or(first).map(|i| i.spec.monitor.handle)
         });
         let Some(monitor) = monitor else { return };
-        let target = st
-            .popups
-            .iter()
-            .filter(|(_, r)| r.monitor == monitor && r.names.iter().any(|n| n == name))
-            .map(|(pid, r)| (*pid, r.inst, st.instances.get(&r.inst).is_some_and(|i| i.builtin)))
-            .min_by_key(|(pid, _, builtin)| (!*builtin, *pid));
-        let Some((pid, owner, _)) = target else {
+        let Some((pid, owner, _)) = st.popup_named(monitor, name) else {
             log::info!("rsb popup: no popup is named '{}'", crate::shared::escape_log(name, 40));
             return;
         };

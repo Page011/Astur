@@ -10,26 +10,10 @@ use serde_json::{Value, json};
 use super::backend::Backend;
 use super::bar;
 use super::{Ctx, Transport};
-use crate::cfgwrite::{self, Applied, WriteOpts};
+use crate::cfgwrite::{self, Applied, WriteOpts, check_folder};
 
 fn bad_usage(message: impl Into<String>, next: &str) -> SettingsError {
     SettingsError::new(ErrorCode::BadUsage, message).with_next(next)
-}
-
-/// Writes go to the default config folder, to a folder that does not exist
-/// yet, or to one that already holds `bar.toml` or `style.css`: a
-/// misspelt `--config-dir` must not turn another folder into a config
-/// folder.
-fn check_folder(dir: &Path) -> Result<(), SettingsError> {
-    let Ok(meta) = std::fs::metadata(dir) else { return Ok(()) };
-    let hint = "pass the folder that holds bar.toml, or leave out --config-dir";
-    if !meta.is_dir() {
-        return Err(bad_usage(format!("{} is not a folder", cfgwrite::shown_path(dir)), hint));
-    }
-    if cfgwrite::is_config_folder(dir) {
-        return Ok(());
-    }
-    Err(bad_usage(format!("{} is not an RSB config folder", cfgwrite::shown_path(dir)), hint))
 }
 
 /// What a folder or a link is doing where a config file belongs, if it is.

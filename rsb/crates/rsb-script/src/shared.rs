@@ -231,6 +231,20 @@ pub(crate) struct Inst {
     pub widget_name: String,
     /// When the last gesture-only command ran, for the one-per-2-seconds limit.
     pub gesture_cmd_at: Option<Instant>,
+    /// The look an installed (marked) file belongs to: `Some("")` when no
+    /// look lists it, `None` for built-ins and the user's own files.
+    pub installed: Option<String>,
+}
+
+/// Two instances may exchange `rsb.events` and share look code: both not
+/// installed, or both installed from the same look. A marked file no look
+/// lists is on no one's side.
+pub(crate) fn same_side(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => !a.is_empty() && a == b,
+        _ => false,
+    }
 }
 
 pub(crate) struct Task {
@@ -378,6 +392,22 @@ pub(crate) struct PopReg {
 }
 
 impl State {
+    /// The popup that answers to `name` on `monitor`, its widget, and whether
+    /// that is a built-in. A built-in's comes first, then one of the user's own
+    /// widgets, then an installed look's: a look must not catch what the user
+    /// types into theirs. Among equals the oldest wins.
+    pub(crate) fn popup_named(&self, monitor: u64, name: &str) -> Option<(u64, InstanceId, bool)> {
+        self.popups
+            .iter()
+            .filter(|(_, r)| r.monitor == monitor && r.names.iter().any(|n| n == name))
+            .map(|(pid, r)| {
+                let i = self.instances.get(&r.inst);
+                (!i.is_some_and(|i| i.builtin), i.is_some_and(|i| i.installed.is_some()), *pid, r.inst)
+            })
+            .min()
+            .map(|(user, _, pid, inst)| (pid, inst, !user))
+    }
+
     /// Recomputes whether each of `names` is open on `monitor` and queues a
     /// push into every VM for the ones that changed.
     pub(crate) fn popup_sync(&mut self, names: &[String], monitor: u64) {
@@ -417,6 +447,8 @@ pub(crate) struct Env {
     pub limits: Limits,
     pub thread_time: Option<Arc<dyn ThreadTime>>,
     pub heartbeat: Arc<Heartbeat>,
+    /// `ScriptOptions::no_io`.
+    pub no_io: bool,
 }
 
 /// Cells read by the interrupt on every Luau safepoint.
@@ -826,7 +858,7 @@ pub(crate) fn error_line(msg: &str) -> (Option<rsb_core::diag::SourcePos>, Strin
 
 /// Control characters and line breaks are escaped so a script cannot forge
 /// log lines; long text is cut.
-pub(crate) fn escape_log(text: &str, max_chars: usize) -> String {
+pub fn escape_log(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (n, c) in text.chars().enumerate() {
         if n >= max_chars {

@@ -180,6 +180,9 @@ pub fn grant(widget: &str, widget_dir: &Path, permissions: Permissions) -> Arc<I
         permissions,
         widget_dir: widget_dir.to_path_buf(),
         env: env_in(widget_dir.parent().unwrap_or(widget_dir)),
+        hardened: false,
+        developer: Default::default(),
+        no_io: false,
     })
 }
 

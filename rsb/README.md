@@ -85,6 +85,8 @@ rsb eject --preset <name>  copy a built-in preset into presets\custom.toml and .
 rsb types                 write types\rsb.d.luau for luau-lsp autocomplete
 rsb render --out bar.png  draw the bar to a PNG without a window
 rsb settings <verb>       read or change the preset, bar, zones and accent colour (JSON)
+rsb install --check <file>  what a shared look (.rsblook) holds and asks for (JSON)
+rsb install <hash>        install the look that was checked; rsb uninstall <id> removes it
 rsb inspect [widget]      what each widget draws and costs
 rsb --help
 ```

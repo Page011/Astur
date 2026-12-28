@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rsb_core::pixels::RgbaImage;
 use rsb_core::services::{ServiceCommand, ServiceId, ServiceStatus, WorkspaceCommand};
@@ -60,6 +60,9 @@ struct WorldState {
     commands: Vec<ServiceCommand>,
     opened: Vec<String>,
     slots: HashMap<ServiceId, FakeSlot>,
+    /// `with_sample_values_at`: when the run started. The system sample
+    /// moves on once a second from here, until `hold_load`.
+    system_from: Option<Instant>,
 }
 
 /// Shared handle: clone it into the hub and keep one in the test.
@@ -187,15 +190,7 @@ impl FakeWorld {
     /// a window, workspaces 1-5 with 2 focused.
     pub fn with_sample_values() -> FakeWorld {
         let w = FakeWorld::new();
-        w.set(
-            ServiceId::System,
-            map([
-                ("cpu", Value::Num(23.0)),
-                ("memory", Value::Num(41.0)),
-                ("memory_used", Value::Int(6_900_000_000)),
-                ("memory_total", Value::Int(16_900_000_000)),
-            ]),
-        );
+        w.set(ServiceId::System, sample_system(0));
         w.set(
             ServiceId::Battery,
             map([
@@ -220,7 +215,7 @@ impl FakeWorld {
                 ("up_bps", Value::Int(40_000)),
             ]),
         );
-        w.set(ServiceId::Media, av::sample_media());
+        w.set(ServiceId::Media, av::sample_media_at(av::SAMPLE_POSITION_AT));
         w.set(
             ServiceId::Window,
             map([
@@ -237,6 +232,35 @@ impl FakeWorld {
         w.set(ServiceId::Wifi, wifi::sample());
         w
     }
+
+    /// The sample values for a render whose clock reads `now_ms` (ms since
+    /// 1970): the track is a minute in at that moment, and cpu and memory
+    /// step through `sample_system`, one value per second of the run, so a
+    /// widget that keeps history draws a graph that moves.
+    pub fn with_sample_values_at(now_ms: i64) -> FakeWorld {
+        let w = FakeWorld::with_sample_values();
+        w.set(ServiceId::Media, av::sample_media_at(now_ms));
+        w.lock().system_from = Some(Instant::now());
+        w
+    }
+
+    /// Cpu and memory stay at their first sample, whatever the time.
+    pub fn hold_load(&self) {
+        self.lock().system_from = None;
+    }
+}
+
+/// Load at second `n` of a run. It repeats every minute, starts at 23 % cpu
+/// and 41 % memory, and moves every second, so a graph is never flat.
+pub fn sample_system(n: u64) -> Value {
+    let i = (n % 60) as i64;
+    let more = i * 4 % 15;
+    map([
+        ("cpu", Value::Num((23 + i * 18 % 41) as f64)),
+        ("memory", Value::Num((41 + more) as f64)),
+        ("memory_used", Value::Int(6_900_000_000 + more * 169_000_000)),
+        ("memory_total", Value::Int(16_900_000_000)),
+    ])
 }
 
 /// Workspaces 1..=5 on one monitor; `focused` is the 0-based focused one.
@@ -341,6 +365,7 @@ impl Service for FakeService {
 
     fn start(&mut self, out: Publisher) -> Result<(), String> {
         let mut st = self.world.lock();
+        let system_from = st.system_from.filter(|_| self.id == ServiceId::System);
         let slot = st.slots.entry(self.id).or_default();
         slot.starts += 1;
         if slot.fail_starts > 0 {
@@ -348,6 +373,9 @@ impl Service for FakeService {
             return Err(slot.fail_reason.clone());
         }
         slot.publisher = Some(out);
+        if let Some(from) = system_from {
+            slot.value = Some(sample_system(from.elapsed().as_secs()));
+        }
         push(slot);
         Ok(())
     }
@@ -375,5 +403,23 @@ impl Service for FakeService {
 
     fn stale_after(&self) -> Duration {
         self.world.lock().slots.get(&self.id).map_or(Duration::from_secs(180), |s| s.stale_after)
+    }
+
+    /// A stepping system sample wakes at each whole second of the run.
+    fn tick_after(&self) -> Option<Duration> {
+        let from = self.world.lock().system_from.filter(|_| self.id == ServiceId::System)?;
+        Some(Duration::from_secs(1) - Duration::from_nanos(from.elapsed().subsec_nanos().into()))
+    }
+
+    fn tick(&mut self) {
+        let mut st = self.world.lock();
+        let Some(from) = st.system_from.filter(|_| self.id == ServiceId::System) else { return };
+        let slot = st.slots.entry(self.id).or_default();
+        let value = sample_system(from.elapsed().as_secs());
+        // The hub can wake a moment before the second turns; nothing new then.
+        if slot.value.as_ref() != Some(&value) {
+            slot.value = Some(value);
+            push(slot);
+        }
     }
 }

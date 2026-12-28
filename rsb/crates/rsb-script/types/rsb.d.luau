@@ -150,7 +150,7 @@ export type MonitorInfo = { index: number, handle: number, device: string, prima
 export type Context = { id: string, name: string, bar: string, monitor: MonitorInfo, dir: string }
 
 --- What the widget may do besides drawing and reading services (read: private service values; user widgets get window, media and network without asking; session: restart, shut down, sign out; overlay: a popup that covers the monitor; popups: open or close another widget's popup by name)
-export type Permissions = { exec: { string }?, file: { string }?, net: { string }?, control: { "audio" | "media" | "workspaces" | "microphone" | "bluetooth" | "apps" | "power" | "wifi" | "session" }?, read: { "window" | "media" | "network" | "bluetooth" | "apps" | "wifi" }?, overlay: boolean?, popups: { string }? }
+export type Permissions = { exec: { string | { string } }?, file: { string }?, net: { string }?, control: { "audio" | "media" | "workspaces" | "microphone" | "bluetooth" | "apps" | "power" | "wifi" | "session" }?, read: { "window" | "media" | "network" | "bluetooth" | "apps" | "wifi" }?, overlay: boolean?, popups: { string }? }
 
 --- A widget: option defaults (bar.toml overrides them), permissions, and setup returning its element; optional lists options that have no default (a table cannot hold nil), so bar.toml may still set them; about describes the widget to the settings commands
 export type WidgetSpec<O> = { name: string?, options: O?, optional: { string }?, permissions: Permissions?, about: { title: string?, visible: boolean?, needs_options: boolean?, opens: { string }? }?, setup: (props: O, ctx: Context) -> Element? }
@@ -216,7 +216,7 @@ export type ScrollEvent = { x: number, y: number }
 export type Animate = { name: string }
 
 --- restart: the animation starts again from the start whenever this value changes
-export type AnimateOptions = { duration: Duration?, easing: string?, delay: Duration?, iterations: number?, direction: string?, fill: string?, restart: any? }
+export type AnimateOptions = { duration: Duration?, easing: string?, delay: Duration?, iterations: (number | "infinite")?, direction: string?, fill: string?, restart: any? }
 
 --- Default 1 MiB, max 8 MiB
 export type FileOptions = { max_bytes: number? }

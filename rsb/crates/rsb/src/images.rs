@@ -172,6 +172,9 @@ mod tests {
             permissions: Permissions::default(),
             widget_dir: dir.to_path_buf(),
             env: crate::paths::path_env(),
+            hardened: false,
+            developer: Default::default(),
+            no_io: false,
         }
     }
 

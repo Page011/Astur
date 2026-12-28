@@ -14,6 +14,8 @@
 //! - `css_text`: computed styles written back as CSS.
 //! - `popup`, `key`, `fuzzy`: popup placement and dismissal, keyboard and
 //!   text input, typo-tolerant search ranking.
+//! - `installed`: marker lines of installed looks and the manifest view.
+//! - `look`: the `.rsblook` format of a shared look and every rule it must pass.
 
 pub mod anim;
 pub mod cfgedit;
@@ -32,10 +34,12 @@ pub mod fuzzy;
 pub mod geom;
 pub mod hit;
 pub mod icons;
+pub mod installed;
 pub mod io;
 pub mod ipc;
 pub mod key;
 pub mod layout;
+pub mod look;
 pub mod msg;
 pub mod paths;
 pub mod permissions;

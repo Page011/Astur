@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rsb_core::config::WidgetRef;
+use rsb_core::installed;
 use rsb_core::paths::{MAX_SOURCE_BYTES, WIDGETS_DIR, widget_files};
+use rsb_script::SourceStore;
+use serde_json::Value;
 
 use super::backend::{Listing, WidgetFailure, WidgetView};
 use crate::{assets, cfgload};
@@ -81,8 +84,18 @@ fn scan(dir: &Path) -> (BTreeMap<String, UserFile>, Vec<WidgetFailure>) {
     (found, failed)
 }
 
+/// What the module `text` (`rel`) declares. This runs it, so an installed
+/// look's file is scanned first, as the bar does.
+fn describe(store: &dyn SourceStore, name: &str, rel: &str, text: &str) -> Result<Value, String> {
+    if installed::is_marked(text) {
+        store.scan(rel, text)?;
+    }
+    rsb_script::describe::widget(name, text)
+}
+
 /// Every widget with what its module declares.
 pub fn list(dir: &Path) -> Listing {
+    let store = assets::Store { config_dir: dir.to_path_buf() };
     let (user, mut failed) = scan(dir);
     let builtin = assets::builtin_widget_names();
     let names: BTreeSet<String> = builtin.iter().cloned().chain(user.keys().cloned()).collect();
@@ -96,7 +109,7 @@ pub fn list(dir: &Path) -> Listing {
                 true,
             ),
         };
-        let described = source.and_then(|text| rsb_script::describe::widget(&name, &text));
+        let described = source.and_then(|text| describe(&store, &name, &rel, &text));
         match described {
             Ok(about) => widgets.push(WidgetView {
                 replaces_builtin: !is_builtin && builtin.contains(&name),
@@ -115,17 +128,18 @@ pub fn list(dir: &Path) -> Listing {
 /// be read.
 pub fn opens_of(dir: &Path, name: &str) -> Vec<String> {
     let Ok(r) = WidgetRef::parse(name) else { return Vec::new() };
-    let mut text = None;
+    let mut found = None;
     for rel in widget_files(&r) {
         let path = dir.join(rel.replace('/', "\\"));
         if path.is_file() {
-            text = cfgload::read_capped(&path, MAX_SOURCE_BYTES).ok().flatten();
+            found = cfgload::read_capped(&path, MAX_SOURCE_BYTES).ok().flatten().map(|text| (rel, text));
             break;
         }
     }
-    let text = text.or_else(|| assets::file(&format!("{WIDGETS_DIR}/{name}.luau")).map(str::to_string));
-    let Some(text) = text else { return Vec::new() };
-    rsb_script::describe::widget(name, &text)
+    let builtin = format!("{WIDGETS_DIR}/{name}.luau");
+    let found = found.or_else(|| assets::file(&builtin).map(|text| (builtin.clone(), text.to_string())));
+    let Some((rel, text)) = found else { return Vec::new() };
+    describe(&assets::Store { config_dir: dir.to_path_buf() }, name, &rel, &text)
         .ok()
         .and_then(|d| d["opens"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()))
         .unwrap_or_default()
@@ -193,6 +207,29 @@ mod tests {
         for n in ["date", "media", "network", "volume"] {
             assert_eq!(find(n).about["opens"], serde_json::json!([n.replace("date", "calendar")]), "{n}");
         }
+    }
+
+    #[test]
+    fn an_installed_file_the_scan_detects_is_not_run() {
+        struct Detects;
+        impl SourceStore for Detects {
+            fn builtin(&self, _: &str) -> Option<std::borrow::Cow<'static, str>> {
+                None
+            }
+            fn builtin_widgets(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn user(&self, _: &str) -> std::io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn scan(&self, rel: &str, _: &str) -> Result<(), String> {
+                Err(format!("blocked {rel}"))
+            }
+        }
+        let rel = "widgets/a/w.luau";
+        let marked = String::from_utf8(installed::mark(rel, GOOD.as_bytes())).unwrap();
+        assert_eq!(describe(&Detects, "a/w", rel, &marked), Err("blocked widgets/a/w.luau".to_string()));
+        assert!(describe(&Detects, "a/w", rel, GOOD).is_ok(), "the user's own file is not scanned");
     }
 
     #[test]

@@ -656,14 +656,7 @@ impl Shared {
             let i = st.instances.get(&caller).ok_or_else(|| rt("no such widget"))?;
             (i.spec.monitor.handle, i.builtin, st.gesture)
         };
-        let target = {
-            let st = self.st.borrow();
-            st.popups
-                .iter()
-                .filter(|(_, r)| r.monitor == monitor && r.names.iter().any(|n| n == name))
-                .map(|(pid, r)| (*pid, r.inst, st.instances.get(&r.inst).is_some_and(|i| i.builtin)))
-                .min_by_key(|(pid, _, builtin)| (!*builtin, *pid))
-        };
+        let target = self.st.borrow().popup_named(monitor, name);
         let Some((pid, owner, owner_builtin)) = target else { return Ok(()) };
         if !caller_builtin && owner != caller && !owner_builtin {
             let grant = self.grant(caller)?;
@@ -1207,8 +1200,15 @@ pub(crate) fn install(lua: &Lua, sh: &Rc<Shared>, load_fn: &Rc<RefCell<Option<Fu
         }
         // One copy of the data, shared by every subscriber's queued call.
         let value = Rc::new(value);
-        let subs: Vec<(u64, InstanceId)> =
-            st.event_subs.iter().filter(|(_, e)| e.name == name).map(|(k, e)| (*k, e.inst)).collect();
+        // Only to its own side: an installed look talks to itself, the user's widgets to theirs.
+        let side = st.instances.get(&inst).and_then(|i| i.installed.clone());
+        let subs: Vec<(u64, InstanceId)> = st
+            .event_subs
+            .iter()
+            .filter(|(_, e)| e.name == name)
+            .filter(|(_, e)| st.instances.get(&e.inst).is_some_and(|i| same_side(&side, &i.installed)))
+            .map(|(k, e)| (*k, e.inst))
+            .collect();
         for (sub, owner) in subs {
             st.deferred.push((owner, Work::Event { sub, data: Rc::clone(&value) }));
         }
@@ -1375,6 +1375,9 @@ fn require(
     let mut found: Option<(String, String)> = None;
     for c in &candidates {
         if !builtin && let Some(src) = sh.user_source(c).map_err(rt)? {
+            if rsb_core::installed::is_marked(&src) {
+                allow_look_module(sh, inst, spec, c, &src)?;
+            }
             found = Some((c.clone(), src));
             break;
         }
@@ -1404,6 +1407,26 @@ fn require(
         i.modules.insert(resolved, v.clone());
     }
     Ok(v)
+}
+
+/// A marked module (an installed look's file) runs only inside an installed
+/// instance of the look that lists it, so a hand-made widget cannot run look
+/// code with its own trust, and one look cannot run another's. It is
+/// scanned before it loads, as the widget file was.
+fn allow_look_module(sh: &Shared, inst: InstanceId, spec: &str, rel: &str, src: &str) -> mlua::Result<()> {
+    let mine = sh.st.borrow().instances.get(&inst).and_then(|i| i.installed.clone());
+    let theirs = sh.env.sources.installed(rel).ok().flatten().map(|w| w.look);
+    // A damaged manifest (`Err`) lists nothing, so it refuses too.
+    if mine.is_none() || !same_side(&mine, &theirs) {
+        return Err(rt(format!(
+            "require(\"{spec}\"): {rel} was installed with a look, and a look's files only run inside that look"
+        )));
+    }
+    if let Err(e) = sh.env.sources.scan(rel, src) {
+        log::warn!("{rel}: {e}");
+        return Err(rt(format!("require(\"{spec}\"): Windows Security blocked {rel}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

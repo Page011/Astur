@@ -1,0 +1,588 @@
+# page011-focus.rsblook: a look for RSB, the status bar of Astur.
+# Open it to see what it adds and install it with Astur Settings.
+rsblook = 1
+id = "page011-focus"
+title = "Focus"
+author = "Page011"
+description = "A calm sage bar."
+tags = ["widgets","minimal","full-width"]
+
+[widgets]
+"page011/pomodoro" = "A focus timer."
+"page011/weather" = "The temperature and sky now."
+
+[files]
+"preset.css" = '''/* page011-focus: a calm full-width bar in soft sage, with a warm sand tone
+   for breaks. Every colour is a custom property: change one in your own
+   style.css, for example  :root { --accent: #8ab4ff; }  */
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #161a18;
+		--fg: #e1e7e3;
+		--muted: #a3ada7;
+		--pill: rgba(255, 255, 255, 0.06);
+		--hover: rgba(255, 255, 255, 0.09);
+		--press: rgba(255, 255, 255, 0.14);
+		--panel: #222825;
+		--track: rgba(255, 255, 255, 0.12);
+		--accent: #a3d1ae;
+		--accent-fg: #102417;
+		--accent-hover: #b2d9bb;
+		--accent-press: #93c69f;
+		--accent-text: #a3d1ae;
+		--accent-line: #a3d1ae;
+		--rest: #e8c48d;
+		--rest-pill: rgba(232, 196, 141, 0.12);
+		--warn: #ffc562;
+		--error: #ffb3b3;
+	}
+}
+
+@media (prefers-color-scheme: light) {
+	:root {
+		--bg: #eef2ef;
+		--fg: #1b2420;
+		--muted: #4a5650;
+		--pill: rgba(0, 0, 0, 0.05);
+		--hover: rgba(0, 0, 0, 0.08);
+		--press: rgba(0, 0, 0, 0.13);
+		--panel: #ffffff;
+		--track: rgba(0, 0, 0, 0.12);
+		--accent: #3a7350;
+		--accent-fg: #ffffff;
+		--accent-hover: #34684a;
+		--accent-press: #2e5d42;
+		--accent-text: #2f6544;
+		--accent-line: #3a7350;
+		--rest: #85550f;
+		--rest-pill: rgba(176, 116, 28, 0.12);
+		--warn: #7a4600;
+		--error: #9b1c1c;
+	}
+}
+
+bar {
+	background: var(--bg);
+	color: var(--fg);
+	font-family: "Segoe UI", sans-serif;
+	font-size: 13px;
+	padding: 0 10px;
+}
+
+.item {
+	height: 26px;
+	padding: 0 10px;
+	border-radius: 13px;
+}
+
+.stale {
+	color: var(--muted);
+}
+
+/* ---- workspaces: quiet labels, the focused one on a soft accent pill ---- */
+
+box.workspaces {
+	gap: 2px;
+	padding: 0;
+}
+
+.ws {
+	min-width: 26px;
+	height: 24px;
+	padding: 0 8px;
+	border-radius: 12px;
+	background: transparent;
+	color: var(--fg);
+}
+
+.ws.empty {
+	color: var(--muted);
+}
+
+.ws.button:hover {
+	background: var(--hover);
+}
+
+.ws.focused,
+.ws.focused:hover {
+	background: var(--accent);
+	color: var(--accent-fg);
+}
+
+/* ---- the timer ---- */
+
+.item.pomodoro {
+	padding: 0 14px 0 11px;
+	gap: 8px;
+	background: var(--pill);
+	transition: background-color 300ms ease-out, color 300ms ease-out;
+}
+
+.item.pomodoro.button:hover {
+	background: var(--hover);
+}
+
+.pomodoro .pomo-icon {
+	font-size: 14px;
+	color: var(--accent-text);
+}
+
+.pomodoro .value {
+	font-weight: 600;
+	letter-spacing: 0.5px;
+}
+
+.pomodoro.idle .value {
+	color: var(--muted);
+}
+
+.pomo-body {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 2px;
+	padding-top: 2px;
+}
+
+.pomo-line {
+	height: 2px;
+	border-radius: 1px;
+	background: var(--track);
+}
+
+.pomo-fill {
+	height: 100%;
+	border-radius: 1px;
+	background: var(--accent-line);
+}
+
+/* A break: sand instead of sage. */
+.item.pomodoro.rest {
+	background: var(--rest-pill);
+	color: var(--rest);
+}
+
+.pomodoro.rest .pomo-icon {
+	color: var(--rest);
+}
+
+.pomodoro.rest .pomo-fill {
+	background: var(--rest);
+}
+
+/* A short swell when a block ends. */
+@keyframes pomo-chime {
+	from { transform: scale(1); }
+	20% { transform: scale(1.08); }
+	to { transform: scale(1); }
+}
+
+/* ---- weather, date, clock ---- */
+
+zone#right {
+	gap: 2px;
+}
+
+.item.weather .wx-icon {
+	font-size: 15px;
+}
+
+.item.weather.day .wx-icon {
+	color: var(--rest);
+}
+
+.item.clock .value {
+	font-weight: 600;
+}
+
+.item.date {
+	color: var(--muted);
+}
+
+/* ---- tooltips and menus ---- */
+
+tooltip {
+	background: var(--panel);
+	color: var(--fg);
+	border-radius: 8px;
+	padding: 4px 9px;
+	font-size: 12px;
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+
+menu {
+	background: var(--panel);
+	color: var(--fg);
+	border-radius: 10px;
+	padding: 4px;
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+menuitem {
+	height: 28px;
+	padding: 0 10px;
+	border-radius: 7px;
+}
+
+menuitem:hover {
+	background: var(--hover);
+}
+'''
+
+"preset.toml" = '''# page011-focus: a calm full-width bar in soft sage. Workspaces on the left,
+# a pomodoro focus timer in the middle, the weather, date and clock on the
+# right.
+
+[[bar]]
+name = "main"
+monitors = "*"
+position = "top"
+height = 34
+floating = false
+reserve = true
+fullscreen = "below"
+left = ["workspaces"]
+center = ["page011/pomodoro"]
+center_on = "page011/pomodoro"
+right = ["page011/weather", "date", "clock"]
+
+[widget.workspaces]
+hide_empty = false
+
+[widget.date]
+format = "ddd d MMM"
+hover_format = "dddd d MMMM"
+
+[widget.clock]
+format = "HH:mm"
+alt_format = ""
+hover_format = "HH:mm:ss"
+
+[widget."page011/pomodoro"]
+focus = 25
+rest = 5
+
+[widget."page011/weather"]
+latitude = 51.51
+longitude = -0.13
+units = "c"
+every = "15m"
+
+[about]
+title = "Focus"
+description = "A calm sage bar with a pomodoro timer in the middle and the weather beside the clock."
+schemes = ["dark", "light"]
+tune = [{ var = "accent", label = "Accent" }, { var = "rest", label = "Break" }, { var = "fg", label = "Text" }, { var = "bg", label = "Background" }]
+
+[about.contrast]
+text = [
+    "fg on bg bg+hover bg+press bg+pill panel",
+    "muted on bg bg+hover bg+pill",
+    "accent-text on bg bg+pill bg+hover",
+    "rest on bg bg+hover bg+rest-pill",
+    "warn on bg",
+    "error on bg",
+    "accent-fg on accent",
+]
+line = [
+    "accent-line on bg+pill",
+    "rest on bg+rest-pill",
+]
+decorative = ["track"]
+'''
+
+"widgets/page011/pomodoro.luau" = '''--!strict
+-- page011/pomodoro: a focus timer. A click starts it or pauses it, a right
+-- click resets it. When a focus block ends the break starts by itself; when
+-- the break ends the timer waits, ready for the next block. A line under the
+-- time fills as the block runs, and a break looks different (class `rest`).
+--
+-- Options:
+--   focus  minutes of focus (25)
+--   rest   minutes of break (5)
+--
+-- Permissions: none. It keeps its state in memory only: a reload or restart
+-- of the bar resets it.
+--
+-- Classes on the root: item button pomodoro, focus | rest, idle | running |
+-- paused. Parts: .pomo-icon, .pomo-body, .pomo-line > .pomo-fill. When a
+-- block ends it runs the @keyframes pomo-chime from the preset's CSS.
+local rsb = require("@rsb")
+
+-- Milliseconds since 1970 for a UTC time (Howard Hinnant's days from civil).
+local function epoch_ms(t: rsb.Time): number
+	local y = if t.month <= 2 then t.year - 1 else t.year
+	local era = math.floor(y / 400)
+	local yoe = y - era * 400
+	local doy = math.floor((153 * ((t.month + 9) % 12) + 2) / 5) + t.day - 1
+	local days = era * 146097 + yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy - 719468
+	return ((days * 24 + t.hour) * 60 + t.minute) * 60000 + t.second * 1000 + t.millis
+end
+
+local function now_ms(): number
+	return epoch_ms(rsb.time.now("utc"))
+end
+
+return rsb.widget {
+	about = { title = "Pomodoro" },
+	options = { focus = 25, rest = 5 },
+	permissions = {},
+	setup = function(props, ctx)
+		local function length(phase: string): number
+			return math.max(1, if phase == "rest" then props.rest else props.focus) * 60
+		end
+
+		local phase = rsb.state("focus") -- "focus" or "rest"
+		local running = rsb.state(false)
+		local left = rsb.state(length("focus")) -- seconds left while not running
+		local ends = rsb.state(0) -- epoch ms the block ends while running
+		local now = rsb.state(now_ms())
+		local done = rsb.state(0) -- focus blocks finished since the bar started
+		local chimes = rsb.state(0)
+
+		-- Seconds left in the block now.
+		local function remaining(): number
+			if running.value then
+				return math.max(0, math.ceil((ends.value - now.value) / 1000))
+			end
+			return left.value
+		end
+
+		-- The next block: focus is followed by a break that starts by itself,
+		-- a break by a focus block that waits for a click.
+		local function advance()
+			rsb.batch(function()
+				local rest = phase.value == "focus"
+				if rest then
+					done.value += 1
+				end
+				phase.value = if rest then "rest" else "focus"
+				left.value = length(phase.value)
+				running.value = rest
+				ends.value = now.value + left.value * 1000
+				chimes.value += 1
+			end)
+		end
+
+		-- While running: tick each second (and at once after sleep), and move
+		-- on when the block is over.
+		rsb.effect(function()
+			if running.value then
+				local tick = rsb.clock("second")
+				rsb.effect(function()
+					local _ = tick.value
+					now.value = now_ms()
+					if rsb.untrack(remaining) <= 0 then
+						rsb.untrack(advance)
+					end
+				end)
+			end
+		end)
+
+		local function clock_text(): string
+			local s = remaining()
+			return string.format("%02d:%02d", s // 60, s % 60)
+		end
+
+		return rsb.row {
+			class = function(): string
+				local state = if running.value
+					then "running"
+					elseif left.value < length(phase.value) then "paused"
+					else "idle"
+				return `item button pomodoro {phase.value} {state}`
+			end,
+			animate = function(): any
+				return if chimes.value > 0 then rsb.animate("pomo-chime", { duration = "1.2s", restart = chimes.value }) else nil
+			end,
+			tooltip = function(): string
+				local what = if phase.value == "rest" then "Break" else "Focus"
+				local act = if running.value then "click to pause" else "click to start"
+				return `{what} · {done.value} done · {act}, right-click to reset`
+			end,
+			rsb.icon {
+				class = "pomo-icon",
+				svg = function(): string
+					if phase.value == "rest" then
+						return "leaf"
+					end
+					return if running.value then "bolt" else "play"
+				end,
+			},
+			rsb.column {
+				class = "pomo-body",
+				rsb.text { class = "value", text = clock_text },
+				rsb.box {
+					class = "pomo-line",
+					rsb.box {
+						class = "pomo-fill",
+						style = function(): { [string]: any }
+							local total = length(phase.value)
+							return { width = string.format("%.1f%%", (total - remaining()) / total * 100) }
+						end,
+					},
+				},
+			},
+			on_click = function()
+				local t = now_ms()
+				rsb.batch(function()
+					now.value = t
+					if running.value then
+						left.value = math.max(0, math.ceil((ends.value - t) / 1000))
+					else
+						ends.value = t + left.value * 1000
+					end
+					running.value = not running.value
+				end)
+			end,
+			on_right_click = function()
+				rsb.batch(function()
+					phase.value = "focus"
+					running.value = false
+					left.value = length("focus")
+				end)
+			end,
+		}
+	end,
+}
+'''
+
+"widgets/page011/weather.luau" = '''--!strict
+-- page011/weather: the temperature now and an icon for the sky, from
+-- open-meteo.com (free, no key, no account). Hover for the conditions in
+-- words; a click opens the forecast for the same place in the browser.
+-- Offline or on a failed request it shows "--" with the reason in the
+-- tooltip, and tries again a minute later.
+--
+-- Options:
+--   latitude, longitude  the place (London: 51.51, -0.13)
+--   units                "c" or "f"
+--   every                how old a reading may get before it is fetched
+--                        again ("15m"; checked once a minute)
+--
+-- Permissions:
+--   net = api.open-meteo.com  the weather request (latitude and longitude
+--                             are the only things sent)
+--   net = open-meteo.com      the forecast page a click opens
+--
+-- Classes on the root: item button weather, day | night, stale.
+local rsb = require("@rsb")
+
+-- WMO weather codes as open-meteo reports them: words, and an icon.
+local function describe(code: number, day: boolean): (string, string)
+	if code == 0 then
+		return "Clear", if day then "sun" else "moon"
+	elseif code == 1 then
+		return "Mainly clear", if day then "sun" else "moon"
+	elseif code == 2 then
+		return "Partly cloudy", "cloud"
+	elseif code == 3 then
+		return "Overcast", "cloud"
+	elseif code == 45 or code == 48 then
+		return "Fog", "cloud"
+	elseif code >= 51 and code <= 57 then
+		return "Drizzle", "rain"
+	elseif code >= 61 and code <= 67 then
+		return "Rain", "rain"
+	elseif code >= 71 and code <= 77 then
+		return "Snow", "snow"
+	elseif code >= 80 and code <= 82 then
+		return "Showers", "rain"
+	elseif code == 85 or code == 86 then
+		return "Snow showers", "snow"
+	elseif code >= 95 then
+		return "Thunderstorm", "rain"
+	end
+	return "Unknown", "cloud"
+end
+
+type Reading = { temp: number, code: number, day: boolean, at: string }
+
+return rsb.widget {
+	about = { title = "Weather" },
+	options = { latitude = 51.51, longitude = -0.13, units = "c", every = "15m" },
+	permissions = { net = { "api.open-meteo.com", "open-meteo.com" } },
+	setup = function(props, ctx)
+		local lat = string.format("%.4f", props.latitude)
+		local lon = string.format("%.4f", props.longitude)
+		local f = props.units == "f"
+		local url = `https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}`
+			.. "&current=temperature_2m,weather_code,is_day&timezone=auto"
+			.. (if f then "&temperature_unit=fahrenheit" else "")
+
+		-- Once a minute, but a good answer is reused until it is `every` old,
+		-- so a failure is retried soon and a success is not repeated. A
+		-- failure is a value (the reason), not an error: being offline is
+		-- normal, not a bug to log.
+		local weather = rsb.poll("1m", function(): Reading | string
+			-- Written so NaN fails it too.
+			if not (math.abs(props.latitude) <= 90 and math.abs(props.longitude) <= 180) then
+				return "latitude must be -90 to 90 and longitude -180 to 180"
+			end
+			local r = rsb.http.get(url, { cache = props.every, timeout = "15s" })
+			if not r.ok then
+				return if r.status == 0 then (r.error or "offline") else `HTTP {r.status}`
+			end
+			local ok, data = pcall(function()
+				return r:json()
+			end)
+			local now = if ok and type(data) == "table" then data.current else nil
+			if type(now) ~= "table" or type(now.temperature_2m) ~= "number" then
+				return "unexpected answer from open-meteo"
+			end
+			return {
+				temp = now.temperature_2m,
+				code = if type(now.weather_code) == "number" then now.weather_code else -1,
+				day = now.is_day ~= 0,
+				at = if type(now.time) == "string" then string.sub(now.time, -5) else "",
+			}
+		end)
+
+		-- The reading to show, or nil before the first one and after a failure.
+		local function current(): Reading?
+			local v = weather.value
+			return if type(v) == "table" then v else nil
+		end
+
+		return rsb.row {
+			class = function(): string
+				local w = current()
+				if w == nil then
+					return "item button weather stale"
+				end
+				return if w.day then "item button weather day" else "item button weather night"
+			end,
+			tooltip = function(): string
+				local w = current()
+				if w == nil then
+					local why = weather.value
+					return if type(why) == "string" then `No weather: {why}` else "Fetching the weather..."
+				end
+				local words = describe(w.code, w.day)
+				return `{words}, {math.round(w.temp)}°{if f then "F" else "C"} at {w.at} · click for the forecast`
+			end,
+			rsb.icon {
+				class = "wx-icon",
+				name = function(): any
+					local w = current()
+					if w == nil then
+						return "cloud"
+					end
+					local _, icon = describe(w.code, w.day)
+					return icon
+				end,
+			},
+			rsb.text {
+				class = "value",
+				text = function(): string
+					local w = current()
+					return if w == nil then "--" else `{math.round(w.temp)}°{if f then "F" else "C"}`
+				end,
+			},
+			on_click = function()
+				rsb.open_url(`https://open-meteo.com/en/docs?latitude={lat}&longitude={lon}`)
+			end,
+		}
+	end,
+}
+'''

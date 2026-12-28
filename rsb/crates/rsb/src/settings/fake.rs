@@ -201,6 +201,21 @@ pub fn preset_view(name: &str) -> PresetView {
         }],
         contrast: PresetContrast { dark: Some(scheme(4.67, 3.02)), light: Some(scheme(4.59, 3.46)) },
         error: None,
+        installed: None,
+    }
+}
+
+/// A preset of an installed look.
+pub fn installed_preset_view(name: &str) -> PresetView {
+    PresetView {
+        source: "user",
+        installed: Some(PresetInstalled {
+            author: "Page011".into(),
+            verified: true,
+            edited: false,
+            allowed: vec!["See what's playing".into()],
+        }),
+        ..preset_view(name)
     }
 }
 

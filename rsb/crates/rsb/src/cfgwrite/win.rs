@@ -33,8 +33,9 @@ const ATTR_REPARSE_POINT: u32 = 0x400;
 const ACCESS_DELETE: u32 = 0x0001_0000;
 const ACCESS_GENERIC_WRITE: u32 = 0x4000_0000;
 const ACCESS_READ_ATTRIBUTES: u32 = 0x80;
-/// The medium integrity level: a process above it is "elevated" for our purposes.
-const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+/// The medium integrity level: a process above it is "elevated" for our
+/// purposes, one below it is Low (or untrusted).
+pub(crate) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 
 /// A file's identity on its volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,15 +169,17 @@ impl Drop for Token {
     }
 }
 
+fn own_token() -> Option<Token> {
+    let mut raw = HANDLE::default();
+    // SAFETY: the pseudo handle is always valid; `raw` receives a new handle.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }.ok()?;
+    Some(Token(raw))
+}
+
 /// True when this process runs elevated or above medium integrity. A process
 /// whose token cannot be read counts as elevated: nothing is written then.
 fn token_is_high() -> bool {
-    let mut raw = HANDLE::default();
-    // SAFETY: the pseudo handle is always valid; `raw` receives a new handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) }.is_err() {
-        return true;
-    }
-    let token = Token(raw);
+    let Some(token) = own_token() else { return true };
     let mut elevation = TOKEN_ELEVATION::default();
     let mut len = 0u32;
     // SAFETY: `elevation` is a valid buffer of the size passed.
@@ -189,32 +192,32 @@ fn token_is_high() -> bool {
             &mut len,
         )
     };
-    if ok.is_err() || elevation.TokenIsElevated != 0 {
-        return true;
-    }
+    ok.is_err()
+        || elevation.TokenIsElevated != 0
+        || integrity_rid().is_none_or(|rid| rid > SECURITY_MANDATORY_MEDIUM_RID)
+}
+
+/// The integrity level of this process. None: its token cannot be read.
+pub(crate) fn integrity_rid() -> Option<u32> {
+    let token = own_token()?;
     let mut needed = 0u32;
     // SAFETY: a size query; it is expected to fail with the length needed.
     let _ = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed) };
     if needed == 0 {
-        return true;
+        return None;
     }
     // u64 elements so the buffer is aligned for the label's pointer field.
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     // SAFETY: `buf` holds at least `needed` bytes and is suitably aligned.
-    let got = unsafe {
-        GetTokenInformation(token.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), needed, &mut needed)
-    };
-    if got.is_err() {
-        return true;
-    }
+    unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), needed, &mut needed) }
+        .ok()?;
     // SAFETY: the call above filled `buf` with a TOKEN_MANDATORY_LABEL whose SID points into the same buffer.
-    let rid = unsafe {
+    unsafe {
         let label = buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
         let sid = (*label).Label.Sid;
         let count = *GetSidSubAuthorityCount(sid);
-        if count == 0 { return true } else { *GetSidSubAuthority(sid, u32::from(count - 1)) }
-    };
-    rid > SECURITY_MANDATORY_MEDIUM_RID
+        (count > 0).then(|| *GetSidSubAuthority(sid, u32::from(count - 1)))
+    }
 }
 
 #[cfg(test)]

@@ -75,6 +75,9 @@ pub struct Drawn {
     pub bar_plate: Option<String>,
     /// (widget name, plate text) for each widget that shows a plate.
     pub widget_plates: Vec<(String, String)>,
+    /// The plate text of each widget stopped with a PERMISSION plate: it used
+    /// something it does not declare.
+    pub stopped: Vec<String>,
 }
 
 pub fn run(config_dir: Option<&Path>, log_dir: Option<&Path>, o: &RenderOpts) -> ExitCode {
@@ -173,7 +176,15 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
     let insts = build_instances(&config, std::slice::from_ref(&plan), &[o.scale], &mut table).remove(0);
 
     let (tx, rx) = channel::<ScriptOut>();
-    let world = (!o.live).then(FakeWorld::with_sample_values);
+    let world = (!o.live).then(|| {
+        let w = FakeWorld::with_sample_values_at(o.now.map_or(crate::stats::wall_ms() as i64, |t| t.to_epoch_ms()));
+        // The sample load moves only in a render told to wait for it: any other
+        // draws the same picture however slow the PC is.
+        if o.wait_ms.is_none_or(|ms| ms < 1000) {
+            w.hold_load();
+        }
+        w
+    });
     let engine = engine::start(
         engine::EngineOptions {
             clock: o.now.map(|t| Arc::new(FixedWall(t)) as Arc<dyn rsb_core::time::Clock>),
@@ -187,6 +198,7 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
             images: None,
             observe: None,
             offline: true,
+            no_io: o.no_io,
         },
         Box::new(ChannelSink(tx)),
     );
@@ -313,6 +325,12 @@ pub fn draw(config_dir: &Path, built: &Built, o: &RenderOpts) -> Result<Drawn, S
             .iter()
             .map(|(id, plate)| (names.get(id).map_or("a widget", String::as_str).to_string(), plate.display_text()))
             .collect(),
+        stopped: got
+            .plates
+            .iter()
+            .filter(|(_, plate)| plate.kind == DiagKind::Permission)
+            .map(|(_, plate)| plate.text.clone())
+            .collect(),
     })
 }
 
@@ -350,12 +368,35 @@ mod tests {
                     live: false,
                     wait_ms,
                     now,
+                    no_io: false,
                 };
                 let early = draw(dir.path(), &built, &opts(None)).expect("draws");
                 let full = draw(dir.path(), &built, &opts(Some(400))).expect("draws");
                 assert!(early.png == full.png, "{name} dark={dark}: the pictures differ");
             }
         }
+    }
+
+    /// A render that takes over a second draws the first sample too.
+    #[test]
+    fn a_slow_render_draws_the_same_sample_load() {
+        let dir = TempDir::new("rc");
+        let built = cfgload::build(dir.path(), Some("default"), "default");
+        let t = LocalTime { year: 2026, month: 11, day: 25, hour: 10, minute: 42, ..Default::default() };
+        let opts = |wait_ms| RenderOpts {
+            out: PathBuf::new(),
+            width: 1920,
+            scale: 1.0,
+            dark: true,
+            preset: None,
+            live: false,
+            wait_ms,
+            now: Some(LocalTime::from_epoch_ms(t.to_epoch_ms(), 0)),
+            no_io: false,
+        };
+        let quick = draw(dir.path(), &built, &opts(None)).expect("draws");
+        let slow = draw(dir.path(), &built, &opts(Some(999))).expect("draws");
+        assert!(quick.png == slow.png, "the pictures differ");
     }
 
     #[test]
