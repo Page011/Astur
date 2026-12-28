@@ -892,7 +892,9 @@ mod tests {
         let why = hardened_refusal(&exe);
         icacls(&dir, &["/reset", "/t"]);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!writable(write), "{write:?}");
+        // GitHub's runners are administrators, who may write to it all the same.
+        let admin = std::env::var_os("RSB_TESTS_IGNORE_ELEVATION").is_some();
+        assert!(admin || !writable(write), "{write:?}");
         assert_eq!(why, Some("in a folder any app can change"));
     }
 
