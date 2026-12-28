@@ -25219,10 +25219,8 @@ fn build_system_root() -> Vec<SysItem> {
         .iter()
         .filter_map(|id| builtin_sys_item(id, &cfg.wallpaper_dir))
         .collect();
-    // The tray's Quit goes with its icon, so the menu has one then.
-    if !cfg.tray_icon {
-        setup.push(sys_action("Quit Astur", "power", SysAct::QuitAstur, true));
-    }
+    // Whatever the lists say: with the tray icon hidden this is the only Quit.
+    setup.push(sys_action("Quit Astur", "power", SysAct::QuitAstur, true));
     let mut extras: Vec<(String, Vec<SysItem>)> = Vec::new();
     for action in cfg.system_actions {
         let category = action.category.clone();
