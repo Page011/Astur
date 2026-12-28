@@ -9546,7 +9546,8 @@ fn bmp_delete(h: isize) {
 /// switch. HBITMAPs are GPU-backed DDBs (~no process RAM). The map is touched
 /// only on the manager thread, and every bitmap moves by single-owner
 /// hand-off, never shared (`Bmp`): the incoming image leaves the map through
-/// `snap_take` and the SlideReq carries it to the worker, which frees it; the
+/// `snap_take` and the SlideReq carries it to the worker, which returns it
+/// after the slide (kept only if a held switch still wants it); the
 /// outgoing capture goes to the worker uncopied (no dup_ddb: a full-frame
 /// copy, ~7 ms at 1080p per the ANIM audit, on the manager's pre-switch path)
 /// and comes back through SNAP_RETURNS, which the manager drains into the map.
@@ -12030,8 +12031,7 @@ const COVER_HOLD_MS: u64 = 48;
 /// onto an adjacent monitor; everything is GDI blits the eye sees as one motion.
 /// Both snapshots are screen BitBlts (gaps/dimming baked in) so the reveal at the
 /// end is pixel-identical to the real windows already placed underneath. The
-/// worker frees the incoming bitmap and hands the outgoing one back to the
-/// manager (SnapHome). When `in_bmp` is None (first visit to the destination,
+/// worker hands both bitmaps back to the manager (SnapHome, snap_return). When `in_bmp` is None (first visit to the destination,
 /// no cached snapshot) the overlay instead HOLDS the outgoing frame for
 /// `COVER_HOLD_MS` to cover the switch + first paint, then reveals. The
 /// wallpaper crop, when one is used, stays owned by `wpc`.
@@ -12046,7 +12046,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let h = full.bottom - full.top;
     let k = req.gen;
     // From here on, every return hands `out` back; `req.in_bmp` drops with
-    // `req`. Both are deselected on every path before that.
+    // `req` unless the slide plays to its end. Both are deselected on every path before that.
     let home = SnapHome(Some(SnapReturn {
         key: (req.hmon, req.old_ws),
         gen: k,
