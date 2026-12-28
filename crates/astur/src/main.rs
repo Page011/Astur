@@ -7556,7 +7556,10 @@ unsafe fn place_warmup(h: isize, to: RECT, peers: &[isize]) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            foreign_swp_flags(
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
         );
     }
     set_pos_raw(h, to);
