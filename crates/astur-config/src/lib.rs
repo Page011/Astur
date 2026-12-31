@@ -358,6 +358,14 @@ pub const BAR_ACTIONS: &[(&str, &str)] = &[
     ("workspace_prev", "Previous workspace"),
     ("next_layout", "Next layout"),
     ("previous_layout", "Previous layout"),
+    ("focus_left", "Focus the window on the left"),
+    ("focus_right", "Focus the window on the right"),
+    ("focus_up", "Focus the window above"),
+    ("focus_down", "Focus the window below"),
+    ("move_left", "Move the window left"),
+    ("move_right", "Move the window right"),
+    ("move_up", "Move the window up"),
+    ("move_down", "Move the window down"),
     ("switch_workspace", "Go to workspace\u{2026}"),
     ("launch", "Open an app or command\u{2026}"),
 ];
@@ -6812,6 +6820,24 @@ floating = true"
             for a in acts {
                 assert!(BAR_ACTIONS.iter().any(|x| x.0 == *a), "{w}: {a}");
             }
+        }
+    }
+
+    #[test]
+    fn directional_actions_are_valid_bar_clicks() {
+        for action in [
+            "focus_left",
+            "focus_right",
+            "focus_up",
+            "focus_down",
+            "move_left",
+            "move_right",
+            "move_up",
+            "move_down",
+        ] {
+            let c = parse_text(&format!("title_click = {action}"));
+            assert_eq!(c.bar_click("title", 0), (action, ""), "{action}");
+            assert!(c.unknown_keys.is_empty(), "{action}");
         }
     }
 
