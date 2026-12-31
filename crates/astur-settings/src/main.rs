@@ -6006,8 +6006,9 @@ enum Arg {
 }
 
 /// The actions an extra hotkey can run, as (name, label, argument): the
-/// WM's process_extra and scroll_action (astur main.rs), which this list
-/// must follow. Not in astur-config yet (the keybind engine's ACTIONS table).
+/// WM's process_extra, direction_action and scroll_action (astur main.rs),
+/// which this list must follow. Not in astur-config yet (the keybind
+/// engine's ACTIONS table).
 const ACTIONS: &[(&str, &str, Arg)] = &[
     ("launch", "Run a command", Arg::Command),
     ("switch_workspace", "Switch to workspace", Arg::Workspace),
@@ -6021,6 +6022,14 @@ const ACTIONS: &[(&str, &str, Arg)] = &[
     ("workspace_prev", "Previous workspace", Arg::None),
     ("focus_next", "Focus next window", Arg::None),
     ("focus_prev", "Focus previous window", Arg::None),
+    ("focus_left", "Focus the window on the left", Arg::None),
+    ("focus_right", "Focus the window on the right", Arg::None),
+    ("focus_up", "Focus the window above", Arg::None),
+    ("focus_down", "Focus the window below", Arg::None),
+    ("move_left", "Move the window left", Arg::None),
+    ("move_right", "Move the window right", Arg::None),
+    ("move_up", "Move the window up", Arg::None),
+    ("move_down", "Move the window down", Arg::None),
     ("swap_next", "Swap with the next window", Arg::None),
     ("swap_prev", "Swap with the previous window", Arg::None),
     ("promote_master", "Make it the main window", Arg::None),
@@ -13119,6 +13128,27 @@ key_close_window = F4
         assert!(fixed(&c).iter().all(|f| f.0 != "Alt+Tab"));
         c.main_key = MainKey::LAlt;
         assert!(fixed(&c).iter().any(|f| f.0 == "Alt+Tab"));
+    }
+
+    #[test]
+    fn directional_extra_hotkeys_are_recognized() {
+        for action in [
+            "focus_left",
+            "focus_right",
+            "focus_up",
+            "focus_down",
+            "move_left",
+            "move_right",
+            "move_up",
+            "move_down",
+        ] {
+            let hotkey = HotkeyDef {
+                chord: "ALT+Q".into(),
+                action: action.into(),
+                argument: String::new(),
+            };
+            assert!(hotkey_check(&hotkey).is_ok(), "{action}");
+        }
     }
 
     #[test]
