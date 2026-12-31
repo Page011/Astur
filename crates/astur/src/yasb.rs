@@ -46,6 +46,7 @@ struct Snapshot {
     focused: usize,
     per_monitor: bool,
     labels: Vec<String>,
+    workspace_process_names: bool,
     icons: Vec<String>,
     layout_cycle: Vec<String>,
     tiling: bool,
@@ -89,6 +90,7 @@ impl Snapshot {
             && self.focused == mgr.focused_mon
             && self.per_monitor == mgr.cfg.per_monitor
             && self.labels == mgr.cfg.workspace_names
+            && self.workspace_process_names == mgr.cfg.yasb_workspace_process_names
             && self.icons == mgr.cfg.workspace_icons
             && self.layout_cycle == mgr.cfg.layout_cycle
             && self.tiling == mgr.tiling
@@ -129,6 +131,7 @@ impl Snapshot {
             focused: mgr.focused_mon,
             per_monitor: mgr.cfg.per_monitor,
             labels: mgr.cfg.workspace_names.clone(),
+            workspace_process_names: mgr.cfg.yasb_workspace_process_names,
             icons: mgr.cfg.workspace_icons.clone(),
             layout_cycle: mgr.cfg.layout_cycle.clone(),
             tiling: mgr.tiling,
@@ -148,16 +151,18 @@ impl Snapshot {
                             // The toggled-away scratchpad is not shown (#22).
                             let windows: Vec<_> = super::shown_windows(w).collect();
                             let mut processes: Vec<String> = Vec::new();
-                            for &h in &windows {
-                                let Some(name) = exe_for(h).as_deref().and_then(process_name)
-                                else {
-                                    continue;
-                                };
-                                if !processes
-                                    .iter()
-                                    .any(|seen| seen.eq_ignore_ascii_case(&name))
-                                {
-                                    processes.push(name);
+                            if mgr.cfg.yasb_workspace_process_names {
+                                for &h in &windows {
+                                    let Some(name) = exe_for(h).as_deref().and_then(process_name)
+                                    else {
+                                        continue;
+                                    };
+                                    if !processes
+                                        .iter()
+                                        .any(|seen| seen.eq_ignore_ascii_case(&name))
+                                    {
+                                        processes.push(name);
+                                    }
                                 }
                             }
                             WorkspaceState {
@@ -269,16 +274,17 @@ impl Snapshot {
                     .map(|(wi, w)| {
                         let number = self.number(mi, wi);
                         let name = self.name(mi, wi);
+                        let process_label = self.workspace_process_names.then(|| {
+                            w.process_label
+                                .as_ref()
+                                .map(|names| format!("{number}: {names}"))
+                        });
                         let label = self
                             .labels
                             .get(number - 1)
                             .filter(|s| !s.is_empty())
                             .cloned()
-                            .or_else(|| {
-                                w.process_label
-                                    .as_ref()
-                                    .map(|names| format!("{number}: {names}"))
-                            })
+                            .or_else(|| process_label.flatten())
                             .unwrap_or_else(|| number.to_string());
                         let windows: Vec<_> = w.windows.iter().map(|h| json!({
                     "type": "window", "id": format!("window-{h}"), "handle": h,
@@ -825,6 +831,15 @@ mod tests {
         let mut mgr = manager(true);
         mgr.cfg.workspace_names.clear();
         mgr.monitors[1].workspaces[1].windows = vec![123, 456, 789];
+        let disabled =
+            Snapshot::from_manager_with(&mgr, |_| panic!("process lookup must be off by default"));
+        assert_eq!(
+            disabled.monitors_json()["monitors"][1]["children"][1]["displayName"],
+            "2"
+        );
+        assert!(disabled.matches(&mgr));
+        mgr.cfg.yasb_workspace_process_names = true;
+        assert!(!disabled.matches(&mgr));
         let state = Snapshot::from_manager_with(&mgr, |h| match h {
             123 => Some(r"C:\Apps\Code.exe".into()),
             456 => Some(r"C:\Apps\chrome.EXE".into()),

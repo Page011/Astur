@@ -142,6 +142,8 @@ pub struct Config {
     /// GlazeWM-compatible workspace API for YASB, bound to IPv4 loopback only.
     pub yasb_enabled: bool,
     pub yasb_port: u16,
+    /// Label workspaces without a `workspace_names` entry as "number: process".
+    pub yasb_workspace_process_names: bool,
     /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
     pub status_bar: Option<StatusBar>,
     /// `auto_launch`; `None` leaves the Startup shortcut as it is.
@@ -1335,6 +1337,7 @@ impl Config {
             ipc_pipe: "astur".to_string(),
             yasb_enabled: false,
             yasb_port: 6123,
+            yasb_workspace_process_names: false,
             status_bar: None,
             auto_launch: None,
             ipc_allow_launch: false,
@@ -2071,6 +2074,11 @@ status_bar = rsb
 # On with status_bar = rsb or yasb whatever this says.
 yasb_enabled = false
 yasb_port = 6123
+# Label workspaces without a non-empty `workspace_names` entry as their
+# number and window process names, e.g. 2: Code + Chrome. Off keeps the
+# workspace number. Only YASB and RSB read this; Astur's own bar uses
+# workspace_label and workspace_apps instead. Hot-reloaded.
+yasb_workspace_process_names = false
 
 # Windows normally refuses to let a background app steal the foreground. Astur
 # disables that timeout so focus changes land reliably. It is a SYSTEM-WIDE
@@ -3506,6 +3514,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.yasb_port = port;
                 }
             }
+            "yasb_workspace_process_names" => c.yasb_workspace_process_names = parse_bool(v),
             "status_bar" => c.status_bar = StatusBar::from_name(v).or(c.status_bar),
             // A typo must not delete the shortcut: only a clear no is off.
             "auto_launch" => {
@@ -4047,6 +4056,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         ipc_pipe,
         yasb_enabled,
         yasb_port,
+        yasb_workspace_process_names,
         status_bar,
         auto_launch,
         ipc_allow_launch,
@@ -4226,7 +4236,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: clipboard_history, clipboard_limit, clipboard_prefix, emoji_picker);
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
-    diff!(live: yasb_enabled, yasb_port);
+    diff!(live: yasb_enabled, yasb_port, yasb_workspace_process_names);
     diff!(live: auto_launch, persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
@@ -6854,6 +6864,13 @@ floating = true"
             parse_text("workspace_label = big").bar_workspace_label,
             "auto"
         );
+    }
+
+    #[test]
+    fn yasb_workspace_process_names_is_opt_in() {
+        assert!(!Config::defaults().yasb_workspace_process_names);
+        assert!(!parse_text("").yasb_workspace_process_names);
+        assert!(parse_text("yasb_workspace_process_names = true").yasb_workspace_process_names);
     }
 
     #[test]

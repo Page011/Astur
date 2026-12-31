@@ -43,7 +43,12 @@ For manual configuration (the portable Astur has no Settings app):
 
 - Live active, focused, occupied, and empty workspace indicators.
 - Configured workspace labels and optional app icons, including floating-window
-  filtering. YASB reads icons from the real window handles.
+  filtering. YASB reads icons from the real window handles. Set
+  `yasb_workspace_process_names = true` to label workspaces without a non-empty
+  `workspace_names` entry as their number and window process names, e.g.
+  `2: Code + Chrome`. Off by default, and ignored for entries `workspace_names`
+  already names. Only YASB and RSB read this; Astur's own bar uses
+  `workspace_label` and `workspace_apps`.
 - Click to focus a workspace; wheel to cycle. With `monitor_exclusive: true`,
   wheel targets the monitor under the cursor. With `false`, wheel cycles globally.
 - Shared workspace numbering and per-monitor workspaces. The latter use unique

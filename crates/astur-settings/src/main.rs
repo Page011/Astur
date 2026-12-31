@@ -3222,6 +3222,17 @@ impl App {
                     );
                 },
             );
+            toggle(
+                ui,
+                f,
+                (
+                    "Process names in workspace labels",
+                    "Label workspaces without a non-empty workspace_names entry as their number and window process names, e.g. 2: Code + Chrome. Off keeps the workspace number.",
+                    "yasb_workspace_process_names",
+                ),
+                &mut c.yasb_workspace_process_names,
+                d.yasb_workspace_process_names,
+            );
         });
         if !f.on() {
             let endpoint = format!("ws://127.0.0.1:{}", c.yasb_port);
@@ -6921,6 +6932,10 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("developer_mode", b(c.developer_mode)),
         ("yasb_enabled", b(c.yasb_enabled)),
         ("yasb_port", c.yasb_port.to_string()),
+        (
+            "yasb_workspace_process_names",
+            b(c.yasb_workspace_process_names),
+        ),
         // Empty (Undo back to a file without one) reads as no line: the old
         // keys decide, as in a file from before 3.0.
         (
