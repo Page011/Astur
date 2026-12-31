@@ -152,15 +152,15 @@ impl Snapshot {
                             let windows: Vec<_> = super::shown_windows(w).collect();
                             let mut processes: Vec<String> = Vec::new();
                             if mgr.cfg.yasb_workspace_process_names {
+                                let mut seen: Vec<String> = Vec::new();
                                 for &h in &windows {
                                     let Some(name) = exe_for(h).as_deref().and_then(process_name)
                                     else {
                                         continue;
                                     };
-                                    if !processes
-                                        .iter()
-                                        .any(|seen| seen.eq_ignore_ascii_case(&name))
-                                    {
+                                    let key = name.to_lowercase();
+                                    if !seen.contains(&key) {
+                                        seen.push(key);
                                         processes.push(name);
                                     }
                                 }
@@ -830,7 +830,7 @@ mod tests {
     fn unlabelled_workspaces_show_unique_process_names() {
         let mut mgr = manager(true);
         mgr.cfg.workspace_names.clear();
-        mgr.monitors[1].workspaces[1].windows = vec![123, 456, 789];
+        mgr.monitors[1].workspaces[1].windows = vec![123, 456, 789, 321, 654];
         let disabled =
             Snapshot::from_manager_with(&mgr, |_| panic!("process lookup must be off by default"));
         assert_eq!(
@@ -844,11 +844,13 @@ mod tests {
             123 => Some(r"C:\Apps\Code.exe".into()),
             456 => Some(r"C:\Apps\chrome.EXE".into()),
             789 => Some(r"C:\Other\code.Exe".into()),
+            321 => Some(r"C:\Apps\Äpp.exe".into()),
+            654 => Some(r"C:\Apps\äpp.exe".into()),
             _ => None,
         });
         let data = state.monitors_json();
         let busy = &data["monitors"][1]["children"][1];
-        assert_eq!(busy["displayName"], "2: Code + chrome");
+        assert_eq!(busy["displayName"], "2: Code + chrome + Äpp");
         let empty = &data["monitors"][0]["children"][0];
         assert_eq!(empty["displayName"], "1");
 

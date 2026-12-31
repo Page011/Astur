@@ -48,7 +48,9 @@ For manual configuration (the portable Astur has no Settings app):
   `workspace_names` entry as their number and window process names, e.g.
   `2: Code + Chrome`. Off by default, and ignored for entries `workspace_names`
   already names. Only YASB and RSB read this; Astur's own bar uses
-  `workspace_label` and `workspace_apps`.
+  `workspace_label` and `workspace_apps`. Enabling it sends the visible app
+  names to every client of the loopback WebSocket, including other local user
+  accounts; full paths and window titles are not sent.
 - Click to focus a workspace; wheel to cycle. With `monitor_exclusive: true`,
   wheel targets the monitor under the cursor. With `false`, wheel cycles globally.
 - Shared workspace numbering and per-monitor workspaces. The latter use unique
@@ -121,10 +123,13 @@ is enabled. Unsupported commands return a failure response.
 The server binds **127.0.0.1 only**, rejects browser Origin headers, and caps
 clients/messages/buffers. Like GlazeWM's local WebSocket model, native local
 processes can connect without a token, read workspace/window handles, and switch
-workspaces. This is separate from Astur's owner-only named pipe. Do not proxy the
-port to other machines. Binding errors are recorded in Astur's log. The server
-also runs when RSB is the status bar (the default for new installs since 3.0): RSB reads Astur's
-workspaces through it, on the same port.
+workspaces. When `yasb_workspace_process_names` is enabled they can also read the
+visible app names in workspace labels. The port has no per-user authentication,
+so other local accounts may connect too. This is separate from Astur's
+owner-only named pipe. Do not proxy the port to other machines. Binding errors
+are recorded in Astur's log. The server also runs when RSB is the status bar
+(the default for new installs since 3.0): RSB reads Astur's workspaces through
+it, on the same port.
 
 Protocol checked against [YASB's client](https://github.com/amnweb/yasb/blob/5520b42b769d0136929a33eab5460d19f4f3f405/src/core/widgets/services/glazewm/client.py).
 Loopback protocol tests cover subscriptions, state updates, switching commands,

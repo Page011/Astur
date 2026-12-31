@@ -3227,7 +3227,7 @@ impl App {
                 f,
                 (
                     "Process names in workspace labels",
-                    "Label workspaces without a non-empty workspace_names entry as their number and window process names, e.g. 2: Code + Chrome. Off keeps the workspace number.",
+                    "Label workspaces without a non-empty workspace_names entry as their number and window process names, e.g. 2: Code + Chrome. Off keeps the workspace number. Enabling exposes app names to any local client of the workspace WebSocket, including other local accounts.",
                     "yasb_workspace_process_names",
                 ),
                 &mut c.yasb_workspace_process_names,

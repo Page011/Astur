@@ -2077,7 +2077,9 @@ yasb_port = 6123
 # Label workspaces without a non-empty `workspace_names` entry as their
 # number and window process names, e.g. 2: Code + Chrome. Off keeps the
 # workspace number. Only YASB and RSB read this; Astur's own bar uses
-# workspace_label and workspace_apps instead. Hot-reloaded.
+# workspace_label and workspace_apps instead. Enabling exposes visible app
+# names to any local client of the loopback WebSocket, including other local
+# user accounts; the API has no authentication. Hot-reloaded.
 yasb_workspace_process_names = false
 
 # Windows normally refuses to let a background app steal the foreground. Astur
