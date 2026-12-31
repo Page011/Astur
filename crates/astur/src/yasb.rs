@@ -274,7 +274,11 @@ impl Snapshot {
                             .get(number - 1)
                             .filter(|s| !s.is_empty())
                             .cloned()
-                            .or_else(|| w.process_label.clone())
+                            .or_else(|| {
+                                w.process_label
+                                    .as_ref()
+                                    .map(|names| format!("{number}: {names}"))
+                            })
                             .unwrap_or_else(|| number.to_string());
                         let windows: Vec<_> = w.windows.iter().map(|h| json!({
                     "type": "window", "id": format!("window-{h}"), "handle": h,
@@ -829,7 +833,7 @@ mod tests {
         });
         let data = state.monitors_json();
         let busy = &data["monitors"][1]["children"][1];
-        assert_eq!(busy["displayName"], "Code + chrome");
+        assert_eq!(busy["displayName"], "2: Code + chrome");
         let empty = &data["monitors"][0]["children"][0];
         assert_eq!(empty["displayName"], "1");
 
