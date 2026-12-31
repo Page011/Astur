@@ -15059,36 +15059,23 @@ unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: 
 }
 
 /// Focus the adjacent or far-side monitor (when `monitor_step` has one) on its
-/// entry-edge window; false when there is no monitor to cross to.
+/// entry edge; false when there is no monitor to cross to.
 unsafe fn focus_across_monitor(mgr: &mut Manager, mi: usize, dir: Dir) -> bool {
     let Some(to_mi) = monitor_step(mi, mgr.monitors.len(), dir, true) else {
         return false;
     };
-    mgr.focused_mon = to_mi;
-    let ta = mgr.monitors[to_mi].active;
-    let items = active_window_rects(mgr, to_mi);
-    let entry = pick_entry(&items, dir).map(|i| items[i].0);
-    let f = entry.unwrap_or_else(|| focus_target(&mgr.monitors[to_mi].workspaces[ta]));
-    if f != 0 {
-        mgr.monitors[to_mi].workspaces[ta].focused = f;
-        // Before the warp, which skips a parked tile.
-        strip_reveal(mgr, f);
-        focus_window(f);
-        if mgr.cfg.cursor_follows_focus {
-            center_cursor_on(mgr, f);
-        }
-    }
+    focus_monitor_edge(mgr, to_mi, dir);
     true
 }
 
-/// With directional_wrap on: entering monitor `to_mi` from a strip along
-/// horizontal `dir` (Left/Right) lands on its facing-edge column (Right ->
-/// first/leftmost, Left -> last/rightmost) or, on a non-strip destination,
-/// its facing-edge window; falls back to `focus_target` when empty.
-unsafe fn focus_strip_monitor(mgr: &mut Manager, to_mi: usize, dir: Dir) {
+/// Focus `to_mi` on its edge facing horizontal movement `dir`: the facing
+/// column's entry tab on a horizontal strip, else the facing-edge window (or
+/// `focus_target`). Reveals a strip target before focusing and warping.
+unsafe fn focus_monitor_edge(mgr: &mut Manager, to_mi: usize, dir: Dir) {
     mgr.focused_mon = to_mi;
     let ta = mgr.monitors[to_mi].active;
-    if config::is_strip(mgr.layout(to_mi, ta)) {
+    let layout = mgr.layout(to_mi, ta);
+    if config::is_strip(layout) && !config::strip_vertical(layout) {
         let ws = &mgr.monitors[to_mi].workspaces[ta];
         let tiled = tiled_windows(ws);
         let cols = ws.strip.columns(&tiled);
@@ -15100,8 +15087,8 @@ unsafe fn focus_strip_monitor(mgr: &mut Manager, to_mi: usize, dir: Dir) {
         if let Some(col) = cols.get(ci) {
             let t = column_entry(&ws.strip, col);
             strip_focus(mgr, to_mi, ta, t);
+            return;
         }
-        return;
     }
     let items = active_window_rects(mgr, to_mi);
     let f = pick_entry(&items, dir)
@@ -15109,6 +15096,7 @@ unsafe fn focus_strip_monitor(mgr: &mut Manager, to_mi: usize, dir: Dir) {
         .unwrap_or_else(|| focus_target(&mgr.monitors[to_mi].workspaces[ta]));
     if f != 0 {
         mgr.monitors[to_mi].workspaces[ta].focused = f;
+        strip_reveal(mgr, f);
         focus_window(f);
         if mgr.cfg.cursor_follows_focus {
             center_cursor_on(mgr, f);
@@ -15229,7 +15217,7 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
                         None
                     };
                     if let Some(to_mi) = to_mi {
-                        focus_strip_monitor(mgr, to_mi, key);
+                        focus_monitor_edge(mgr, to_mi, key);
                         bump_follow_settle();
                     } else if let Some(t) = local {
                         strip_focus(mgr, mi, a, t);
@@ -15275,27 +15263,27 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
                 Dir::Up => ws.move_tile(&tiled, h, -1),
                 Dir::Down => ws.move_tile(&tiled, h, 1),
             };
-            if moved || !wrap {
-                if !moved && crosses(key) {
-                    move_to_adjacent_monitor(mgr, mi, h, key);
+            if !moved && crosses(key) {
+                let to_mi = monitor_step(mi, nmon, key, wrap);
+                if let Some(to_mi) = to_mi {
+                    move_to_monitor(mgr, mi, h, to_mi);
                     return true;
                 }
-                return moved;
+                if !wrap {
+                    return true;
+                }
             }
-            let to_mi = if crosses(key) {
-                monitor_step(mi, nmon, key, true)
+            if moved {
+                true
+            } else if wrap {
+                match model {
+                    Dir::Left => ws.move_column_to_edge(&tiled, h, true),
+                    Dir::Right => ws.move_column_to_edge(&tiled, h, false),
+                    Dir::Up => ws.move_tile_to_edge(&tiled, h, true),
+                    Dir::Down => ws.move_tile_to_edge(&tiled, h, false),
+                }
             } else {
-                None
-            };
-            if let Some(to_mi) = to_mi {
-                move_to_monitor(mgr, mi, h, to_mi);
-                return true;
-            }
-            match model {
-                Dir::Left => ws.move_column_to_edge(&tiled, h, true),
-                Dir::Right => ws.move_column_to_edge(&tiled, h, false),
-                Dir::Up => ws.move_tile_to_edge(&tiled, h, true),
-                Dir::Down => ws.move_tile_to_edge(&tiled, h, false),
+                false
             }
         }
         SwapDir(d) => ws.move_step(&tiled, h, d, stack),
