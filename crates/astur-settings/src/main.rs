@@ -1876,6 +1876,17 @@ impl App {
             ui,
             f,
             (
+                "Wrap direction keys at edges",
+                "Direction focus and move shortcuts wrap to the opposite window or screen at an edge instead of stopping.",
+                "directional_wrap",
+            ),
+            &mut c.directional_wrap,
+            d.directional_wrap,
+        );
+        toggle(
+            ui,
+            f,
+            (
                 "Move the mouse with the focus",
                 "When a shortcut moves to another window or workspace, the pointer jumps to that window too.",
                 "cursor_follows_focus",
@@ -6838,6 +6849,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("inner_gap", c.inner_gap.to_string()),
         ("cursor_follows_focus", b(c.cursor_follows_focus)),
         ("focus_follows_mouse", b(c.focus_follows_mouse)),
+        ("directional_wrap", b(c.directional_wrap)),
         ("animations", b(c.animations)),
         ("animation_ms", c.animation_ms.to_string()),
         ("workspace_slide", b(c.workspace_slide)),
@@ -13119,6 +13131,29 @@ key_close_window = F4
         assert!(fixed(&c).iter().all(|f| f.0 != "Alt+Tab"));
         c.main_key = MainKey::LAlt;
         assert!(fixed(&c).iter().any(|f| f.0 == "Alt+Tab"));
+    }
+
+    #[test]
+    fn directional_wrap_round_trips_and_is_found_once() {
+        let mut c = Config::defaults();
+        assert!(c.directional_wrap);
+        assert!(wm_text(&c).contains("directional_wrap = true\n"));
+        c.directional_wrap = false;
+        let wm = wm_text(&c);
+        assert!(wm.contains("directional_wrap = false\n"));
+        let back = parse_text(&wm);
+        assert!(!back.directional_wrap);
+        assert!(back.unknown_keys.is_empty(), "{:?}", back.unknown_keys);
+        assert_eq!(conf_file("directional_wrap"), "astur.conf");
+        let mut app = App::load(temp_paths("wrap", "", ""));
+        let ctx = egui::Context::default();
+        setup_look(&ctx);
+        for q in ["directional_wrap", "wrap direction keys"] {
+            app.query = q.into();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.ui(ctx));
+            let rows = app.find.seen.iter().filter(|k| *k == "directional_wrap");
+            assert_eq!(rows.count(), 1, "{q}");
+        }
     }
 
     #[test]

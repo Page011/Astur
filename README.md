@@ -58,7 +58,7 @@ Alt is Left Alt. Change it in Settings > Shortcuts.
 | Alt+Space | Launcher and file search |
 | Alt+Shift+Space | System menu: power, Settings, reload |
 | Alt+J / Alt+K | Focus next / previous window |
-| Alt+arrows | Focus that way (with Shift: move the window) |
+| Alt+arrows | Focus that way (with Shift: move the window); `directional_wrap` cycles at edges |
 | Alt+H / Alt+L | Shrink / grow |
 | Alt+Y | Next layout |
 | Alt+F | Float / tile the window |

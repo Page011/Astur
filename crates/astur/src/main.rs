@@ -4419,6 +4419,22 @@ impl Workspace {
         self.set_columns(&cols);
         true
     }
+
+    /// Move `h` to the first (`last` false) or last tile of its column.
+    fn move_tile_to_edge(&mut self, tiled: &[isize], h: isize, last: bool) -> bool {
+        let mut cols = self.tidy_columns(tiled);
+        let Some((ci, ti)) = locate_tile(&cols, h) else {
+            return false;
+        };
+        let to = if last { cols[ci].len() - 1 } else { 0 };
+        if ti == to {
+            return false;
+        }
+        let w = cols[ci].remove(ti);
+        cols[ci].insert(to, w);
+        self.set_columns(&cols);
+        true
+    }
 }
 
 /// Scrolling-layout state of one workspace (plan/scrolling.md "WM contract").
@@ -8944,6 +8960,65 @@ fn pick_directional(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<us
         }
     }
     best
+}
+
+/// The window on the opposite edge in `dir` (excluding `from`, ties nearest on
+/// the other axis); None when `items` has no other window.
+fn pick_wrap(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<usize> {
+    let (cx, cy) = rect_center(items.get(from)?.1);
+    let mut best: Option<(i64, i64, usize)> = None;
+    for (i, (_, r)) in items.iter().enumerate() {
+        if i == from {
+            continue;
+        }
+        let (ox, oy) = rect_center(*r);
+        let (primary, secondary) = match dir {
+            Dir::Right => (ox as i64, (oy as i64 - cy as i64).abs()),
+            Dir::Left => (-(ox as i64), (oy as i64 - cy as i64).abs()),
+            Dir::Up => (-(oy as i64), (ox as i64 - cx as i64).abs()),
+            Dir::Down => (oy as i64, (ox as i64 - cx as i64).abs()),
+        };
+        if best.is_none_or(|(p, s, _)| (primary, secondary) < (p, s)) {
+            best = Some((primary, secondary, i));
+        }
+    }
+    best.map(|(_, _, i)| i)
+}
+
+/// The facing-edge window on a monitor for movement `dir` (ties topmost, then
+/// leftmost); None when empty.
+fn pick_entry(items: &[(isize, RECT)], dir: Dir) -> Option<usize> {
+    let mut best: Option<(i64, i64, usize)> = None;
+    for (i, (_, r)) in items.iter().enumerate() {
+        let (ox, oy) = rect_center(*r);
+        let (primary, secondary) = match dir {
+            Dir::Right => (ox as i64, oy as i64),
+            Dir::Left => (-(ox as i64), oy as i64),
+            Dir::Down => (oy as i64, ox as i64),
+            Dir::Up => (-(oy as i64), ox as i64),
+        };
+        if best.is_none_or(|(p, s, _)| (primary, secondary) < (p, s)) {
+            best = Some((primary, secondary, i));
+        }
+    }
+    best.map(|(_, _, i)| i)
+}
+
+/// The monitor a horizontal step from `mi` among `n` (ordered left to right)
+/// lands on: the adjacent one, or with `wrap` the far side when there is
+/// none. Up/Down and a lone monitor never change monitor.
+fn monitor_step(mi: usize, n: usize, dir: Dir, wrap: bool) -> Option<usize> {
+    if mi >= n {
+        return None;
+    }
+    match dir {
+        Dir::Left if mi > 0 => Some(mi - 1),
+        Dir::Right if mi + 1 < n => Some(mi + 1),
+        Dir::Left | Dir::Right if wrap && n > 1 => {
+            Some(if matches!(dir, Dir::Left) { n - 1 } else { 0 })
+        }
+        _ => None,
+    }
 }
 
 /// Collect the active workspace's windows with rectangles for directional nav.
@@ -14811,6 +14886,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             } else {
                 pick_directional(&items, from, dir)
             };
+            let wrap = mgr.cfg.directional_wrap;
             if let Some(ti) = picked {
                 let target = items[ti].0;
                 mgr.monitors[mi].workspaces[a].focused = target;
@@ -14818,9 +14894,18 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 if mgr.cfg.cursor_follows_focus {
                     center_cursor_on(mgr, target);
                 }
-            } else {
+            } else if !wrap {
                 // No neighbour this way: jump focus to the adjacent monitor.
                 focus_adjacent_monitor(mgr, mi, dir);
+            } else if !focus_across_monitor(mgr, mi, dir) {
+                if let Some(ti) = pick_wrap(&items, from, dir) {
+                    let target = items[ti].0;
+                    mgr.monitors[mi].workspaces[a].focused = target;
+                    focus_window(target);
+                    if mgr.cfg.cursor_follows_focus {
+                        center_cursor_on(mgr, target);
+                    }
+                }
             }
             bump_follow_settle();
         }
@@ -14839,6 +14924,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             } else {
                 pick_directional(&items, from, dir)
             };
+            let wrap = mgr.cfg.directional_wrap;
             if let Some(ti) = picked {
                 // Swap order with the neighbour in that direction.
                 let target = items[ti].0;
@@ -14854,8 +14940,23 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 }
                 // Posted retile: the neighbour may still be under the cursor.
                 bump_follow_settle();
-            } else {
+            } else if !wrap {
                 move_to_adjacent_monitor(mgr, mi, h, dir);
+            } else if let Some(to_mi) = monitor_step(mi, mgr.monitors.len(), dir, true) {
+                move_to_monitor(mgr, mi, h, to_mi);
+            } else if let Some(ti) = pick_wrap(&items, from, dir) {
+                let target = items[ti].0;
+                let ws = &mut mgr.monitors[mi].workspaces[a];
+                let ia = ws.windows.iter().position(|&w| w == h);
+                let ib = ws.windows.iter().position(|&w| w == target);
+                if let (Some(ia), Some(ib)) = (ia, ib) {
+                    ws.windows.swap(ia, ib);
+                }
+                retile_monitor(mgr, mi);
+                if mgr.cfg.cursor_follows_focus {
+                    center_cursor_on(mgr, h);
+                }
+                bump_follow_settle();
             }
         }
         // Scrolling only (process_strip ran them); nothing on other layouts,
@@ -14954,6 +15055,70 @@ unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: 
     let Some(to_mi) = adjacent_monitor(mgr, mi, dir) else {
         return;
     };
+    move_to_monitor(mgr, mi, h, to_mi);
+}
+
+/// Focus the adjacent or far-side monitor (when `monitor_step` has one) on its
+/// entry-edge window; false when there is no monitor to cross to.
+unsafe fn focus_across_monitor(mgr: &mut Manager, mi: usize, dir: Dir) -> bool {
+    let Some(to_mi) = monitor_step(mi, mgr.monitors.len(), dir, true) else {
+        return false;
+    };
+    mgr.focused_mon = to_mi;
+    let ta = mgr.monitors[to_mi].active;
+    let items = active_window_rects(mgr, to_mi);
+    let entry = pick_entry(&items, dir).map(|i| items[i].0);
+    let f = entry.unwrap_or_else(|| focus_target(&mgr.monitors[to_mi].workspaces[ta]));
+    if f != 0 {
+        mgr.monitors[to_mi].workspaces[ta].focused = f;
+        // Before the warp, which skips a parked tile.
+        strip_reveal(mgr, f);
+        focus_window(f);
+        if mgr.cfg.cursor_follows_focus {
+            center_cursor_on(mgr, f);
+        }
+    }
+    true
+}
+
+/// With directional_wrap on: entering monitor `to_mi` from a strip along
+/// horizontal `dir` (Left/Right) lands on its facing-edge column (Right ->
+/// first/leftmost, Left -> last/rightmost) or, on a non-strip destination,
+/// its facing-edge window; falls back to `focus_target` when empty.
+unsafe fn focus_strip_monitor(mgr: &mut Manager, to_mi: usize, dir: Dir) {
+    mgr.focused_mon = to_mi;
+    let ta = mgr.monitors[to_mi].active;
+    if config::is_strip(mgr.layout(to_mi, ta)) {
+        let ws = &mgr.monitors[to_mi].workspaces[ta];
+        let tiled = tiled_windows(ws);
+        let cols = ws.strip.columns(&tiled);
+        let ci = if matches!(dir, Dir::Left) {
+            cols.len().saturating_sub(1)
+        } else {
+            0
+        };
+        if let Some(col) = cols.get(ci) {
+            let t = column_entry(&ws.strip, col);
+            strip_focus(mgr, to_mi, ta, t);
+        }
+        return;
+    }
+    let items = active_window_rects(mgr, to_mi);
+    let f = pick_entry(&items, dir)
+        .map(|i| items[i].0)
+        .unwrap_or_else(|| focus_target(&mgr.monitors[to_mi].workspaces[ta]));
+    if f != 0 {
+        mgr.monitors[to_mi].workspaces[ta].focused = f;
+        focus_window(f);
+        if mgr.cfg.cursor_follows_focus {
+            center_cursor_on(mgr, f);
+        }
+    }
+}
+
+/// Move `h` to `to_mi`'s active workspace, follow it with focus and cursor,
+/// and re-tile both monitors.
+unsafe fn move_to_monitor(mgr: &mut Manager, mi: usize, h: isize, to_mi: usize) {
     let ta = mgr.monitors[to_mi].active;
     if !mgr.move_window(h, to_mi, ta, None) {
         return;
@@ -15023,6 +15188,8 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
     let crosses = |d: Dir| matches!(d, Dir::Left | Dir::Right);
     let default = mgr.cfg.scroll_default_width;
     let stack = mgr.cfg.scroll_move == "stack";
+    let wrap = mgr.cfg.directional_wrap;
+    let nmon = mgr.monitors.len();
     let ws = &mut mgr.monitors[mi].workspaces[a];
     let mut tiled = tiled_windows(ws);
     let cols = ws.strip.columns(&tiled);
@@ -15034,7 +15201,8 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
             let Some((ci, ti)) = at else {
                 return false;
             };
-            let target = match turn(key) {
+            let model = turn(key);
+            let target = match model {
                 Dir::Left => column_target(Some(ci), -1, cols.len()).map(focus_col),
                 Dir::Right => column_target(Some(ci), 1, cols.len()).map(focus_col),
                 // A tabbed column steps through its tabs the same way.
@@ -15043,9 +15211,29 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
             };
             match target {
                 Some(t) => strip_focus(mgr, mi, a, t),
-                None if crosses(key) => {
+                None if !wrap && crosses(key) => {
                     focus_adjacent_monitor(mgr, mi, key);
                     bump_follow_settle();
+                }
+                None if wrap => {
+                    let local = match model {
+                        Dir::Left if cols.len() > 1 => Some(focus_col(cols.len() - 1)),
+                        Dir::Right if cols.len() > 1 => Some(focus_col(0)),
+                        Dir::Up if cols[ci].len() > 1 => cols[ci].last().copied(),
+                        Dir::Down if cols[ci].len() > 1 => Some(cols[ci][0]),
+                        _ => None,
+                    };
+                    let to_mi = if crosses(key) {
+                        monitor_step(mi, nmon, key, true)
+                    } else {
+                        None
+                    };
+                    if let Some(to_mi) = to_mi {
+                        focus_strip_monitor(mgr, to_mi, key);
+                        bump_follow_settle();
+                    } else if let Some(t) = local {
+                        strip_focus(mgr, mi, a, t);
+                    }
                 }
                 None => {}
             }
@@ -15080,17 +15268,35 @@ unsafe fn process_strip(mgr: &mut Manager, cmd: &Cmd) -> bool {
         }
         _ if at.is_none() => return !matches!(cmd, MoveGeo(_)),
         MoveGeo(key) => {
-            let moved = match turn(key) {
+            let model = turn(key);
+            let moved = match model {
                 Dir::Left => ws.move_step(&tiled, h, -1, stack),
                 Dir::Right => ws.move_step(&tiled, h, 1, stack),
                 Dir::Up => ws.move_tile(&tiled, h, -1),
                 Dir::Down => ws.move_tile(&tiled, h, 1),
             };
-            if !moved && crosses(key) {
-                move_to_adjacent_monitor(mgr, mi, h, key);
+            if moved || !wrap {
+                if !moved && crosses(key) {
+                    move_to_adjacent_monitor(mgr, mi, h, key);
+                    return true;
+                }
+                return moved;
+            }
+            let to_mi = if crosses(key) {
+                monitor_step(mi, nmon, key, true)
+            } else {
+                None
+            };
+            if let Some(to_mi) = to_mi {
+                move_to_monitor(mgr, mi, h, to_mi);
                 return true;
             }
-            moved
+            match model {
+                Dir::Left => ws.move_column_to_edge(&tiled, h, true),
+                Dir::Right => ws.move_column_to_edge(&tiled, h, false),
+                Dir::Up => ws.move_tile_to_edge(&tiled, h, true),
+                Dir::Down => ws.move_tile_to_edge(&tiled, h, false),
+            }
         }
         SwapDir(d) => ws.move_step(&tiled, h, d, stack),
         ScrollMove(n) => {
@@ -30972,6 +31178,68 @@ mod tests {
         assert!(!ws.move_tile(&t(&ws), A, 1), "alone in its column");
         // F never moved.
         assert_eq!(ws.windows[1], F);
+    }
+
+    #[test]
+    fn directional_wrap_picks_the_opposite_edge() {
+        let items = [
+            (0x10, rect(0, 0, 100, 100)),
+            (0x20, rect(200, 0, 300, 100)),
+            (0x30, rect(400, 0, 500, 100)),
+        ];
+        assert_eq!(pick_wrap(&items, 2, Dir::Right), Some(0));
+        assert_eq!(pick_wrap(&items, 0, Dir::Left), Some(2));
+        assert_eq!(pick_wrap(&items, 1, Dir::Left), Some(2));
+        assert_eq!(pick_wrap(&items, 1, Dir::Right), Some(0));
+        let one = [(0x10, rect(0, 0, 100, 100))];
+        for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            assert_eq!(pick_wrap(&one, 0, d), None);
+        }
+
+        let grid = [
+            (0x10, rect(0, 0, 100, 100)),
+            (0x20, rect(200, 0, 300, 100)),
+            (0x30, rect(0, 200, 100, 300)),
+            (0x40, rect(200, 200, 300, 300)),
+        ];
+        assert_eq!(pick_wrap(&grid, 1, Dir::Up), Some(3));
+        assert_eq!(pick_wrap(&grid, 0, Dir::Up), Some(2));
+        assert_eq!(pick_wrap(&grid, 2, Dir::Down), Some(0));
+        assert_eq!(pick_wrap(&grid, 3, Dir::Down), Some(1));
+    }
+
+    #[test]
+    fn entry_edge_and_monitor_step_wrap_horizontal_edges_only() {
+        let items = [
+            (0x10, rect(0, 0, 100, 100)),
+            (0x20, rect(200, 0, 300, 100)),
+            (0x30, rect(400, 0, 500, 100)),
+        ];
+        assert_eq!(pick_entry(&items, Dir::Right), Some(0));
+        assert_eq!(pick_entry(&items, Dir::Left), Some(2));
+        assert_eq!(pick_entry(&items, Dir::Down), Some(0));
+        assert_eq!(pick_entry(&[], Dir::Right), None);
+
+        assert_eq!(monitor_step(0, 2, Dir::Right, false), Some(1));
+        assert_eq!(monitor_step(0, 2, Dir::Left, false), None);
+        assert_eq!(monitor_step(0, 2, Dir::Left, true), Some(1));
+        assert_eq!(monitor_step(1, 2, Dir::Right, true), Some(0));
+        assert_eq!(monitor_step(0, 3, Dir::Left, true), Some(2));
+        assert_eq!(monitor_step(0, 3, Dir::Up, true), None);
+        assert_eq!(monitor_step(0, 1, Dir::Right, true), None);
+        assert_eq!(monitor_step(5, 2, Dir::Right, true), None);
+    }
+
+    #[test]
+    fn move_tile_to_edge_wraps_a_column_without_touching_other_columns() {
+        let mut ws = strip_ws(&[A, B, C, D], &[(B, 1), (C, 1), (D, 2)]);
+        let t = |ws: &Workspace| ws.windows.clone();
+        assert!(ws.move_tile_to_edge(&t(&ws), B, true));
+        assert_eq!(cols_of(&ws), vec![vec![A], vec![C, B], vec![D]]);
+        assert!(!ws.move_tile_to_edge(&t(&ws), B, true), "already last");
+        assert!(ws.move_tile_to_edge(&t(&ws), B, false));
+        assert_eq!(cols_of(&ws), vec![vec![A], vec![B, C], vec![D]]);
+        assert!(!ws.move_tile_to_edge(&t(&ws), A, true), "alone in column");
     }
 
     #[test]
