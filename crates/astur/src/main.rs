@@ -14897,23 +14897,13 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             };
             let wrap = mgr.cfg.directional_wrap;
             if let Some(ti) = picked {
-                let target = items[ti].0;
-                mgr.monitors[mi].workspaces[a].focused = target;
-                focus_window(target);
-                if mgr.cfg.cursor_follows_focus {
-                    center_cursor_on(mgr, target);
-                }
+                focus_geo_window(mgr, mi, a, items[ti].0);
             } else if !wrap {
                 // No neighbour this way: jump focus to the adjacent monitor.
                 focus_adjacent_monitor(mgr, mi, dir);
             } else if !focus_across_monitor(mgr, mi, dir) {
                 if let Some(ti) = pick_wrap(&items, from, dir) {
-                    let target = items[ti].0;
-                    mgr.monitors[mi].workspaces[a].focused = target;
-                    focus_window(target);
-                    if mgr.cfg.cursor_follows_focus {
-                        center_cursor_on(mgr, target);
-                    }
+                    focus_geo_window(mgr, mi, a, items[ti].0);
                 }
             }
             bump_follow_settle();
@@ -15065,6 +15055,28 @@ unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: 
         return;
     };
     move_to_monitor(mgr, mi, h, to_mi);
+}
+
+/// Focus a geometrically picked window. A tiled window on a scrolling
+/// workspace goes through `strip_focus` so a parked or inactive tab is
+/// scrolled into view and placed before it takes focus; floating windows and
+/// non-strip layouts keep the plain focus path.
+unsafe fn focus_geo_window(mgr: &mut Manager, mi: usize, wi: usize, target: isize) {
+    let ws = &mgr.monitors[mi].workspaces[wi];
+    if strip_tile_target(mgr.layout(mi, wi), ws, target) {
+        strip_focus(mgr, mi, wi, target);
+        return;
+    }
+    mgr.monitors[mi].workspaces[wi].focused = target;
+    focus_window(target);
+    if mgr.cfg.cursor_follows_focus {
+        center_cursor_on(mgr, target);
+    }
+}
+
+/// Whether `h` is a tiled window of a scrolling workspace (not floating).
+fn strip_tile_target(layout: &str, ws: &Workspace, h: isize) -> bool {
+    config::is_strip(layout) && ws.windows.contains(&h) && !ws.floating.contains(&h)
 }
 
 /// Focus the adjacent or far-side monitor (when `monitor_step` has one) on its
@@ -31225,6 +31237,18 @@ mod tests {
         assert_eq!(pick_wrap(&grid, 0, Dir::Up), Some(2));
         assert_eq!(pick_wrap(&grid, 2, Dir::Down), Some(0));
         assert_eq!(pick_wrap(&grid, 3, Dir::Down), Some(1));
+    }
+
+    #[test]
+    fn strip_tile_target_excludes_floating_and_other_layouts() {
+        let mut ws = strip_ws(&[A, B], &[(A, 1), (B, 1)]);
+        ws.floating = vec![F];
+        ws.windows.push(F);
+        assert!(strip_tile_target("scrolling", &ws, A));
+        assert!(strip_tile_target("scrolling_vertical", &ws, B));
+        assert!(!strip_tile_target("scrolling", &ws, F));
+        assert!(!strip_tile_target("dwindle", &ws, A));
+        assert!(!strip_tile_target("scrolling", &ws, 0x99));
     }
 
     #[test]
