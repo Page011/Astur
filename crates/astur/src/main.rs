@@ -2666,7 +2666,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 // =========================================================================
 
 /// A spatial direction for arrow-key focus/move.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dir {
     Left,
     Right,
@@ -4965,6 +4965,23 @@ fn scroll_label(layout: &str, focus_col: Option<usize>, cols: usize) -> String {
         None if cols > 0 => format!("{short} -/{cols}"),
         None => layout.to_string(),
     }
+}
+
+/// Directional aliases for `extra_hotkeys` and bar clicks: the same commands
+/// the arrow keys emit, so layouts, strip scrolling and cross-monitor jumps
+/// follow exactly the same rules.
+fn direction_action(name: &str) -> Option<Cmd> {
+    Some(match name {
+        "focus_left" => Cmd::FocusGeo(Dir::Left),
+        "focus_right" => Cmd::FocusGeo(Dir::Right),
+        "focus_up" => Cmd::FocusGeo(Dir::Up),
+        "focus_down" => Cmd::FocusGeo(Dir::Down),
+        "move_left" => Cmd::MoveGeo(Dir::Left),
+        "move_right" => Cmd::MoveGeo(Dir::Right),
+        "move_up" => Cmd::MoveGeo(Dir::Up),
+        "move_down" => Cmd::MoveGeo(Dir::Down),
+        _ => return None,
+    })
 }
 
 /// The scrolling actions of `extra_hotkeys` and the IPC (plan/scrolling.md
@@ -13311,7 +13328,7 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
             .monitors
             .get(mgr.focused_mon)
             .map(|m| Cmd::BarCycle(m.hmon, if action == "workspace_next" { 1 } else { -1 })),
-        other => scroll_action(other),
+        other => direction_action(other).or_else(|| scroll_action(other)),
     };
     if let Some(cmd) = core {
         process(mgr, cmd);
@@ -31796,6 +31813,31 @@ mod tests {
             per(new)
         );
         assert_eq!(hits as usize, 2 * n * 3 / 4);
+    }
+
+    #[test]
+    fn direction_actions_match_the_arrows() {
+        for (name, dir, focus) in [
+            ("focus_left", Dir::Left, true),
+            ("focus_right", Dir::Right, true),
+            ("focus_up", Dir::Up, true),
+            ("focus_down", Dir::Down, true),
+            ("move_left", Dir::Left, false),
+            ("move_right", Dir::Right, false),
+            ("move_up", Dir::Up, false),
+            ("move_down", Dir::Down, false),
+        ] {
+            let got = direction_action(name).unwrap_or_else(|| panic!("{name}"));
+            match (got, focus) {
+                (Cmd::FocusGeo(d), true) | (Cmd::MoveGeo(d), false) => {
+                    assert_eq!(d, dir, "{name}");
+                }
+                _ => panic!("{name}: wrong command variant"),
+            }
+        }
+        for name in ["focus_next", "focus_column_left", "nope", ""] {
+            assert!(direction_action(name).is_none(), "{name}");
+        }
     }
 
     #[test]
