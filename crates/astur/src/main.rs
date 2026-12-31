@@ -8962,16 +8962,25 @@ fn pick_directional(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<us
     best
 }
 
-/// The window on the opposite edge in `dir` (excluding `from`, ties nearest on
-/// the other axis); None when `items` has no other window.
+/// The window on the opposite edge along `dir`: ties nearest on the other axis,
+/// equal scores breaking toward the next item cyclically after `from` (so
+/// overlapping windows like monocle step through all of them). Pure sideways
+/// windows (sharing only the cross-axis coordinate) are not opposite-edge
+/// targets; None when no such window exists.
 fn pick_wrap(items: &[(isize, RECT)], from: usize, dir: Dir) -> Option<usize> {
     let (cx, cy) = rect_center(items.get(from)?.1);
+    let len = items.len();
     let mut best: Option<(i64, i64, usize)> = None;
-    for (i, (_, r)) in items.iter().enumerate() {
-        if i == from {
+    for k in 1..len {
+        let i = (from + k) % len;
+        let (ox, oy) = rect_center(items[i].1);
+        let sideways = match dir {
+            Dir::Left | Dir::Right => ox == cx,
+            Dir::Up | Dir::Down => oy == cy,
+        };
+        if sideways && (ox != cx || oy != cy) {
             continue;
         }
-        let (ox, oy) = rect_center(*r);
         let (primary, secondary) = match dir {
             Dir::Right => (ox as i64, (oy as i64 - cy as i64).abs()),
             Dir::Left => (-(ox as i64), (oy as i64 - cy as i64).abs()),
@@ -31216,6 +31225,35 @@ mod tests {
         assert_eq!(pick_wrap(&grid, 0, Dir::Up), Some(2));
         assert_eq!(pick_wrap(&grid, 2, Dir::Down), Some(0));
         assert_eq!(pick_wrap(&grid, 3, Dir::Down), Some(1));
+    }
+
+    #[test]
+    fn directional_wrap_skips_pure_sideways_and_cycles_monocle() {
+        let cols = [
+            (0x10, rect(0, 0, 100, 1000)),
+            (0x20, rect(200, 0, 300, 1000)),
+        ];
+        assert_eq!(pick_wrap(&cols, 0, Dir::Up), None);
+        assert_eq!(pick_wrap(&cols, 0, Dir::Down), None);
+        assert_eq!(pick_wrap(&cols, 0, Dir::Left), Some(1));
+        let rows = [
+            (0x10, rect(0, 0, 1000, 100)),
+            (0x20, rect(0, 200, 1000, 300)),
+        ];
+        assert_eq!(pick_wrap(&rows, 0, Dir::Left), None);
+        assert_eq!(pick_wrap(&rows, 0, Dir::Right), None);
+        assert_eq!(pick_wrap(&rows, 0, Dir::Down), Some(1));
+
+        let mono = [
+            (0x10, rect(0, 0, 1000, 1000)),
+            (0x20, rect(0, 0, 1000, 1000)),
+            (0x30, rect(0, 0, 1000, 1000)),
+        ];
+        for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            assert_eq!(pick_wrap(&mono, 0, d), Some(1));
+            assert_eq!(pick_wrap(&mono, 1, d), Some(2));
+            assert_eq!(pick_wrap(&mono, 2, d), Some(0));
+        }
     }
 
     #[test]
