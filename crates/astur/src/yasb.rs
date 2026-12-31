@@ -61,9 +61,22 @@ struct MonitorState {
 
 struct WorkspaceState {
     windows: Vec<isize>,
+    process_label: Option<String>,
     floating: Vec<isize>,
     focused: isize,
     layout: String,
+}
+
+/// Executable file name without a trailing `.exe` (any case), for workspace
+/// labels: `C:\Apps\Code.exe` -> `Code`.
+fn process_name(path: &str) -> Option<String> {
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    let stem = if name.to_ascii_lowercase().ends_with(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 fn rect_of(r: &super::RECT) -> [i32; 4] {
@@ -104,6 +117,13 @@ impl Snapshot {
     }
 
     fn from_manager(mgr: &Manager) -> Self {
+        Self::from_manager_with(mgr, |h| unsafe { super::tracked_exe(super::hwnd_from(h)) })
+    }
+
+    fn from_manager_with<F>(mgr: &Manager, mut exe_for: F) -> Self
+    where
+        F: FnMut(isize) -> Option<String>,
+    {
         Self {
             primary: mgr.primary,
             focused: mgr.focused_mon,
@@ -124,12 +144,30 @@ impl Snapshot {
                         .workspaces
                         .iter()
                         .enumerate()
-                        .map(|(wi, w)| WorkspaceState {
+                        .map(|(wi, w)| {
                             // The toggled-away scratchpad is not shown (#22).
-                            windows: super::shown_windows(w).collect(),
-                            floating: w.floating.clone(),
-                            focused: w.focused,
-                            layout: mgr.layout(mi, wi).to_string(),
+                            let windows: Vec<_> = super::shown_windows(w).collect();
+                            let mut processes: Vec<String> = Vec::new();
+                            for &h in &windows {
+                                let Some(name) = exe_for(h).as_deref().and_then(process_name)
+                                else {
+                                    continue;
+                                };
+                                if !processes
+                                    .iter()
+                                    .any(|seen| seen.eq_ignore_ascii_case(&name))
+                                {
+                                    processes.push(name);
+                                }
+                            }
+                            WorkspaceState {
+                                windows,
+                                process_label: (!processes.is_empty())
+                                    .then(|| processes.join(" + ")),
+                                floating: w.floating.clone(),
+                                focused: w.focused,
+                                layout: mgr.layout(mi, wi).to_string(),
+                            }
                         })
                         .collect(),
                 })
@@ -236,6 +274,7 @@ impl Snapshot {
                             .get(number - 1)
                             .filter(|s| !s.is_empty())
                             .cloned()
+                            .or_else(|| w.process_label.clone())
                             .unwrap_or_else(|| number.to_string());
                         let windows: Vec<_> = w.windows.iter().map(|h| json!({
                     "type": "window", "id": format!("window-{h}"), "handle": h,
@@ -757,6 +796,47 @@ mod tests {
         assert_eq!(cycle_target(&manager(false), 1, -1, false), Some((0, 0)));
         assert_eq!(cycle_target(&manager(true), 0, -1, true), Some((0, 2)));
         assert_eq!(cycle_target(&manager(true), 1, 1, true), Some((1, 2)));
+    }
+
+    #[test]
+    fn process_names_drop_only_the_exe_suffix() {
+        assert_eq!(
+            process_name(r"C:\Program Files\Code.exe").as_deref(),
+            Some("Code")
+        );
+        assert_eq!(
+            process_name(r"C:\Apps\chrome.EXE").as_deref(),
+            Some("chrome")
+        );
+        assert_eq!(
+            process_name(r"C:\Apps\my.tool.Exe").as_deref(),
+            Some("my.tool")
+        );
+        assert_eq!(process_name(r"C:\Apps\tool").as_deref(), Some("tool"));
+        assert_eq!(process_name(".exe"), None);
+    }
+
+    #[test]
+    fn unlabelled_workspaces_show_unique_process_names() {
+        let mut mgr = manager(true);
+        mgr.cfg.workspace_names.clear();
+        mgr.monitors[1].workspaces[1].windows = vec![123, 456, 789];
+        let state = Snapshot::from_manager_with(&mgr, |h| match h {
+            123 => Some(r"C:\Apps\Code.exe".into()),
+            456 => Some(r"C:\Apps\chrome.EXE".into()),
+            789 => Some(r"C:\Other\code.Exe".into()),
+            _ => None,
+        });
+        let data = state.monitors_json();
+        let busy = &data["monitors"][1]["children"][1];
+        assert_eq!(busy["displayName"], "Code + chrome");
+        let empty = &data["monitors"][0]["children"][0];
+        assert_eq!(empty["displayName"], "1");
+
+        mgr.cfg.workspace_names = vec![String::new(), "Manual".into()];
+        let state = Snapshot::from_manager_with(&mgr, |_| None);
+        let data = state.monitors_json();
+        assert_eq!(data["monitors"][1]["children"][1]["displayName"], "Manual");
     }
 
     #[test]
