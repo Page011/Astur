@@ -15068,26 +15068,48 @@ unsafe fn focus_across_monitor(mgr: &mut Manager, mi: usize, dir: Dir) -> bool {
     true
 }
 
-/// Focus `to_mi` on its edge facing horizontal movement `dir`: the facing
-/// column's entry tab on a horizontal strip, else the facing-edge window (or
-/// `focus_target`). Reveals a strip target before focusing and warping.
+/// Facing tile to enter a strip row `col` from movement `dir`: leftmost for
+/// `Right`, rightmost for `Left`; a tabbed row enters its active tab.
+fn row_entry_tile(strip: &Strip, col: &[isize], dir: Dir) -> Option<isize> {
+    if strip.col_meta(col).is_some_and(|m| m.tabbed) {
+        return Some(column_entry(strip, col));
+    }
+    if matches!(dir, Dir::Left) {
+        col.last().copied()
+    } else {
+        col.first().copied()
+    }
+}
+
+/// Focus `to_mi` on its edge facing horizontal movement `dir`. Horizontal
+/// strips enter the facing column's entry tab, vertical strips the facing
+/// tile of the active row, non-strips the facing-edge window.
 unsafe fn focus_monitor_edge(mgr: &mut Manager, to_mi: usize, dir: Dir) {
     mgr.focused_mon = to_mi;
     let ta = mgr.monitors[to_mi].active;
     let layout = mgr.layout(to_mi, ta);
-    if config::is_strip(layout) && !config::strip_vertical(layout) {
+    if config::is_strip(layout) {
         let ws = &mgr.monitors[to_mi].workspaces[ta];
         let tiled = tiled_windows(ws);
         let cols = ws.strip.columns(&tiled);
-        let ci = if matches!(dir, Dir::Left) {
+        let vertical = config::strip_vertical(layout);
+        let ci = if vertical {
+            locate_tile(&cols, ws.focused).map_or(0, |(ci, _)| ci)
+        } else if matches!(dir, Dir::Left) {
             cols.len().saturating_sub(1)
         } else {
             0
         };
         if let Some(col) = cols.get(ci) {
-            let t = column_entry(&ws.strip, col);
-            strip_focus(mgr, to_mi, ta, t);
-            return;
+            let target = if vertical {
+                row_entry_tile(&ws.strip, col, dir)
+            } else {
+                Some(column_entry(&ws.strip, col))
+            };
+            if let Some(t) = target {
+                strip_focus(mgr, to_mi, ta, t);
+                return;
+            }
         }
     }
     let items = active_window_rects(mgr, to_mi);
@@ -31194,6 +31216,18 @@ mod tests {
         assert_eq!(pick_wrap(&grid, 0, Dir::Up), Some(2));
         assert_eq!(pick_wrap(&grid, 2, Dir::Down), Some(0));
         assert_eq!(pick_wrap(&grid, 3, Dir::Down), Some(1));
+    }
+
+    #[test]
+    fn row_entry_tile_picks_facing_tile_and_tabbed_active_tab() {
+        let mut ws = strip_ws(&[A, B], &[(A, 1), (B, 1)]);
+        let col = vec![A, B];
+        assert_eq!(row_entry_tile(&ws.strip, &col, Dir::Left), Some(B));
+        assert_eq!(row_entry_tile(&ws.strip, &col, Dir::Right), Some(A));
+        assert_eq!(row_entry_tile(&ws.strip, &[], Dir::Left), None);
+        ws.strip.toggle_tabbed(B, 0.5);
+        assert_eq!(row_entry_tile(&ws.strip, &col, Dir::Left), Some(B));
+        assert_eq!(row_entry_tile(&ws.strip, &col, Dir::Right), Some(B));
     }
 
     #[test]
