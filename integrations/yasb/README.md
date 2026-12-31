@@ -66,7 +66,7 @@ opens its own connection (`import QtWebSockets`).
 | monitor | `x`, `y`, `width`, `height` | The whole monitor, in physical pixels: match it to your bar's screen. |
 | monitor | `tiling` | `false` while tiling is toggled off (one switch for all monitors). |
 | workspace | `layout` | `dwindle`, `master`, `columns`, `rows`, `grid`, `monocle`, `scrolling`, `scrolling_vertical`, `mosaic` or `floating`. |
-| workspace | `icon` | Its `workspace_icons` entry, `""` when it has none. `displayName` is unchanged. |
+| workspace | `icon` | Its `workspace_icons` entry, `""` when it has none. The icon does not affect `displayName`. |
 | workspace | `windows`, `empty` | Number of windows on the workspace, tiled and floating, minimised ones and those of a hidden workspace included (a toggled-away scratchpad is not), and whether that is zero. |
 
 Beside `monitors`, `layout_cycle` lists the layouts `next` / `previous` step
@@ -113,8 +113,10 @@ shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
 the same message as a `layout` command may still show the previous layout.
 
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
-modes, tiling-direction controls, other commands, and window title/process
-metadata are not exposed. Unsupported commands return a failure response.
+modes, tiling-direction controls, other commands, and window titles are not
+exposed. Window entries still carry empty title, class and process fields;
+process names appear only in `displayName` when `yasb_workspace_process_names`
+is enabled. Unsupported commands return a failure response.
 
 The server binds **127.0.0.1 only**, rejects browser Origin headers, and caps
 clients/messages/buffers. Like GlazeWM's local WebSocket model, native local
