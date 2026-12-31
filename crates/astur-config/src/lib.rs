@@ -80,12 +80,14 @@ pub struct Config {
     pub unfocused_border: u32,     // COLORREF for unfocused window borders
     pub cursor_follows_focus: bool, // warp the mouse to the focused window
     pub focus_follows_mouse: bool, // hovering a window focuses it (focus follows mouse)
-    pub animations: bool,          // animate tiling moves + workspace slides
-    pub animation_ms: i32,         // animation duration in ms (0 disables; clamp 0..2000)
-    pub workspace_slide: bool,     // back-compat: false forces workspace_anim = off
-    pub workspace_anim: String,    // workspace-switch style: off | slide | fade
+    /// Cycle Alt+arrows focus/move at window, monitor and strip edges.
+    pub directional_wrap: bool,
+    pub animations: bool,             // animate tiling moves + workspace slides
+    pub animation_ms: i32,            // animation duration in ms (0 disables; clamp 0..2000)
+    pub workspace_slide: bool,        // back-compat: false forces workspace_anim = off
+    pub workspace_anim: String,       // workspace-switch style: off | slide | fade
     pub workspace_slide_axis: String, // the slide's axis: horizontal | vertical
-    pub window_anim: String,       // window move/open/close/resize: off | glide
+    pub window_anim: String,          // window move/open/close/resize: off | glide
     pub popup_font_name: String,
     pub popup_font_size: i32,
     pub popup_font_weight: i32,
@@ -1260,6 +1262,7 @@ impl Config {
             unfocused_border: parse_color("#223A5E", 0x005E3A22),
             cursor_follows_focus: true,
             focus_follows_mouse: false,
+            directional_wrap: true,
             animations: true,
             animation_ms: 140,
             workspace_slide: true,
@@ -1822,6 +1825,16 @@ cursor_follows_focus = true
 # than on Linux); set true to enable.  bool
 focus_follows_mouse = false
 
+# Wrap direction keys at edges. On: Alt+arrows (focus) and Alt+Shift+arrows
+# (move) cycle instead of stopping. The windows on this monitor come first;
+# Left/Right then cross to the next monitor and wrap from the outermost one
+# to the far side, entering at its edge facing the move. With one monitor,
+# and for Up/Down, they wrap round to the opposite window (or tab) on the
+# same monitor. On the scrolling layouts the direction keys wrap columns,
+# rows and tiles the same way. Off: stop at the edges, as before. The wheel,
+# the column shortcuts and IPC are not affected.  bool
+directional_wrap = true
+
 # ---------------------------------------------------------------------------
 # Animations
 # ---------------------------------------------------------------------------
@@ -2120,8 +2133,9 @@ main_key = lalt
 #   Alt+T                toggle tiling on/off (floating mode; workspaces kept)
 #   Alt+J / Alt+K        focus next / previous window in the stack
 #   Alt+Shift+J / K      swap window order in the stack
-#   Alt+arrows           focus window by direction (cursor follows)
-#   Alt+Shift+arrows     move window by direction (across monitors)
+#   Alt+arrows           focus window by direction (cursor follows; wraps at
+#                        edges with directional_wrap)
+#   Alt+Shift+arrows     move window by direction (across monitors; wraps)
 #   Alt+M                promote focused window to master
 #   Alt+H / Alt+L        master layout: shrink / grow the master column;
 #                        dwindle layout: shrink / grow the focused window's split;
@@ -2138,10 +2152,11 @@ main_key = lalt
 #
 # Scrolling layout only (elsewhere these do nothing or keep the meaning above):
 #   Alt+Left / Right     focus column left / right (scrolls the view; at the
-#                        strip end: next monitor)
+#                        strip end: next monitor, wrapping at the outer edge)
 #   Alt+Up / Down        focus window up / down in the column (tabbed: tab)
 #   Alt+Shift+arrows     move column left / right (at the strip end: the window
-#                        to the next monitor); window up / down in column
+#                        to the next monitor, wrapping at the outer edge);
+#                        window up / down in column
 #   Alt+Shift+J / K      move column right / left
 #   Alt+H / Alt+L        column width - / + 0.1
 #   Alt+Shift+H / L      window height - / + 0.1 within its column
@@ -3330,6 +3345,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "unfocused_border" => c.unfocused_border = parse_color(v, c.unfocused_border),
             "cursor_follows_focus" => c.cursor_follows_focus = parse_bool(v),
             "focus_follows_mouse" => c.focus_follows_mouse = parse_bool(v),
+            "directional_wrap" => c.directional_wrap = parse_bool(v),
             "animations" => c.animations = parse_bool(v),
             "animation_ms" | "animation_speed" => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -3986,6 +4002,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         unfocused_border,
         cursor_follows_focus,
         focus_follows_mouse,
+        directional_wrap,
         animations,
         animation_ms,
         workspace_slide,
@@ -4211,6 +4228,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     // launcher (UI_CFG / apply_theme), manager commands (mgr.cfg), workers.
     diff!(live: start_tiled, workspace_keys, terminal, browser, cursor_follows_focus);
     diff!(live: focus_follows_mouse, theme, acrylic);
+    diff!(live: directional_wrap);
     diff!(live: popup_font_name, popup_font_size, popup_font_weight, popup_radius);
     diff!(live: popup_border_width, popup_opacity, popup_bg, popup_fg, popup_muted);
     diff!(live: popup_accent, popup_accent_fg, popup_border);
@@ -6854,6 +6872,41 @@ floating = true"
             parse_text("workspace_label = big").bar_workspace_label,
             "auto"
         );
+    }
+
+    #[test]
+    fn directional_wrap_defaults_on_and_reloads_live() {
+        assert!(Config::defaults().directional_wrap);
+        assert!(
+            default_config().directional_wrap,
+            "the shipped template keeps it on"
+        );
+        assert!(parse_text("").directional_wrap);
+        assert!(parse_text("directional_wrap = true").directional_wrap);
+        assert!(!parse_text("directional_wrap = false").directional_wrap);
+        let tpl = default_config_text();
+        let focus = tpl.split("# Focus & cursor behaviour").nth(1).unwrap();
+        assert!(focus.contains("Wrap direction keys at edges"));
+        let line = tpl
+            .lines()
+            .find(|l| l.starts_with("directional_wrap"))
+            .unwrap();
+        assert_eq!(line, "directional_wrap = true");
+        let base = parse_pair(DEFAULT_CONFIG, DEFAULT_NAVBAR);
+        let off = parse_pair(
+            &set_conf_key(DEFAULT_CONFIG, "directional_wrap", "false"),
+            DEFAULT_NAVBAR,
+        );
+        assert!(!off.directional_wrap);
+        assert_eq!(
+            reload_groups(&base, &off),
+            ReloadGroups {
+                live: true,
+                ..ReloadGroups::default()
+            }
+        );
+        assert!(parse_pair("outer_gap = 8\n", DEFAULT_NAVBAR).directional_wrap);
+        assert!(reload_groups(&base, &base).is_empty());
     }
 
     #[test]
