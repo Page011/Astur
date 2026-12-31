@@ -6006,8 +6006,9 @@ enum Arg {
 }
 
 /// The actions an extra hotkey can run, as (name, label, argument): the
-/// WM's process_extra and scroll_action (astur main.rs), which this list
-/// must follow. Not in astur-config yet (the keybind engine's ACTIONS table).
+/// WM's process_extra, direction_action and scroll_action (astur main.rs),
+/// which this list must follow. Not in astur-config yet (the keybind
+/// engine's ACTIONS table).
 const ACTIONS: &[(&str, &str, Arg)] = &[
     ("launch", "Run a command", Arg::Command),
     ("switch_workspace", "Switch to workspace", Arg::Workspace),
